@@ -191,7 +191,7 @@ let
         esac
       done
       clen="''${clen//[[:space:]]/}"
-      case "$clen" in ''|*[!0-9]*) clen=0 ;; esac
+      case "$clen" in ""|*[!0-9]*) clen=0 ;; esac
       body=""
       if [ "$clen" -gt 0 ]; then
         IFS= read -r -N "$clen" body || true
