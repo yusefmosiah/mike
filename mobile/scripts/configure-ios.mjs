@@ -22,6 +22,9 @@
 //   - SceneDelegate: the web view bounces at the ends of the page (MIKE_BOUNCE).
 //     Capacitor turns UIScrollView.bounces off; a chat thread scrolls the
 //     page on a phone and should rubber-band past its end like any iOS list.
+//   - SceneDelegate: the first launch of each installed build empties the web
+//     view's HTTP cache and reloads the page (MIKE_CLEAR_HTTP_CACHE), so a
+//     redirect the server has since dropped cannot outlive an update.
 //   - SceneDelegate: on iOS 17 and later the web view ends at the keyboard's
 //     top edge and WebKit is not told about the keyboard, so the page's
 //     viewport is just the space above it (MIKE_KEYBOARD_LAYOUT).
@@ -204,6 +207,37 @@ class MikeBridgeViewController: CAPBridgeViewController {
 }
 `,
 );
+// MIKE_CLEAR_HTTP_CACHE: WebKit keeps a permanent (301) redirect and replays
+// it without asking the server, so a redirect that was live for minutes can
+// send the app elsewhere until it is reinstalled (2026-12-08: choir-ip.com
+// sent to another site for about fifteen minutes). The first launch of each
+// installed build empties the HTTP cache (not cookies or storage, so the
+// sign-in and the gate stay) and loads the server again. The build is told
+// apart by the executable's date, which changes with every install, so a
+// rebuild with the same version number still clears.
+patch("SceneDelegate.swift", "MIKE_CLEAR_HTTP_CACHE", (source) => {
+  const withImport = source.includes("import WebKit\n") ? source : source.replace("import Capacitor\n", "import Capacitor\nimport WebKit\n");
+  return withImport.replace(
+    "class MikeBridgeViewController: CAPBridgeViewController {\n",
+    `class MikeBridgeViewController: CAPBridgeViewController {
+    // MIKE_CLEAR_HTTP_CACHE: once per installed build (configure-ios.mjs).
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        guard let store = webView?.configuration.websiteDataStore else { return }
+        let key = "MikeHTTPCacheClearedForBuild"
+        let executable = Bundle.main.executableURL
+        let date = (try? executable?.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+        let build = "\\(date?.timeIntervalSince1970 ?? 0)"
+        guard UserDefaults.standard.string(forKey: key) != build else { return }
+        let types: Set<String> = [WKWebsiteDataTypeDiskCache, WKWebsiteDataTypeMemoryCache]
+        store.removeData(ofTypes: types, modifiedSince: .distantPast) { [weak self] in
+            UserDefaults.standard.set(build, forKey: key)
+            self?.loadWebView()
+        }
+    }
+`,
+  );
+});
 // MIKE_BOUNCE: Capacitor sets scrollView.bounces = false; turn it back on.
 patch("SceneDelegate.swift", "MIKE_BOUNCE", (source) =>
   source.replace(
