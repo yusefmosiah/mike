@@ -1,4 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { localKernelDir } from "./pythonToolIndex";
 
 type Callbacks = { onReasoningDelta: (delta: string) => void; onReasoningBlockEnd: () => void };
 
@@ -26,6 +27,13 @@ vi.mock("../../../user/user.service", () => ({
 import { runLLMStream } from "../streaming";
 
 const LONG = "Weighing whether the notice period in the lease matches the deed. ".repeat(6);
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 afterEach(() => {
   vi.unstubAllEnvs();

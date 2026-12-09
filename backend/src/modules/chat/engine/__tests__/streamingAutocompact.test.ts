@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { localKernelDir } from "./pythonToolIndex";
 
 type StreamChatCall = { model: string; autocompactTokens?: number; [key: string]: unknown };
 
@@ -36,6 +37,13 @@ function run() {
     write: vi.fn(),
   });
 }
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 beforeEach(() => {
   vi.clearAllMocks();

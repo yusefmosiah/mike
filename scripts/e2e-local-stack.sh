@@ -85,6 +85,11 @@ for cap in UPLOAD_SESSION_MUTATION UPLOAD_SESSION_POLL AUTH_LOGIN AUTH_ACCOUNT \
     export "RATE_LIMIT_${cap}_MAX=100000"
 done
 
+# Every conversation runs in a workstation, and a turn without one is refused.
+# The suite has no VMs, so development's local kernels stand in: python3
+# processes on this machine (backend/.env.example, CODE_MODE_LOCAL_KERNEL_DIR).
+export CODE_MODE_LOCAL_KERNEL_DIR="${CODE_MODE_LOCAL_KERNEL_DIR:-$(mktemp -d "${TMPDIR:-/tmp}/mike-e2e-kernels.XXXXXX")}"
+
 # Production runs the catalog sync as a release job before the backend starts;
 # new accounts get their default workflows from it. Same pinned ref as CI.
 export MIKE_WORKFLOWS_REF="${MIKE_WORKFLOWS_REF:-ce62e6a2d3f47e1d3567a4f2edc61898cfe9e78a}"

@@ -151,6 +151,14 @@ review where the model may run across many cells.
    or under **Settings > API Keys**.
 4. Create or open a project and start chatting with documents.
 
+Every conversation runs in a workstation ([Chat](chat.md)), and a turn without
+one is refused. For development without workstation VMs, run the backend
+outside Docker with `CODE_MODE_LOCAL_KERNEL_DIR` set in `backend/.env` (see
+`backend/.env.example`): kernels then run as `python3` processes on your
+machine. The backend's Docker image has no Python and ignores that setting
+under `NODE_ENV=production`, so the Docker stack alone cannot run a
+conversation until workstations are configured.
+
 Use synthetic or public documents until you have reviewed the deployment and
 data flows. See [Safe local testing](safe-local-testing.md) for guidance.
 

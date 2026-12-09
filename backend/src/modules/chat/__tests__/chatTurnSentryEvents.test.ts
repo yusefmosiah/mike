@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { localKernelDir } from "../engine/__tests__/pythonToolIndex";
 import * as Sentry from "@sentry/node";
 
 // MIKE-BACKEND-B/-C/-D/-E: one chat turn whose provider rejected the API key
@@ -56,6 +57,13 @@ const MODEL = "gemini-3-flash-preview";
 const API_KEYS = { gemini: "rejected-key" };
 
 let sent: Sentry.Event[] = [];
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 beforeEach(() => {
     sent = [];

@@ -28,7 +28,8 @@ type Env = Record<string, string | undefined>;
 
 /**
  * Where a user's kernels run, given their workstation (resolveWorkstation in
- * lib/workstation), or null when they have none, and so no tools.
+ * lib/workstation). Null when there is nowhere to run one: every
+ * conversation needs a kernel, so the caller refuses the turn.
  *
  * Without a VM, `CODE_MODE_LOCAL_KERNEL_DIR` runs kernels as local processes
  * for development and tests, never in production.

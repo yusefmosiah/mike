@@ -15,6 +15,10 @@ server) for accounts and sessions, and a bucket for files.
   same database
 - A Cloudflare R2, MinIO, or other S3-compatible bucket
 - At least one supported model-provider API key, or an accessible Ollama server
+- A workstation for each account: a Linux host with KVM running the
+  workstation VMs (`infra/workstation/README.md`, `WORKSTATION_POOL` or
+  `WORKSTATION_USER_IDS` in `backend/.env`). Every conversation runs in one,
+  so without workstations no one can chat ([Chat](chat.md))
 - Optional: a CourtListener API token for case-law tools
 - LibreOffice when DOC/DOCX-to-PDF conversion is required
 

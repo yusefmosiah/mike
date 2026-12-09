@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { localKernelDir } from "./pythonToolIndex";
 import type { StreamChatParams, StreamChatResult } from "../../../../lib/llm/types";
 
 // The stub stands in for the real adapter, so it carries the real adapter's
@@ -68,6 +69,13 @@ function tablesQueried(db: Record<string, unknown>): unknown[] {
         (call) => call[0],
     );
 }
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 beforeEach(() => {
     vi.clearAllMocks();

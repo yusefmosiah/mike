@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { localKernelDir } from "./pythonToolIndex";
 
 // Inline <cite> tags end to end through runLLMStream: the stream shows [n]
 // where the model wrote a tag, the client gets each citation before its
@@ -72,6 +73,13 @@ async function turn(segments: string[][], extra: Record<string, unknown> = {}) {
 }
 
 const chars = (text: string) => [...text];
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 describe("inline citations in the stream", () => {
   beforeEach(() => streamChatWithTools.mockClear());

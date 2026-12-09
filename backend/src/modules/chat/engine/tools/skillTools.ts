@@ -225,6 +225,6 @@ export function skillFilesNotice(
   const name = skillName(skill.name ?? "") || "skill";
   const where = workstation
     ? `They are in ~/skills/${name}/ in the workstation; run its scripts there from run_python. Text files can also be read with read_workflow and file.`
-    : "Read a text file with read_workflow and file. Scripts cannot run here: there is no workstation in this chat.";
+    : "Read a text file with read_workflow and file. Scripts cannot run here: this skill's files are not in this chat's workstation.";
   return `\n\nThis skill's other files:\n${listing}${more}\n${where}`;
 }

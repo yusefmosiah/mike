@@ -307,6 +307,10 @@ jobs:
             # The one configured model, answered by e2e/stubModel.mjs (scripted
             # text, no model call); same as scripts/e2e-local-stack.sh.
             echo 'MIKE_MODEL_CONFIG_JSON={"models":[{"id":"e2e-placeholder","label":"E2E placeholder","provider":"openai-compatible","location":"local","baseUrl":"http://127.0.0.1:21434/v1","apiModel":"e2e-placeholder"}]}'
+            # Every conversation runs in a workstation, and a turn without one
+            # is refused. No VMs here, so local kernels stand in for them;
+            # same as scripts/e2e-local-stack.sh.
+            echo "CODE_MODE_LOCAL_KERNEL_DIR=${RUNNER_TEMP}/mike-e2e-kernels"
           } >> backend/.env
 
       # Production runs this as a release job after migrations and before the
@@ -317,7 +321,9 @@ jobs:
       - name: Start stub model
         run: node e2e/stubModel.mjs 21434 > /tmp/e2e-stub-model.log 2>&1 &
       - name: Start backend API
-        run: npm run dev --prefix backend &
+        run: |
+          mkdir -p "$RUNNER_TEMP/mike-e2e-kernels"
+          npm run dev --prefix backend &
       - name: Start web
         run: |
           if [ "${{ matrix.renderer }}" = "development" ]; then

@@ -4,6 +4,28 @@ A conversation is a tree of messages. A turn streams from the model over SSE,
 and the server owns the run so a dropped connection or a restart does not lose
 it.
 
+## Every conversation runs in a workstation
+
+Code mode is the only mode: the model's one tool is `run_python`, a persistent
+Python session in the workstation of the person who started the thread, and
+every other capability is a function or object there. There is no
+conversation without a workstation. A turn that has nowhere to run Python is
+refused before the model is called (`runLLMStream` in
+`modules/chat/engine/streaming.ts`), and the person is told why:
+
+- the pool is full, the VM is resetting or it could not be reached
+  (`resolveWorkstation` in `lib/workstation/assignments.ts` supplies the
+  message);
+- the installation has no workstations configured;
+- the thread's starter no longer has an account, so its workstation is gone;
+- the sender does not own the thread's workstation and the surface cannot ask
+  its owner (the experimental guest feature).
+
+Development and the test suites have no VMs; `CODE_MODE_LOCAL_KERNEL_DIR` runs
+kernels as local `python3` processes instead (never in production). The
+background memory review follows the same rule: it retries when it cannot
+reach the person's workstation, and never runs without one.
+
 ## Streaming reader
 
 The web chat reader does not impose a byte-idle deadline on an established

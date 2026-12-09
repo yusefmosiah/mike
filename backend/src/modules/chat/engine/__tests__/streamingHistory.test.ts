@@ -1,4 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import { localKernelDir } from "./pythonToolIndex";
 
 // Declaring the stub's parameter (rather than a zero-arity `vi.fn`) is what
 // lets tsc check the `mock.calls[0][0]` lookup below; with an empty call tuple
@@ -27,6 +28,13 @@ vi.mock("../tools/toolDispatcher", () => ({
 }));
 
 import { runLLMStream } from "../streaming";
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 beforeEach(() => {
   vi.clearAllMocks();

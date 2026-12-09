@@ -161,8 +161,9 @@ saved profile values to keep out of it), and asks for one closing sentence. It
 has the conversation's one tool, `run_python`, but its cells run in a Python
 kernel of the review's own in the person's workstation, where `edit_memory`
 is the only function (`reviewToolRunner` in `modules/memory/memory.curator.ts`).
-A person with no workstation has no tools, so no review runs: the job ends
-with no change. Its edits are written with source `curator` and the job's
+Everyone has a workstation, so a review that cannot reach one (the pool is
+full, the VM is resetting) fails and is retried like any other failed review;
+it is never skipped. Its edits are written with source `curator` and the job's
 fences, so a conversation that resumes (`memory_conversation_not_quiet`) stops
 the review and defers the job, and a reset file drops out of it.
 

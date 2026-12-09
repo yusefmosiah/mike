@@ -52,7 +52,11 @@ vi.mock("../tools/toolDispatcher", () => ({
 }));
 
 import { kernels } from "../../../../lib/codemode";
-import { runLLMStream } from "../streaming";
+import {
+  GUEST_WORKSTATION_UNREACHABLE_MESSAGE,
+  runLLMStream,
+  WORKSTATION_GONE_MESSAGE,
+} from "../streaming";
 import { PROJECT_EXTRA_TOOLS } from "../tools/toolSchemas";
 
 type RunToolsFn = (
@@ -116,15 +120,17 @@ describe("code mode", () => {
     expect(section(offered, "tool-index")).toMatch(/^- read_document\(doc_id, \*, .+\): .+Use before answering/m);
     expect(section(offered, "tool-index")).toContain("- list_documents(): ");
 
-    // Without a workstation there is nothing to run code in, so no tools.
+  });
+
+  it("refuses a turn that has no workstation to run in, before the model is called", async () => {
     vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", "");
-    await runLLMStream(baseParams() as never);
-    const none = streamChatWithTools.mock.calls[1][0];
-    expect(none.tools).toEqual([]);
-    expect(section(none, "code-mode")).toBeUndefined();
-    expect(section(none, "tool-index")).toBeUndefined();
-    expect(section(none, "no-tools")).toContain("You have no tools in this conversation");
-    expect(none.systemPrompt).toBe(offered.systemPrompt);
+    // An install with no workstations says so (lib/workstation/assignments.ts).
+    await expect(runLLMStream(baseParams() as never)).rejects.toThrow("No workstation is set up for your account");
+    // A shared thread whose starter's account is gone.
+    await expect(runLLMStream({ ...baseParams(), workstationUserId: null } as never)).rejects.toThrow(
+      WORKSTATION_GONE_MESSAGE,
+    );
+    expect(streamChatWithTools).not.toHaveBeenCalled();
   });
 
   it("puts memory and delegation in Python, never beside run_python", async () => {
@@ -306,9 +312,9 @@ describe("code mode", () => {
     expect(section(streamChatWithTools.mock.calls[1][0], "workstation")).toContain("Pat has allowed this user's messages to use it");
     expect(streamChatWithTools.mock.calls[1][0].systemPrompt).toBe(streamChatWithTools.mock.calls[0][0].systemPrompt);
 
-    // A surface that cannot ask the host gives a guest no workstation at all.
-    await runLLMStream(guest(null) as never);
-    expect(names(2)).toEqual([]);
+    // A surface that cannot ask the host cannot run a guest's turn at all.
+    await expect(runLLMStream(guest(null) as never)).rejects.toThrow(GUEST_WORKSTATION_UNREACHABLE_MESSAGE);
+    expect(streamChatWithTools).toHaveBeenCalledTimes(2);
   });
 
   it("routes the cell's tool calls through the dispatcher", async () => {

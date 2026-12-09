@@ -1,4 +1,5 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { localKernelDir } from "./pythonToolIndex";
 
 // A turn that is working without output (a long tool call, a subagent, a
 // wait for the thread's starter) must not look hung to the run's idle
@@ -35,6 +36,13 @@ vi.mock("../../../../lib/mcpConnectors", () => ({ buildUserMcpTools: vi.fn(async
 vi.mock("../tools/toolDispatcher", () => ({ runToolCalls: (calls: ToolCall[]) => runToolCalls(calls) }));
 
 import { KEEP_ALIVE_MS, runLLMStream } from "../streaming";
+
+// Every conversation runs in a workstation; a local kernel directory stands
+// in for one here, or the turn is refused before the model is called.
+const kernelDir = localKernelDir();
+beforeEach(() => {
+  vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", kernelDir);
+});
 
 afterEach(() => {
   vi.useRealTimers();

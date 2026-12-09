@@ -27,7 +27,7 @@ type Env = Record<string, string | undefined>;
 type Row = { vm: string; user_id: string; temporary: boolean; last_used_at: string; wiping: boolean };
 export type WipeVm = (vm: string) => Promise<SnapshotResult>;
 export type WorkstationProvisioningFailure = {
-  reason: "capacity" | "wiping" | "misconfigured" | "error";
+  reason: "capacity" | "wiping" | "misconfigured" | "unconfigured" | "error";
   message: string;
 };
 
@@ -257,7 +257,9 @@ export async function releaseIdleTemporaryWorkstations(
 
 /**
  * The account's workstation: its static VM, else its pool VM. Null when it
- * has neither, or when the lookup fails (the turn then runs without one).
+ * has neither, or when the lookup fails. A turn does not run without one
+ * (outside development's local kernels, lib/codemode); `onFailure` carries
+ * what to tell the person.
  */
 export async function resolveWorkstation(
   db: Db,
@@ -277,7 +279,15 @@ export async function resolveWorkstation(
     return target;
   }
   const pool = workstationPool(env);
-  if (pool.length === 0) return null;
+  if (pool.length === 0) {
+    // An install with no workstations at all (development's local kernels
+    // aside): a setup fault, not something that passes if the person waits.
+    onFailure?.({
+      reason: "unconfigured",
+      message: "No workstation is set up for your account, so conversations can't run yet. Ask whoever runs this installation to set one up.",
+    });
+    return null;
+  }
   try {
     const vm = await poolVmFor(db, userId, pool, env, hostWipe(env), onFailure);
     if (!vm) return null;

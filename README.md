@@ -93,9 +93,10 @@ carry its own name.
 
 ### Code and workstations
 
-- **A workstation for each account** *(experimental; needs a Linux host with
-  KVM)*:
-  - Each account can have its own small VM.
+- **A workstation for each account** *(needs a Linux host with KVM; the
+  least mature part)*:
+  - Each account has its own small VM. Every conversation runs in one: an
+    account that cannot get a workstation cannot chat.
   - A snapshot is taken every turn.
   - A logging proxy is the VM's only way out.
   - Your documents appear read-only under `~/mike`, and files come back as
@@ -104,8 +105,9 @@ carry its own name.
   Its one tool runs a code cell, the cell calls the assistant's other tools
   as functions, and variables persist between cells. Each function has a
   one-line entry in an index saying when to use it; its full documentation
-  is a lookup away. An account without a workstation has no tools: the
-  assistant answers from the conversation.
+  is a lookup away. Code mode is the only mode, so there is no conversation
+  without a workstation; a turn that cannot reach one is refused with a
+  message saying why.
 - **A secrets [vault](docs/vault.md)** lets the assistant use a credential
   without the model, the VM or the backend ever holding it.
 

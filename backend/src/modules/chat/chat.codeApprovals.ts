@@ -33,7 +33,8 @@ type Row = {
 
 /**
  * The person whose workstation a thread's code runs in: whoever started it.
- * A thread whose starter's account is gone has no workstation.
+ * A thread whose starter's account is gone has no workstation, so it can no
+ * longer be continued (the turn is refused in the chat engine).
  */
 export function workstationHostOf(chat: { user_id: string | null }): string | null {
     return chat.user_id ?? null;

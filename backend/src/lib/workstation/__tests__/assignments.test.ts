@@ -123,13 +123,17 @@ describe("resolveWorkstation", () => {
     expect(target?.proxyCommand).toBe("node vsockProxy.js /run/mike-workstations/ws-owner.sock 22");
   });
 
-  it("gives nothing without a pool", async () => {
-    expect(await resolveWorkstation({} as never, "alice", { ...env, WORKSTATION_POOL: "" })).toBeNull();
+  it("gives nothing without a pool, and says the install has no workstations", async () => {
+    const onFailure = vi.fn();
+    expect(await resolveWorkstation({} as never, "alice", { ...env, WORKSTATION_POOL: "" }, onFailure)).toBeNull();
+    expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ reason: "unconfigured" }));
   });
 
-  it("runs the turn without a VM when the lookup fails", async () => {
+  it("gives nothing, and says the workstation could not be reached, when the lookup fails", async () => {
     const broken = { from: () => ({ update: () => ({ eq: () => ({ select: async () => ({ data: null, error: { code: "x" } }) }) }) }) };
-    expect(await resolveWorkstation(broken as never, "alice", env)).toBeNull();
+    const onFailure = vi.fn();
+    expect(await resolveWorkstation(broken as never, "alice", env, onFailure)).toBeNull();
+    expect(onFailure).toHaveBeenCalledWith(expect.objectContaining({ reason: "error" }));
   });
 });
 

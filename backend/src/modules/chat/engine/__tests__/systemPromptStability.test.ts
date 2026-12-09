@@ -177,14 +177,6 @@ describe("the chat system prompt", () => {
     expect(first.tools.map((t) => t.function.name)).toEqual(["run_python"]);
     expect(second.tools.map((t) => t.function.name)).toEqual(["run_python"]);
     expect(second.systemPrompt).toBe(first.systemPrompt);
-
-    // A user with no workstation has no tools at all, and still the same
-    // system prompt.
-    vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", "");
-    const toolless = await runTurn(TURN_TWO);
-    expect(toolless.tools).toEqual([]);
-    expect(section(toolless, "no-tools")).toContain("You have no tools in this conversation");
-    expect(toolless.systemPrompt).toBe(first.systemPrompt);
   });
 
   it("names none of the turn's varying facts", async () => {

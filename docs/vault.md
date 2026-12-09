@@ -141,7 +141,8 @@ need no credential.
 ## Limits and follow-ups
 
 - Only the workstation VMs on node-a can use the vault; the development VM
-  lane and turns without a workstation get the tools refused.
+  lane and development's local kernels (which have no VM) get the tools
+  refused.
 - Requests go to port 443 over IPv4. No websockets, compressed responses or
   range requests.
 - The fingerprint pin is set when the web app is built

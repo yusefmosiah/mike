@@ -52,6 +52,16 @@ For local Ollama models, confirm `ollama list` shows an installed model and the
 backend can reach the URL configured by `OLLAMA_BASE_URL`. Refresh Mike after
 installing a model.
 
+## A chat says no workstation is set up, or the workstation is not available
+
+Every conversation runs in a workstation, and a turn without one is refused
+([Chat](chat.md)). "No workstation is set up for your account" means the
+backend has neither `WORKSTATION_POOL` nor `WORKSTATION_USER_IDS` (and, in
+development, no `CODE_MODE_LOCAL_KERNEL_DIR`). "All workstations are in use"
+means the pool is smaller than the number of accounts. The other messages
+(resetting, could not be reached) are passing faults: check the workstation
+host.
+
 ## CourtListener tools are unavailable
 
 See [CourtListener integration](courtlistener.md#troubleshooting) for API-token

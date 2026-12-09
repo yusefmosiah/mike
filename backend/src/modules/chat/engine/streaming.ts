@@ -149,9 +149,19 @@ export type GuestCodeApproval = {
   request: (summary: string, signal?: AbortSignal) => Promise<"once" | "thread" | "denied" | "expired">;
 };
 
-/** What the model is told in a conversation without a workstation to run tools in. */
-export const NO_TOOLS_PROMPT =
-  "TOOLS:\nYou have no tools in this conversation: it has no workstation for them to run in. Answer from the conversation itself. If the request needs a document, a search or anything else only a tool could reach, say so plainly.";
+/**
+ * Every conversation runs in a workstation: code mode is the only mode, so a
+ * turn with nowhere to run Python does not start. What the person is told
+ * when the cause is not one resolveWorkstation already explained.
+ */
+const NO_WORKSTATION_MESSAGE =
+  "Your workstation is not available right now, so this conversation can't continue. Please try again in a moment.";
+/** A shared thread whose starter's account is gone: its workstation went with it. */
+export const WORKSTATION_GONE_MESSAGE =
+  "The workstation this conversation ran in no longer exists, so it can't continue. Start a new conversation.";
+/** A sender who does not own the thread's workstation, on a surface that cannot ask its owner. */
+export const GUEST_WORKSTATION_UNREACHABLE_MESSAGE =
+  "This conversation runs in another person's workstation, which can't be used from here.";
 
 /** What the model is told when a guest's message runs in the host's workstation. */
 export function guestWorkstationPrompt(hostName: string | null, allowed: boolean): string {
@@ -575,13 +585,13 @@ export async function runLLMStream(params: {
    * Whose workstation this turn's code runs in. A shared thread's code runs
    * in the VM of the person who started it, so its Python state and files
    * stay in one place whoever sends the message. Defaults to the sender;
-   * null means no workstation.
+   * null means the starter's account is gone, and the turn does not run.
    */
   workstationUserId?: string | null;
   /**
    * For a sender who does not own that workstation: asks its owner to allow
    * the sender's commands (modules/chat/chat.codeApprovals.ts). Without it,
-   * such a sender gets no workstation.
+   * such a sender's turn does not run.
    */
   guestCode?: GuestCodeApproval | null;
   /**
@@ -658,11 +668,11 @@ export async function runLLMStream(params: {
     : [...WORKSTATION_TOOLS, ...(vaultEnabled() ? VAULT_TOOLS : [])];
   // Code mode is the only mode: the model works through run_python in a
   // persistent kernel in the user's workstation (lib/codemode), and every
-  // tool below is a function there. A conversation without a workstation
-  // has no tools at all.
+  // tool below is a function there. A turn with no kernel to run in does
+  // not start: it is refused below, before the model is called.
   const kernelLauncher = isGuest && !workstation ? null : kernelLauncherFor(workstation);
   const backgroundAgents =
-    !!params.backgroundAgents && !!params.includeSubagents && !!kernelLauncher && !isGuest && !!params.durableTurn && !!conversationId;
+    !!params.backgroundAgents && !!params.includeSubagents && !isGuest && !!params.durableTurn && !!conversationId;
   const memoryEditTarget: MemoryEditTarget | null =
     includeMemory && memoryEdit && (memoryEdit.appWritable || memoryEdit.projectId)
       ? { ...memoryEdit, userId }
@@ -675,13 +685,13 @@ export async function runLLMStream(params: {
     ...(memoryEditTarget ? MEMORY_TOOLS : []),
     // A saved conversation's own history, compacted messages included.
     ...(conversationId ? HISTORY_TOOLS : []),
-    ...(params.includeSubagents && kernelLauncher ? [delegateToolSchema(backgroundAgents)] : []),
+    ...(params.includeSubagents ? [delegateToolSchema(backgroundAgents)] : []),
     ...(backgroundAgents ? AGENT_TOOLS : []),
     ...workstationTools,
     // Publishing pauses for the person, like ask_inputs.
     ...(includeAskInputs && !autoMode && !isGuest && publishingConfig().enabled ? PUBLISH_TOOLS : []),
     // Never for a guest: it is the signed-in person's computer.
-    ...(computers.length > 0 && !isGuest && kernelLauncher ? computerToolsFor(computers) : []),
+    ...(computers.length > 0 && !isGuest ? computerToolsFor(computers) : []),
   ];
   const advertisedTools = [
     ...baseTools,
@@ -700,10 +710,9 @@ export async function runLLMStream(params: {
     : withoutDocumentMutatingTools(advertisedTools);
   // The model sees run_python alone. The calls its code makes come back
   // through runTurnTools and pass every gate.
-  const codeMode = !!kernelLauncher;
-  const pythonSpecs = codeMode ? pythonToolSpecs(activeTools) : [];
+  const pythonSpecs = pythonToolSpecs(activeTools);
   const pythonToolNames = new Set(pythonSpecs.map((spec) => spec.name));
-  const modelTools = codeMode ? [RUN_PYTHON_SCHEMA] : [];
+  const modelTools = [RUN_PYTHON_SCHEMA];
   // Memory as it is now: for tools.read_memory, and for the summary each
   // compaction writes, which replaces the thread's first message.
   const memoryNow = async () =>
@@ -748,7 +757,7 @@ export async function runLLMStream(params: {
   // varies from turn to turn is turn context (lib/llm/turnContext.ts), which
   // the runtime sends with the user's message only when it changed.
   const systemPrompt = memory.systemPrompt;
-  const pythonSession = codeMode && conversationId
+  const pythonSession = conversationId
     ? pythonSessionPromptSection(kernels.knownNames(conversationId))
     : null;
   const turnContext: TurnContextSection[] = [
@@ -762,9 +771,8 @@ export async function runLLMStream(params: {
       : []),
     // Code mode: the guide, fixed, and the tool index, which changes only
     // when the tool set does (a connector added, say), so only it is re-sent.
-    ...(codeMode
-      ? [{ key: "code-mode", text: CODE_MODE_GUIDE }, { key: "tool-index", text: pythonToolIndex(pythonSpecs) }]
-      : [{ key: "no-tools", text: NO_TOOLS_PROMPT }]),
+    { key: "code-mode", text: CODE_MODE_GUIDE },
+    { key: "tool-index", text: pythonToolIndex(pythonSpecs) },
     ...(pythonSession ? [{ key: "python-session", text: pythonSession }] : []),
     ...(isGuest && workstation
       ? [{ key: "workstation", text: guestWorkstationPrompt(guestCode?.hostName ?? null, guestAllowed) }]
@@ -1031,8 +1039,16 @@ export async function runLLMStream(params: {
   let waitingOnUser = false;
   try {
     throwIfAborted(signal);
-    if (workstationProvisioning.failure && !kernelLauncher && guestAllowed) {
-      throw new UserFacingError(workstationProvisioning.failure.message);
+    // No workstation, no turn. resolveWorkstation says why when it knows
+    // (the pool is full, the VM is resetting or could not be reached).
+    if (!kernelLauncher) {
+      throw new UserFacingError(
+        !workstationOwner
+          ? WORKSTATION_GONE_MESSAGE
+          : isGuest && !guestCode
+            ? GUEST_WORKSTATION_UNREACHABLE_MESSAGE
+            : workstationProvisioning.failure?.message ?? NO_WORKSTATION_MESSAGE,
+      );
     }
     // A guest working in the host's VM could read anything lent to it: the
     // vault revokes the VM's leases now, lends it nothing until this turn
@@ -1282,7 +1298,7 @@ export async function runLLMStream(params: {
       /** A subagent's own kernel and functions; the conversation's by default. */
       child?: { key: string; tools: KernelToolSpec[] },
     ): Promise<string> => {
-      if (!kernelLauncher || (scope === "child") !== !!child) {
+      if ((scope === "child") !== !!child) {
         return JSON.stringify({ error: `Tool '${RUN_PYTHON_TOOL}' is not available.` });
       }
       const code = typeof call.input.code === "string" ? call.input.code : "";
@@ -1799,7 +1815,7 @@ export async function runLLMStream(params: {
     };
 
     let delegation: Awaited<ReturnType<typeof createSubagentHost>> | null = null;
-    if (params.includeSubagents && codeMode) {
+    if (params.includeSubagents) {
       try {
         delegation = await createSubagentHost({
           db,

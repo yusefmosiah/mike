@@ -944,20 +944,13 @@ export async function handleMemoryConsolidation(
   const personalisation = savedPersonalisationForPrompt(settings.personalisation);
 
   // The review's Python runs in the person's workstation, as the
-  // conversation's does; without one there is nothing to run it in.
+  // conversation's does. Everyone has one, so not reaching it (the pool is
+  // full, the VM is resetting) is a failure to retry, like a kernel that
+  // will not start, never a review to skip.
   const launcher = kernelLauncherFor(await resolveWorkstation(db, state.actor_user_id));
   if (!launcher) {
-    for (const file of files) {
-      await recordResult({
-        db,
-        jobId: job.id,
-        file: file.file,
-        outcome: "no_change",
-        revision: numeric(file.file.revision),
-      });
-      outcomes[file.file.scope] = "no_change";
-    }
-    return finishIdle({ skipped: "no_workstation", outcomes });
+    await refreshJobFileStatuses({ db, job, state, status: "scheduled" });
+    throw memoryScopeFailure(new Error("memory_review_workstation_unavailable"));
   }
   const kernelKey = `memory-review-${randomUUID()}`;
 
