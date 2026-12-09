@@ -45,6 +45,8 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
+import { configureAppTarget, hasUiTestTarget, UI_TEST_TARGET_ID } from "./ios-project.mjs";
+
 const app = new URL("../ios/App/App/", import.meta.url).pathname;
 const plist = `${app}Info.plist`;
 const buddy = (command, quiet = false) =>
@@ -530,41 +532,28 @@ writeFileSync(
 {
   const source = readFileSync(pbxPath, "utf8");
   const settings = [
-    `"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]" = ${catalystEntitlements};`,
+    ['"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]"', catalystEntitlements],
     // iOS strips dead code by default and the Mac's Debug build does not.
     // Two Rust static libraries (FluidAudio's NemoTextProcessing and
     // Phonon's core) each carry Rust's std; without stripping the linker
     // loads both copies and fails on `_rust_eh_personality`.
-    '"DEAD_CODE_STRIPPING[sdk=macosx*]" = YES;',
-    "DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER = NO;",
-    '"ENABLE_HARDENED_RUNTIME[sdk=macosx*]" = YES;',
+    ['"DEAD_CODE_STRIPPING[sdk=macosx*]"', "YES"],
+    ["DERIVE_MACCATALYST_PRODUCT_BUNDLE_IDENTIFIER", "NO"],
+    ['"ENABLE_HARDENED_RUNTIME[sdk=macosx*]"', "YES"],
     // Apple silicon only: Phonon's core has no Intel slice (nor does the
     // Catalyst one built by mac:deps), and the models need the Neural Engine.
-    '"EXCLUDED_ARCHS[sdk=macosx*]" = x86_64;',
-    "MIKE_DEVICE_NAME = iPhone;",
-    '"MIKE_DEVICE_NAME[sdk=macosx*]" = Mac;',
-    "SUPPORTS_MACCATALYST = YES;",
-    "SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD = NO;",
+    ['"EXCLUDED_ARCHS[sdk=macosx*]"', "x86_64"],
+    ["MIKE_DEVICE_NAME", "iPhone"],
+    ['"MIKE_DEVICE_NAME[sdk=macosx*]"', "Mac"],
+    ["SUPPORTS_MACCATALYST", "YES"],
+    ["SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD", "NO"],
   ];
-  // Each setting is added to both of the App target's configurations (the
-  // ones with its bundle identifier) when missing, so a project configured
-  // before a setting existed gets it too.
-  let next = source;
-  for (const setting of settings) {
-    if (next.includes(setting)) continue;
-    const added = next.replace(
-      /(\t+)PRODUCT_BUNDLE_IDENTIFIER = com\.firm\.mike;\n/g,
-      (line, tabs) => `${line}${tabs}${setting}\n`,
-    );
-    if (added === next) throw new Error("could not find the App target's build settings in project.pbxproj");
-    next = added;
-  }
-  // The App target's device family: iPhone, iPad and Mac (Optimize for Mac).
-  next = next.replace(
-    // (Within the same configuration: no line may close it.)
-    /(PRODUCT_BUNDLE_IDENTIFIER = com\.firm\.mike;\n(?:\t+(?=[^\t}]).*\n)*?\t+)TARGETED_DEVICE_FAMILY = "1,2";/g,
-    '$1TARGETED_DEVICE_FAMILY = "1,2,6";',
-  );
+  // Each setting goes into both of the App target's configurations when
+  // missing, so a project configured before a setting existed gets it too,
+  // and the device family gains the Mac ("Optimize for Mac"). The project
+  // may have been re-saved by Xcode or carry its own bundle identifier
+  // (ios-project.mjs).
+  const next = configureAppTarget(source, settings);
   if (next !== source) writeFileSync(pbxPath, next);
 }
 
@@ -597,14 +586,16 @@ writeFileSync(
 }
 
 const pbx = readFileSync(pbxPath, "utf8");
-if (!pbx.includes("MIKE_UI_TESTS")) {
+// Xcode drops the marker comment when it re-saves the project, so the
+// target's own fixed id is what says it is there (ios-project.mjs).
+if (!hasUiTestTarget(pbx)) {
   const appTarget = /(\w{24}) \/\* App \*\/ = \{\n\t*isa = PBXNativeTarget;/.exec(pbx)?.[1];
   const project = /rootObject = (\w{24})/.exec(pbx)?.[1];
   if (!appTarget || !project) throw new Error("could not find the App target in project.pbxproj");
   const id = {
     sourceRef: "A1B2C3D4E5F60718293A4B01", sourceBuild: "A1B2C3D4E5F60718293A4B02",
     product: "A1B2C3D4E5F60718293A4B03", group: "A1B2C3D4E5F60718293A4B04",
-    target: "A1B2C3D4E5F60718293A4B05", sources: "A1B2C3D4E5F60718293A4B06",
+    target: UI_TEST_TARGET_ID, sources: "A1B2C3D4E5F60718293A4B06",
     frameworks: "A1B2C3D4E5F60718293A4B07", resources: "A1B2C3D4E5F60718293A4B08",
     proxy: "A1B2C3D4E5F60718293A4B09", dependency: "A1B2C3D4E5F60718293A4B0A",
     list: "A1B2C3D4E5F60718293A4B0B", debug: "A1B2C3D4E5F60718293A4B0C", release: "A1B2C3D4E5F60718293A4B0D",
