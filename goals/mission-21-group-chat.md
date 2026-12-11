@@ -66,7 +66,7 @@ finish:
   artifact: >-
     (1) Shared-thread personal-tool fence in backend/src/modules/chat/engine/streaming.ts;
     (2) packages/pqolm/ hybrid handshake crate (Rust + WASM + Go cross-check + NIST/Wycheproof/negative vectors);
-    (3) Patched matrix-sdk-crypto build (WASM + native Swift/Kotlin FFI) implementing spec rev 2.1 with durable
+    (3) Patched matrix-sdk-crypto build (WASM + native Swift/Kotlin FFI) implementing spec revision 3 with durable
     replay store and no classical fallback;
     (4) Reproducible stock Matrix homeserver stack (local two-home Docker federation harness + staging config)
     and Mike-to-Matrix identity/device bridge;
@@ -80,7 +80,7 @@ finish:
       proves: "Sender's personal connectors and personal computer tools are neither advertised nor callable in any shared-audience turn"
       evidence_class: "automated unit and route integration test suite (CI green)"
     - action: "Run packages/pqolm native, WASM, and Go cross-check suites against NIST ACVP, Wycheproof, positive/negative handshake vectors, and matrix-sdk-crypto durability/crash/two-tab replay tests"
-      proves: "x.olm-mlkem768.v2 matches the specification byte-for-byte, fails closed on every invalid/replayed/downgraded input, commits seed erasure and replay state atomically, and refuses classical Olm sessions and server key backup"
+      proves: "x.olm-mlkem768.v3 matches the specification byte-for-byte, fails closed on every invalid/replayed/downgraded input, commits seed erasure and replay state atomically, and refuses classical Olm sessions and server key backup"
       evidence_class: "reproducible automated crypto test suite and vector transcripts"
     - action: "Exchange 1:1 DM and group messages between two accounts on two independent federated Matrix homeservers (web and signed bundled mobile build) while inspecting both homeservers' databases/events and placing an unmodified stock Matrix client in the same room"
       proves: "Homeservers store only ciphertext, federation delivery/ordering/reconnect work across two homes, the stock Matrix client receives no keys and cannot decrypt or send, and unverified/unpinned devices or unaccepted invites are refused"
@@ -194,11 +194,11 @@ stations:
     class: yellow
     review: one seat
     depends_on: [S0]
-    carrier: "branch feat/pqolm-handshake-crate (Opus 5.5 worker lane, isolated worktree)"
-    status: working
+    carrier: "main e6a897ce (local, unpushed; 7db3c249 crate + 8fa79914 CI wiring + e6a897ce review fix)"
+    status: landed
   - id: S3
     name: matrix-sdk-crypto hybrid handshake integration (Choir R2a)
-    scope: "Patch/extend matrix-sdk-crypto (upgrading vodozemac to 0.12.0 + packages/pqolm) to implement spec rev 2.1 end-to-end: upload/replenish 50/25 x.mlkem768 one-time keys + last-resort ML-KEM prekey with Curve25519 fallback; durable cross-tab/process lock and atomic transaction for step 9.4-9.11 (seed erasure, replay set SHA256(EK_A||CT) max 10,000, 1h/7d rotation & 14d grace, immediate post-restore retirement); explicit session algorithm records; device-store cross-signing/TOFU pin enforcement (Section 1); strict refusal of classical Olm, key backup, dehydrated devices, and stock room algorithm (rooms use x.megolm.v1.aes-sha2.olm-mlkem768); produce both WASM and native Swift/Kotlin FFI artifacts. Containment gate: if patch cannot stay bounded and maintainable, escalate to custom MLS hub fallback."
+    scope: "Patch/extend matrix-sdk-crypto (upgrading vodozemac to 0.12.0 + packages/pqolm) to implement the handshake specification revision 3 (packages/pqolm/SPEC.md) end-to-end: upload/replenish 50/25 x.mlkem768 one-time keys + last-resort ML-KEM prekey with Curve25519 fallback; durable cross-tab/process lock and atomic transaction for step 9.4-9.11 (seed erasure, replay set SHA256(EK_A||CT) max 10,000, 1h/7d rotation & 14d grace, immediate post-restore retirement); explicit session algorithm records; device-store cross-signing/TOFU pin enforcement (Section 1); strict refusal of classical Olm, key backup, dehydrated devices, and stock room algorithm (rooms use x.megolm.v1.aes-sha2.olm-mlkem768); produce both WASM and native Swift/Kotlin FFI artifacts. Containment gate: if patch cannot stay bounded and maintainable, escalate to custom MLS hub fallback."
     class: red
     review: two seats
     depends_on: [S2]
@@ -222,7 +222,7 @@ stations:
     status: pending
   - id: S6
     name: addressable threads, artifact-only agent delivery, and uniform URL embeds
-    scope: "Give every room a routable thread address and scoped write-only capability for authorized agents (Mike private agents and future Choir computers). Implement write-only agent principals that encrypt outbound x.artifact.embed events (kind: document|image|video|audio|interactive_code|external, url, title, version, mime_type, agent_attribution — zero chat prose) via x.olm-mlkem768.v2 while human devices strictly exclude agent devices from human Megolm key sharing (cryptographically preventing agents from reading human chat). Reject any non-artifact chat message from an agent principal at protocol and client layers. Build a single client-side URL embed renderer treating Mike publications (backend/src/modules/publications/ separate-origin docs, media, interactive HTML), Choir artifacts, and external HTTPS URLs identically (living version sign without notification spam, version-pinned replies, no homeserver preview_url leaks, private agent thread never opened without explicit grant)."
+    scope: "Give every room a routable thread address and scoped write-only capability for authorized agents (Mike private agents and future Choir computers). Implement write-only agent principals that encrypt outbound x.artifact.embed events (kind: document|image|video|audio|interactive_code|external, url, title, version, mime_type, agent_attribution — zero chat prose) via x.olm-mlkem768.v3 while human devices strictly exclude agent devices from human Megolm key sharing (cryptographically preventing agents from reading human chat). Reject any non-artifact chat message from an agent principal at protocol and client layers. Build a single client-side URL embed renderer treating Mike publications (backend/src/modules/publications/ separate-origin docs, media, interactive HTML), Choir artifacts, and external HTTPS URLs identically (living version sign without notification spam, version-pinned replies, no homeserver preview_url leaks, private agent thread never opened without explicit grant)."
     class: orange
     review: one seat
     depends_on: [S5]
@@ -265,7 +265,7 @@ decisions_for_the_owner:
   - id: D-AGENT-WIRE
     question: "How should an authorized agent deliver a structured x.artifact.embed message to an E2EE room's thread address?"
     why: "Determines how E2EE and agent attribution hold simultaneously without letting agents read human messages or faking AI output as human-posted."
-    options: "(a) Write-only outbound agent device: agent holds its own delegated device key, shares its outbound Megolm key to human room members over x.olm-mlkem768.v2, posts only x.artifact.embed events, and human devices never share human Megolm keys with it; (b) Client-relayed inbox: agent posts artifact payload to a thread-address endpoint and the authorizing human's online client encrypts and relays it with explicit agent-attribution metadata."
+    options: "(a) Write-only outbound agent device: agent holds its own delegated device key, shares its outbound Megolm key to human room members over x.olm-mlkem768.v3, posts only x.artifact.embed events, and human devices never share human Megolm keys with it; (b) Client-relayed inbox: agent posts artifact payload to a thread-address endpoint and the authorizing human's online client encrypts and relays it with explicit agent-attribution metadata."
     default: "(a) Write-only outbound agent device (works when the human's phone is asleep, cryptographically guarantees agents cannot decrypt human chat, and cleanly attributes embeds to the agent; clients reject any non-artifact chat message from agent devices)."
   - id: D-HOMESERVER
     question: "Which stock Matrix homeserver do we run for our staging homes (S4/S9)?"
@@ -321,8 +321,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S2 (port & harden packages/pqolm; Opus 5.5 worker lane). S1 landed on local main, awaiting push + CI."
-  source_ref: "main d14047c4 (local; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration): read-only patch sizing in progress for the GC-1 containment gate. S1 and S2 landed on local main, awaiting push + CI."
+  source_ref: "main e6a897ce (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
@@ -334,7 +334,7 @@ now:
   conjecture:
     id: GC-1
     calibration_claim: "none (this repository has no docs/calibration/claude-ledger.md)"
-    claim: "Integrating our hybrid ML-KEM-768 + X25519 handshake (x.olm-mlkem768.v2) into matrix-sdk-crypto with fail-closed refusal of classical Olm, paired with write-only addressable thread artifact delivery (x.artifact.embed over URL resources), delivers federated end-to-end encrypted human group chat across web and signed mobile builds without writing a custom messaging server or turning rooms into agent chat."
+    claim: "Integrating our hybrid ML-KEM-768 + X25519 handshake (x.olm-mlkem768.v3) into matrix-sdk-crypto with fail-closed refusal of classical Olm, paired with write-only addressable thread artifact delivery (x.artifact.embed over URL resources), delivers federated end-to-end encrypted human group chat across web and signed mobile builds without writing a custom messaging server or turning rooms into agent chat."
     test: "S3 builds matrix-sdk-crypto (WASM + native FFI) and passes NIST/Wycheproof/Go vectors, crash-safe replay tests, two-homeserver federation, and stock-client shut-out; S6 proves write-only agent artifact embeds cannot decrypt human chat and clients reject agent chat prose."
     edge: resource
     delta_o: "S3 patch of matrix-sdk-crypto (~72k-line crate) establishing whether the hybrid handshake remains contained and cleanly rebaseable, or forces fallback to a custom MLS hub."
@@ -344,17 +344,17 @@ now:
       - docs/reports/group-chat-handoff-2026-12-10.md
       - "~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/browser-result.txt"
   decision:
-    what: "Stock Matrix homeservers + x.olm-mlkem768.v2 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
+    what: "Stock Matrix homeservers + x.olm-mlkem768.v3 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
     kind: architecture
     status: settled
     evidence_ref: docs/reports/group-chat-handoff-2026-12-10.md
     owner_ratification_ref: "owner_rulings 2026-12-09 and 2026-12-10"
   belief:
-    believed_state: "Main is fast-forwarded to 4f1316b0, the 2026-12-10 addressable-thread / artifact-only clarification is recorded in docs/reports/group-chat-handoff-2026-12-10.md, S1's connector and personal-computer leak is directly confirmed in backend/src/modules/chat/engine/streaming.ts:640-700, exp-pqolm scratch code is intact on disk, and backend/src/modules/publications/ already provides separate-origin URL hosting for documents, media, and interactive HTML."
+    believed_state: "S1 (connector fence, d14047c4) and S2 (packages/pqolm at spec revision 3, e6a897ce) are on local main, each reviewed by one independent seat and re-verified by the orchestrator; neither is pushed, so no CI or deploy receipt exists. The crate keeps prekey seeds, replay sets and the fallback-key record in memory only; persistence is S3 work."
     main_uncertainty: "Containment and maintenance surface of patching matrix-sdk-crypto in S3 for durable hybrid sessions, atomic replay storage, and write-only agent Megolm exclusion across WASM and native mobile FFI."
-    next_observation: "S1 branch passing unit/integration tests and CI, followed by S2 packages/pqolm vector pass and S3 matrix-sdk-crypto patch sizing."
+    next_observation: "S3 patch sizing against a pinned upstream matrix-rust-sdk commit: containment verdict, integration shape, and whether PrekeyStore persistence and the fallback-key record can share the SDK's atomic store transaction."
   blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
-  next_action: "Claude Fable 5.2 orchestrator spawns isolated Claude Opus 5.5 workers in parallel for S1 (shared-thread personal tool fence in streaming.ts) and S2 (port & harden exp-pqolm into packages/pqolm), then drives S3 through S10 end-to-end under the mission's acceptance and owner-gate boundaries."
+  next_action: "Read the S3 sizing verdict. If contained: delegate S3 work packages to Opus 5.5 builders with two independent review seats. If not contained: stop and escalate per GC-1. Push of main (CI + staging app deploy) awaits the owner's word."
 
 receipts:
   - id: S1
@@ -366,6 +366,17 @@ receipts:
       - "Independent one-seat review of frozen 8a33267a (Opus 5.5): pass with non-blocking findings. Adopted: finding 1 (approval answered after sharing) fixed in d14047c4. Deferred to the owner: vault tools and personalisation in owner-sent shared turns; background subagent started privately before a share; computer-tool name list nit."
       - "Not yet: pushed_commit, ci, deploy (push to main triggers CI and the staging app deploy; awaiting word)"
     rollback_ref: "git revert d14047c4 8a33267a"
+    disposition: "landed locally; proved pending push + CI"
+  - id: S2
+    boundary: implement
+    identity: "main e6a897ce (7db3c249 packages/pqolm at spec revision 3, 8fa79914 CI wiring, e6a897ce review fix); local, not pushed"
+    proof_refs:
+      - "packages/pqolm/verify.sh: exit 0, 24 checks, in a fresh checkout of the frozen candidate (orchestrator rerun) and again after the review fix"
+      - "80 NIST ACVP + 575 Wycheproof ML-KEM vectors (upstream blob hashes confirmed by the reviewer); 16 handshake vectors (8 Rust-made, 8 Go-made, all four LR/FB combinations) equal across native Rust, WASM and Go; 22 negative vectors; 81 native + 20 WASM tests"
+      - "D-HANDSHAKE-V21 default applied: one byte FB bound after OTK_B; session algorithm and derivation label bumped to x.olm-mlkem768.v3; x.mlkem768 and x.megolm.v1.aes-sha2.olm-mlkem768 unchanged; no freshness timestamp"
+      - "Independent one-seat review of frozen d6c9cedd (Opus 5.5): pass with non-blocking findings. Adopted: WASM create_inbound failing after keys were spent (e6a897ce). Deferred to S3: PrekeyStore has no persistence/pickle and its fallback-key record is a second source of truth beside the vodozemac account; two-phase accept; run one vector through create_outbound/create_inbound with injected randomness; use the SDK's canonical JSON. Deferred nits: per-file Wycheproof valid/invalid counts; one missing nothing-spent snapshot; seed copies on map growth."
+      - "Not yet: pushed_commit, ci (.github/workflows/pqolm.yml has never run). Not an independent cryptographic audit."
+    rollback_ref: "git revert e6a897ce 8fa79914 7db3c249"
     disposition: "landed locally; proved pending push + CI"
 ---
 
@@ -382,7 +393,7 @@ mission for this repository.
 1. **Human-only federated rooms on stock Matrix homeservers.** Direct messages
    (2 people) and group chats (3+ people) run on stock Matrix homeservers so
    federation, sync, moderation, and reporting are not re-invented.
-2. **Hybrid ML-KEM-768 + X25519 session setup (`x.olm-mlkem768.v2`), fail-closed.**
+2. **Hybrid ML-KEM-768 + X25519 session setup (`x.olm-mlkem768.v3`), fail-closed.**
    Room keys (`x.megolm.v1.aes-sha2.olm-mlkem768`) travel only over our hybrid
    handshake built on `vodozemac 0.12.0` + `ml-kem 0.3.7`. Classical Olm
    sessions, server-side key backup, and dehydrated devices are refused. This
