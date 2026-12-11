@@ -3,8 +3,9 @@
 # series to the pinned upstream commits, enforce the containment tripwires,
 # build every crate that matters with and without the x-hybrid-olm feature,
 # run upstream's own matrix-sdk-crypto unit tests with the feature off and
-# on, and run the series' own tests (series-tests/) both ways. Run it from
-# anywhere; it stops at the first failure and exits non-zero.
+# on, run the series' own tests (series-tests/) both ways, and build and
+# test the browser binding (wasm-binding/). Run it from anywhere; it stops
+# at the first failure and exits non-zero.
 #
 #   packages/matrix-crypto/verify.sh       everything
 #   npm run verify -- matrix-crypto        the same, from the repository root
@@ -13,9 +14,13 @@
 # installed on first use, with the wasm32 target), and network access to
 # github.com (apply.sh clones upstream anonymously over https) and crates.io.
 # The IndexedDB tests need wasm-pack and Google Chrome (wasm-pack fetches the
-# matching chromedriver). Without them this script fails, unless
-# MATRIX_CRYPTO_SKIP_BROWSER=1 acknowledges that the browser tests are
-# skipped; the skip is then printed in the result.
+# matching chromedriver). The browser binding (wasm-binding/) needs wasm-pack,
+# binaryen's wasm-opt, Node 22 with npm (its build installs Babel from
+# wasm-binding/package-lock.json), clang with the wasm32 target, and Chrome
+# for its browser test (see wasm-binding/build.sh). Without wasm-pack, Chrome
+# or wasm-opt this script fails, unless MATRIX_CRYPTO_SKIP_BROWSER=1
+# acknowledges that what needs them is skipped; the skip is then printed in
+# the result.
 # Build output goes to target/ in this directory; the clones to .upstream/.
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -117,7 +122,8 @@ series_guards() {
 	local brand files
 	brand=$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$here/../brand/brand.json")
 	# The patches, and the crates of ours they build with.
-	files=$(series_files sdk; series_files wasm; find "$here/glue" "$here/series-tests" "$here/idb-tests" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*')
+	files=$(series_files sdk; series_files wasm; find "$here/glue" "$here/series-tests" "$here/idb-tests" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*'
+		find "$here/wasm-binding" -type f \( -name '*.rs' -o -name 'Cargo.toml' -o -name '*.mjs' -o -name '*.sh' -o -name '*.html' -o -name 'package.json' -o -name NOTICE \) -not -path '*/node_modules/*')
 	# Protocol and code identifiers stay free of the product name (and of any
 	# claim the audit has not cleared).
 	# shellcheck disable=SC2086
@@ -152,9 +158,16 @@ $extra"
 	[ -z "$extra" ] || die "idb-tests/Cargo.lock resolves packages that locks/sdk.Cargo.lock does not:
 $extra"
 	echo "  idb-tests: every package as in locks/sdk.Cargo.lock"
+	# The browser binding's crate builds on the binding's tree: as
+	# locks/wasm.Cargo.lock resolves it.
+	extra=$(comm -23 <(lock_entries "$here/wasm-binding/Cargo.lock") <(lock_entries "$(lock_file wasm)") |
+		grep -v '^name = "hybrid-crypto-wasm"' || true)
+	[ -z "$extra" ] || die "wasm-binding/Cargo.lock resolves packages that locks/wasm.Cargo.lock does not:
+$extra"
+	echo "  wasm-binding: every package as in locks/wasm.Cargo.lock"
 }
 # One line per [[package]] entry of a lockfile: name, version and source.
-lock_entries() { awk '/^\[\[package\]\]/ {if (e) print e; e = ""; next} /^(name|version|source) = / {e = e $0 " "} END {if (e) print e}' "$1" | sort; }
+lock_entries() { awk '/^\[\[package\]\]/ {if (e) print e; e = ""; p = 1; next} p && /^(name|version|source) = / {e = e $0 " "} END {if (e) print e}' "$1" | sort; }
 run "series and lockfile guards" series_guards
 
 # ---- 4. Builds. Every cargo call is --locked against the committed lockfile.
@@ -652,6 +665,55 @@ if [ "$browser" = chrome ]; then
 	same "matrix-sdk-indexeddb, feature on" "$(outcomes "$tmp/idb-off.log")" "$(outcomes "$tmp/idb-on.log")"
 fi
 
+# ---- 8. The browser binding (wasm-binding/, outside upstream): the crate
+# builds (release, as it would ship), exports exactly upstream's binding plus
+# its additions, and works from JavaScript: two machines end to end in Node
+# (in-memory store) and in headless Chrome (IndexedDB, with a reload).
+binding_pkg="$here/target/binding-pkg/release"
+binding_upstream="$here/target/binding-pkg/upstream"
+binding_node_tests=18
+binding_build() {
+	command -v node >/dev/null || die "the browser binding needs Node 22 (node is not on PATH)"
+	[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ] || die "the browser binding needs Node 22 or newer, found $(node --version)"
+	"$here/wasm-binding/build.sh" --out "$binding_pkg"
+}
+binding_exports() {
+	"$here/wasm-binding/build.sh" --upstream "$binding_upstream"
+	node "$here/wasm-binding/export-check.mjs" "$binding_upstream" "$binding_pkg"
+}
+binding_node() {
+	(cd "$here/wasm-binding" && HYBRID_BINDING_PKG="$binding_pkg" node --test tests/binding.test.mjs) 2>&1 | tee "$1"
+	[ "${PIPESTATUS[0]}" = 0 ] || return 1
+	grep -q "^# pass $binding_node_tests\$" "$1" && grep -q '^# fail 0$' "$1" ||
+		die "the binding's Node tests: expected $binding_node_tests passing and none failing"
+}
+binding_browser() { node "$here/wasm-binding/tests/browser.mjs" "$binding_pkg"; }
+# Sizes of the shipped module (raw, gzip -9, brotli 11), recorded in README.
+binding_sizes() {
+	node -e '
+		const { readFileSync } = require("node:fs");
+		const z = require("node:zlib");
+		const b = readFileSync(process.argv[1]);
+		const br = z.brotliCompressSync(b, { params: { [z.constants.BROTLI_PARAM_QUALITY]: 11, [z.constants.BROTLI_PARAM_SIZE_HINT]: b.length } });
+		console.log(`release module: ${b.length} bytes raw, ${z.gzipSync(b, { level: 9 }).length} gzip -9, ${br.length} brotli 11`);
+	' "$binding_pkg/pkg/matrix_sdk_crypto_wasm_bg.wasm"
+}
+binding=skipped
+if command -v wasm-pack >/dev/null && command -v wasm-opt >/dev/null; then
+	binding=built
+elif [ "${MATRIX_CRYPTO_SKIP_BROWSER:-}" != 1 ]; then
+	die "the browser binding needs wasm-pack and binaryen's wasm-opt; install them, or set MATRIX_CRYPTO_SKIP_BROWSER=1 to skip it knowingly"
+fi
+if [ "$binding" = built ]; then
+	run "browser binding: build (release)" binding_build
+	run "browser binding: exports are upstream's plus the additions" binding_exports
+	run "browser binding: two machines from JavaScript, in Node" binding_node "$tmp/binding-node.log"
+	if [ "$browser" = chrome ]; then
+		run "browser binding: two machines on IndexedDB in headless Chrome, and a reload" binding_browser
+	fi
+	binding_size=$(binding_sizes)
+fi
+
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
 echo "upstream matrix-sdk-crypto tests: feature on:  $(counts "$tmp/on.log")"
@@ -668,6 +730,12 @@ if [ "$browser" = chrome ]; then
 	echo "                                                 feature on:  $(totals "$tmp/idb-on.log")"
 else
 	echo "IndexedDB browser tests: SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1): not verified"
+fi
+if [ "$binding" = built ]; then
+	echo "browser binding: exports checked; Node tests: $(sed -nE 's/^# pass ([0-9]+)$/\1 passed/p' "$tmp/binding-node.log"); headless Chrome: $([ "$browser" = chrome ] && echo passed || echo "SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1)")"
+	echo "  $binding_size"
+else
+	echo "browser binding: SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1, no wasm-pack or wasm-opt): not verified"
 fi
 echo
 echo "step times:"
