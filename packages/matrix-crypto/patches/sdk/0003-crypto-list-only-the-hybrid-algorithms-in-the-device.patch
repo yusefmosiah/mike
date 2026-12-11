@@ -15,19 +15,19 @@ session with a device that now lists only the hybrid algorithm; they are
 ignored with the feature on until the hybrid claim and session set-up
 replace that path.
 ---
- crates/matrix-sdk-crypto/src/olm/account.rs   | 39 ++++++++++++++++++-
- .../src/session_manager/sessions.rs           |  4 ++
- 2 files changed, 42 insertions(+), 1 deletion(-)
+ crates/matrix-sdk-crypto/src/olm/account.rs        | 14 +++++++++++++-
+ .../src/session_manager/sessions.rs                |  4 ++++
+ 2 files changed, 17 insertions(+), 1 deletion(-)
 
 diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
-index 2254b56..b9b6140 100644
+index 2254b56..f65bf9e 100644
 --- a/crates/matrix-sdk-crypto/src/olm/account.rs
 +++ b/crates/matrix-sdk-crypto/src/olm/account.rs
 @@ -182,6 +182,7 @@ pub struct StaticAccountData {
  }
  
  impl StaticAccountData {
-+    #[cfg_attr(all(feature = "x-hybrid-olm", not(test)), allow(dead_code))]
++    #[cfg_attr(feature = "x-hybrid-olm", allow(dead_code))]
      const ALGORITHMS: &'static [&'static EventEncryptionAlgorithm] = &[
          &EventEncryptionAlgorithm::OlmV1Curve25519AesSha2,
          #[cfg(feature = "experimental-algorithms")]
@@ -58,36 +58,6 @@ index 2254b56..b9b6140 100644
              keys,
              Default::default(),
          );
-@@ -2223,4 +2235,29 @@ mod tests {
-             "The shared history flag should have been set when we created the new session"
-         );
-     }
-+
-+    #[cfg(feature = "x-hybrid-olm")]
-+    #[test]
-+    fn test_hybrid_device_keys_list_only_the_hybrid_algorithms() {
-+        use crate::types::EventEncryptionAlgorithm as Alg;
-+
-+        let account = Account::with_device_id(user_id(), device_id());
-+        let device_keys = account.device_keys();
-+        let hybrid = [Alg::from(pqolm::ALGORITHM), Alg::from(pqolm::ROOM_ALGORITHM)];
-+        assert_eq!(device_keys.algorithms, hybrid);
-+
-+        // The signed object offers the hybrid session algorithm to the session
-+        // set-up crate's own device check.
-+        let json = serde_json::to_string(&device_keys).unwrap();
-+        pqolm::VerifiedDevice::from_signed_json(&json, user_id().as_str(), device_id().as_str())
-+            .unwrap();
-+
-+        // The list used without the feature names no hybrid algorithm.
-+        let classical: Vec<_> =
-+            super::StaticAccountData::ALGORITHMS.iter().map(|a| a.as_str()).collect();
-+        assert!(
-+            !classical.contains(&pqolm::ALGORITHM) && !classical.contains(&pqolm::ROOM_ALGORITHM)
-+        );
-+        assert!(classical.contains(&"m.olm.v1.curve25519-aes-sha2"));
-+    }
- }
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
 index 6865568..7989550 100644
 --- a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs

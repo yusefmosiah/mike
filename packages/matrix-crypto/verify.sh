@@ -2,8 +2,9 @@
 # The one entry point that checks packages/matrix-crypto end to end: apply the
 # series to the pinned upstream commits, enforce the containment tripwires,
 # build every crate that matters with and without the x-hybrid-olm feature,
-# and run upstream's own matrix-sdk-crypto unit tests with the feature off and
-# on. Run it from anywhere; it stops at the first failure and exits non-zero.
+# run upstream's own matrix-sdk-crypto unit tests with the feature off and
+# on, and run the series' own tests (series-tests/) both ways. Run it from
+# anywhere; it stops at the first failure and exits non-zero.
 #
 #   packages/matrix-crypto/verify.sh       everything
 #   npm run verify -- matrix-crypto        the same, from the repository root
@@ -57,11 +58,24 @@ echo "rust: $(rustc --version)  $(git --version)"
 run "apply.sh: clone the pins and apply the series" ./apply.sh
 
 sdk=$(repo_dir sdk)
+tests_crate="$here/series-tests"
 wasm=$(repo_dir wasm)
 
 # ---- 2. Containment counter and tripwires (no compiling).
+# Lines of the series inside upstream test code: whole files under tests/
+# directories or named *tests.rs / test_helpers.rs, plus the attributes that
+# ignore an upstream test with the feature on. Everything else counts as
+# production code.
+test_paths=('*/tests/*' '*tests.rs' '*test_helpers.rs')
+test_lines() {
+	local dir=$1 sha=$2 in_files attrs
+	in_files=$(git -C "$dir" diff --numstat "$sha" HEAD -- "${test_paths[@]}" | awk '{s += $1 + $2} END {print s + 0}')
+	attrs=$(git -C "$dir" diff -U0 "$sha" HEAD -- . "${test_paths[@]/#/:!}" |
+		grep -cE '^[+-][^+-].*cfg_attr\(feature = "x-hybrid-olm", ignore' || true)
+	echo $((in_files + attrs))
+}
 containment() {
-	local total=0 name dir sha stat ins del
+	local total=0 tests=0 name dir sha stat ins del tst
 	for name in $repos; do
 		dir=$(repo_dir "$name")
 		sha=$(repo_sha "$name")
@@ -72,10 +86,12 @@ containment() {
 		del=$(echo "$stat" | sed -n 's/.* \([0-9][0-9]*\) deletion.*/\1/p')
 		ins=${ins:-0}
 		del=${del:-0}
-		echo "  $name: ${stat:- no changes} → $((ins + del)) lines"
+		tst=$(test_lines "$dir" "$sha")
+		echo "  $name: ${stat:- no changes} → $((ins + del)) lines ($((ins + del - tst)) production, $tst test)"
 		total=$((total + ins + del))
+		tests=$((tests + tst))
 	done
-	echo "containment counter: $total lines added+removed inside upstream files (limit $max_upstream_lines)"
+	echo "containment counter: $total lines added+removed inside upstream files (limit $max_upstream_lines): $((total - tests)) production, $tests test"
 	[ "$total" -le "$max_upstream_lines" ] ||
 		die "the series changes $total lines inside upstream files, over the $max_upstream_lines-line tripwire: not contained, escalate (README.md)"
 
@@ -117,7 +133,17 @@ series_guards() {
 		die "locks/wasm.Cargo.lock still resolves a matrix-rust-sdk crate from git, not from the patched checkout"
 	fi
 	echo "  wasm: every matrix-rust-sdk crate comes from the patched checkout"
+	# The series' own test crate resolves every crate it shares with the
+	# patched workspace to exactly the same package as locks/sdk.Cargo.lock.
+	local extra
+	extra=$(comm -23 <(lock_entries "$tests_crate/Cargo.lock") <(lock_entries "$(lock_file sdk)") |
+		grep -v '^name = "matrix-crypto-series-tests"' || true)
+	[ -z "$extra" ] || die "series-tests/Cargo.lock resolves packages that locks/sdk.Cargo.lock does not:
+$extra"
+	echo "  series-tests: every package as in locks/sdk.Cargo.lock"
 }
+# One line per [[package]] entry of a lockfile: name, version and source.
+lock_entries() { awk '/^\[\[package\]\]/ {if (e) print e; e = ""; next} /^(name|version|source) = / {e = e $0 " "} END {if (e) print e}' "$1" | sort; }
 run "series and lockfile guards" series_guards
 
 # ---- 4. Builds. Every cargo call is --locked against the committed lockfile.
@@ -151,25 +177,10 @@ pqolm_wasm_exports_off() {
 run "pqolm's wasm exports stay out of the binding (feature graph)" pqolm_wasm_exports_off
 
 # ---- 5. Upstream's own matrix-sdk-crypto unit tests, as the regression gate.
-# Upstream's result at the pin (`cargo test -p matrix-sdk-crypto --lib`).
+# Upstream's result at the pin (`cargo test -p matrix-sdk-crypto --lib`):
+# 474 passed, 0 failed, and this one test ignored by upstream itself.
 baseline_passed=474
-baseline_ignored=1
-baseline="$baseline_passed passed; 0 failed; $baseline_ignored ignored"
-# The tests the series adds; each must run and pass with the feature on.
-series_tests=(
-	test::hybrid_olm_crate_links
-	olm::account::tests::test_hybrid_device_keys_list_only_the_hybrid_algorithms
-	types::events::room::encrypted::tests::hybrid::test_hybrid_pre_key_content_round_trips_against_the_session_crate
-	types::events::room::encrypted::tests::hybrid::test_hybrid_normal_content_round_trips_against_the_session_crate
-	types::events::room::encrypted::tests::hybrid::test_hybrid_content_with_a_malformed_x_kem_is_refused
-	olm::session::tests::hybrid::test_hybrid_session_record_survives_the_pickle
-	olm::session::tests::hybrid::test_session_without_a_record_is_never_hybrid
-	olm::session::tests::hybrid::test_an_old_pickle_without_the_record_member_loads
-	olm::session::tests::hybrid::test_a_record_that_does_not_match_its_session_is_refused
-	olm::session::tests::hybrid::test_hybrid_session_record_survives_the_memory_store
-	olm::session::tests::hybrid::test_sending_on_a_hybrid_session_is_not_supported_yet
-	machine::tests::test_hybrid_room_algorithm_encrypts_and_decrypts_with_megolm_v1
-)
+baseline_ignored=store::memorystore::integration_tests::cryptostore_integration_tests::test_save_inbound_group_session_from_old_backup
 # Upstream tests ignored with the feature on: they build a classical Olm
 # session with a device that lists only the hybrid algorithm.
 ignored_with_feature=(
@@ -177,6 +188,30 @@ ignored_with_feature=(
 	session_manager::sessions::tests::test_session_creation_waits_for_keys_query
 	session_manager::sessions::tests::test_failure_handling
 	session_manager::sessions::tests::test_failed_devices_handling
+)
+# The series' own tests, in series-tests/, by the feature they run with.
+series_tests_off=(
+	algorithms::test_device_keys_list_upstreams_algorithms_without_the_feature
+	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
+	room::test_a_hybrid_room_event_is_unknown_without_the_feature
+	to_device::test_hybrid_content_is_unknown_without_the_feature
+)
+series_tests_on=(
+	algorithms::test_device_keys_list_only_the_hybrid_algorithms
+	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
+	room::hybrid::test_a_hybrid_room_event_keeps_its_own_name
+	room::hybrid::test_a_hybrid_room_event_does_not_decrypt_with_its_megolm_session
+	room::hybrid::test_no_room_key_is_made_or_shared_for_a_hybrid_room
+	room::hybrid::test_a_withheld_notice_for_a_hybrid_room_does_not_panic
+	session_record::test_record_survives_the_pickle
+	session_record::test_a_session_without_a_record_is_never_hybrid
+	session_record::test_an_old_pickle_without_the_record_member_loads
+	session_record::test_a_record_that_does_not_match_its_session_is_refused
+	session_record::test_record_survives_the_memory_store
+	session_record::test_a_refused_send_leaves_the_session_unchanged
+	to_device::hybrid::test_pre_key_content_round_trips_against_the_session_crate
+	to_device::hybrid::test_normal_content_round_trips_against_the_session_crate
+	to_device::hybrid::test_content_with_a_malformed_x_kem_is_refused
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -186,35 +221,56 @@ crypto_tests() {
 	sdk_cargo test -p matrix-sdk-crypto --lib "$@" 2>&1 | tee "$out"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
+series_tests() {
+	local out=$1
+	shift
+	(cd "$tests_crate" && CARGO_TARGET_DIR="$here/target/tests" cargo test --lib --locked "$@") 2>&1 | tee "$out"
+	[ "${PIPESTATUS[0]}" = 0 ]
+}
 counts() { grep -E '^test result: ' "$1" | tail -1 | sed -E 's/^test result: [a-zA-Z]+\. //; s/; finished.*//'; }
-passed() { counts "$1" | sed -E 's/^([0-9]+) passed.*/\1/'; }
+# Every test a run reports, one "<outcome> <name>" line each, sorted.
+outcomes() { sed -nE 's/^test (.*) \.\.\. (ok|ignored)(,.*)?$/\2 \1/p' "$1" | sort; }
+# The same from names: outcome, then names.
+expect() {
+	local outcome=$1
+	shift
+	printf "$outcome %s\n" "$@"
+}
+same() {
+	diff <(echo "$2") <(echo "$3") >"$tmp/diff" ||
+		die "$1: the tests run differ from the expected ones (< expected, > run):
+$(cat "$tmp/diff")"
+}
 
 run "matrix-sdk-crypto unit tests, feature off" crypto_tests "$tmp/off.log"
 run "matrix-sdk-crypto unit tests, feature on" crypto_tests "$tmp/on.log" --features x-hybrid-olm
 # Feature off: exactly upstream's own result at the pin.
-[ "$(counts "$tmp/off.log" | cut -d';' -f1-3)" = "$baseline" ] ||
-	die "feature off: expected upstream's baseline ($baseline), got: $(counts "$tmp/off.log")"
-# Feature on: nothing fails (the test run's exit code), at least as many pass
-# as upstream's baseline, every test the series adds ran and passed, and the
-# only upstream tests not run are upstream's own ignored one and those listed
-# in ignored_with_feature.
-on_passed=$(passed "$tmp/on.log")
-on_ignored=$(counts "$tmp/on.log" | sed -E 's/.* ([0-9]+) ignored.*/\1/')
-[ -n "$on_passed" ] && [ "$on_passed" -ge "$baseline_passed" ] ||
-	die "feature on: ${on_passed:-?} tests passed, fewer than upstream's $baseline_passed"
-[ "$on_ignored" = $((baseline_ignored + ${#ignored_with_feature[@]})) ] ||
-	die "feature on: $on_ignored tests ignored, expected $baseline_ignored + ${#ignored_with_feature[@]} (ignored_with_feature)"
-for t in "${series_tests[@]}"; do
-	grep -qxF "test $t ... ok" "$tmp/on.log" || die "feature on: the series test $t did not run and pass"
-done
-for t in "${ignored_with_feature[@]}"; do
-	grep -qE "^test ${t//./\\.} \.\.\. ignored" "$tmp/on.log" || die "feature on: $t was expected to be ignored"
-done
-echo "feature on: ${#series_tests[@]} series tests passed; ${#ignored_with_feature[@]} upstream tests ignored as listed"
+[ "$(counts "$tmp/off.log" | cut -d';' -f1-3)" = "$baseline_passed passed; 0 failed; 1 ignored" ] ||
+	die "feature off: expected upstream's baseline ($baseline_passed passed, 0 failed, 1 ignored), got: $(counts "$tmp/off.log")"
+[ "$(outcomes "$tmp/off.log" | grep '^ignored ')" = "ignored $baseline_ignored" ] ||
+	die "feature off: the ignored test is not upstream's own $baseline_ignored"
+# Feature on: exactly the same upstream tests, each with the same outcome,
+# except the listed ones, which are ignored. A test that vanishes, appears,
+# fails or is ignored without being listed fails here.
+off_outcomes=$(outcomes "$tmp/off.log")
+printf '%s\n' "${ignored_with_feature[@]}" >"$tmp/listed"
+expected_on=$(echo "$off_outcomes" | awk 'NR == FNR { skip[$0] = 1; next }
+	{ if ($2 in skip) print "ignored " $2; else print }' "$tmp/listed" - | sort)
+same "matrix-sdk-crypto, feature on" "$expected_on" "$(outcomes "$tmp/on.log")"
+[ "$(echo "$expected_on" | grep -c '^ignored ')" = $((1 + ${#ignored_with_feature[@]})) ] ||
+	die "feature on: an entry of ignored_with_feature is not an upstream test that passes with the feature off"
+echo "feature on: every upstream test accounted for; ${#ignored_with_feature[@]} ignored as listed"
+
+run "series tests, feature off" series_tests "$tmp/series-off.log"
+run "series tests, feature on" series_tests "$tmp/series-on.log" --features x-hybrid-olm
+same "series tests, feature off" "$(expect ok "${series_tests_off[@]}" | sort)" "$(outcomes "$tmp/series-off.log")"
+same "series tests, feature on" "$(expect ok "${series_tests_on[@]}" | sort)" "$(outcomes "$tmp/series-on.log")"
 
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
 echo "upstream matrix-sdk-crypto tests: feature on:  $(counts "$tmp/on.log")"
+echo "series tests:                     feature off: $(counts "$tmp/series-off.log")"
+echo "series tests:                     feature on:  $(counts "$tmp/series-on.log")"
 echo
 echo "step times:"
 printf '  %s\n' "${summary[@]}"

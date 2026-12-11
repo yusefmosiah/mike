@@ -20,20 +20,26 @@ a session that is not Olm v2, fails with the new
 `SessionUnpickleError::HybridRecordMismatch`; a record of another
 algorithm does not deserialize.
 
-Sending on a session with a record fails as an unsupported algorithm
-rather than reaching `unreachable!()`; a later patch adds it. The link
-check's placeholder import goes, now that the crate is used.
+`Session::encrypt` on a session with a record fails as an unsupported
+algorithm before the Olm ratchet moves; a later patch adds sending. The
+link check's placeholder import goes, now that the crate is used.
+
+A store written with the feature on must not be opened by a build
+without it (or an older one): such a build ignores the record, re-saves
+the session without it, and the session is then reported as classical.
 
 matrix-sdk-crypto-ffi builds a `PickledSession` when migrating libolm
-sessions; with its x-hybrid-olm feature it sets no record there.
+sessions; with its x-hybrid-olm feature it sets no record there. A
+binding's x-hybrid-olm feature must be on whenever matrix-sdk-crypto's
+is, or that binding does not compile.
 ---
- bindings/matrix-sdk-crypto-ffi/src/lib.rs   |   3 +
- crates/matrix-sdk-crypto/Cargo.toml         |   3 +-
- crates/matrix-sdk-crypto/src/error.rs       |   6 +
- crates/matrix-sdk-crypto/src/lib.rs         |   5 -
- crates/matrix-sdk-crypto/src/olm/account.rs |   4 +
- crates/matrix-sdk-crypto/src/olm/session.rs | 237 ++++++++++++++++++++
- 6 files changed, 251 insertions(+), 7 deletions(-)
+ bindings/matrix-sdk-crypto-ffi/src/lib.rs   |  3 ++
+ crates/matrix-sdk-crypto/Cargo.toml         |  3 +-
+ crates/matrix-sdk-crypto/src/error.rs       |  6 +++
+ crates/matrix-sdk-crypto/src/lib.rs         |  5 ---
+ crates/matrix-sdk-crypto/src/olm/account.rs |  4 ++
+ crates/matrix-sdk-crypto/src/olm/session.rs | 42 +++++++++++++++++++++
+ 6 files changed, 56 insertions(+), 7 deletions(-)
 
 diff --git a/bindings/matrix-sdk-crypto-ffi/src/lib.rs b/bindings/matrix-sdk-crypto-ffi/src/lib.rs
 index 0952a58..cf94cb6 100644
@@ -81,7 +87,7 @@ index 6ab5302..2a9d75b 100644
  
  /// Error type describing different errors that happen when we check or create
 diff --git a/crates/matrix-sdk-crypto/src/lib.rs b/crates/matrix-sdk-crypto/src/lib.rs
-index b765684..7223845 100644
+index 0232890..8225553 100644
 --- a/crates/matrix-sdk-crypto/src/lib.rs
 +++ b/crates/matrix-sdk-crypto/src/lib.rs
 @@ -19,11 +19,6 @@
@@ -97,7 +103,7 @@ index b765684..7223845 100644
  mod ciphers;
  #[cfg(feature = "unstable-msc3814")]
 diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
-index 1537761..7eb0436 100644
+index 3abc3a8..895c02e 100644
 --- a/crates/matrix-sdk-crypto/src/olm/account.rs
 +++ b/crates/matrix-sdk-crypto/src/olm/account.rs
 @@ -1020,6 +1020,8 @@ impl Account {
@@ -119,7 +125,7 @@ index 1537761..7eb0436 100644
  
          let plaintext = String::from_utf8_lossy(&result.plaintext).to_string();
 diff --git a/crates/matrix-sdk-crypto/src/olm/session.rs b/crates/matrix-sdk-crypto/src/olm/session.rs
-index 13b6773..a425e22 100644
+index 13b6773..49944d3 100644
 --- a/crates/matrix-sdk-crypto/src/olm/session.rs
 +++ b/crates/matrix-sdk-crypto/src/olm/session.rs
 @@ -57,6 +57,10 @@ pub struct Session {
@@ -157,19 +163,21 @@ index 13b6773..a425e22 100644
          #[cfg(feature = "experimental-algorithms")]
          if self.session_config().await.version() == 2 {
              EventEncryptionAlgorithm::OlmV2Curve25519AesSha2
-@@ -247,6 +265,11 @@ impl Session {
-                 message_id,
-             }
-             .into(),
-+            // Sending is not supported yet: a later patch of the series adds it.
-+            #[cfg(feature = "x-hybrid-olm")]
-+            _ if self.hybrid_record.is_some() => {
-+                return Err(EventError::UnsupportedAlgorithm.into());
-+            }
-             _ => unreachable!(),
-         };
- 
-@@ -273,6 +296,8 @@ impl Session {
+@@ -150,6 +168,13 @@ impl Session {
+         content: impl Serialize,
+         message_id: Option<String>,
+     ) -> OlmResult<Raw<ToDeviceEncryptedEventContent>> {
++        // Sending on a hybrid session is not supported yet (a later patch of
++        // the series adds it); refuse before the ratchet moves.
++        #[cfg(feature = "x-hybrid-olm")]
++        if self.hybrid_record.is_some() {
++            return Err(EventError::UnsupportedAlgorithm.into());
++        }
++
+         #[derive(Debug)]
+         struct Content<'a> {
+             event_type: &'a str,
+@@ -273,6 +298,8 @@ impl Session {
              created_using_fallback_key: self.created_using_fallback_key,
              creation_time: self.creation_time,
              last_use_time: self.last_use_time,
@@ -178,7 +186,7 @@ index 13b6773..a425e22 100644
          }
      }
  
-@@ -299,6 +324,14 @@ impl Session {
+@@ -299,6 +326,14 @@ impl Session {
          let session: vodozemac::olm::Session = pickle.pickle.into();
          let session_id = session.session_id();
  
@@ -193,7 +201,7 @@ index 13b6773..a425e22 100644
          Ok(Session {
              inner: Arc::new(Mutex::new(session)),
              session_id: session_id.into(),
-@@ -307,6 +340,8 @@ impl Session {
+@@ -307,6 +342,8 @@ impl Session {
              our_device_keys,
              creation_time: pickle.creation_time,
              last_use_time: pickle.last_use_time,
@@ -202,7 +210,7 @@ index 13b6773..a425e22 100644
          })
      }
  }
-@@ -335,6 +370,11 @@ pub struct PickledSession {
+@@ -335,6 +372,11 @@ pub struct PickledSession {
      pub creation_time: SecondsSinceUnixEpoch,
      /// The Unix timestamp when the session was last used.
      pub last_use_time: SecondsSinceUnixEpoch,
@@ -214,205 +222,3 @@ index 13b6773..a425e22 100644
  }
  
  #[cfg(test)]
-@@ -423,4 +463,201 @@ mod tests {
-             serde_json::from_str(&bob_session_result.plaintext).unwrap();
-         assert_eq!(event.sender_device_keys.unwrap(), alice.device_keys());
-     }
-+
-+    #[cfg(feature = "x-hybrid-olm")]
-+    mod hybrid {
-+        use matrix_sdk_test::async_test;
-+        use ruma::{device_id, user_id};
-+        use serde_json::json;
-+        use vodozemac::olm::SessionConfig;
-+
-+        use crate::{
-+            DeviceData,
-+            error::{OlmError, SessionUnpickleError},
-+            olm::{Account, PickledSession, Session},
-+            store::{
-+                CryptoStore, MemoryStore,
-+                types::{Changes, DeviceChanges, PendingChanges},
-+            },
-+            types::EventEncryptionAlgorithm,
-+        };
-+
-+        fn accounts() -> (Account, Account) {
-+            let alice = Account::with_device_id(user_id!("@alice:localhost"), device_id!("ALICE"));
-+            let mut bob = Account::with_device_id(user_id!("@bob:localhost"), device_id!("BOB"));
-+            bob.generate_one_time_keys(1);
-+            (alice, bob)
-+        }
-+
-+        fn session(alice: &Account, bob: &Account, config: SessionConfig) -> Session {
-+            let otk = *bob.one_time_keys().values().next().unwrap();
-+            let bob_key = bob.identity_keys().curve25519;
-+            alice
-+                .create_outbound_session_helper(config, bob_key, otk, false, alice.device_keys())
-+                .unwrap()
-+        }
-+
-+        /// A record in the session set-up crate's stored form, naming `peer`.
-+        fn record(peer: &Account) -> pqolm::SessionRecord {
-+            serde_json::from_value(json!({
-+                "algorithm": pqolm::ALGORITHM,
-+                "role": "initiator",
-+                "kem_key_id": "kid1",
-+                "kem_last_resort": false,
-+                "one_time_fallback": false,
-+                "peer_user_id": peer.user_id(),
-+                "peer_device_id": peer.device_id(),
-+                "peer_curve25519": peer.identity_keys().curve25519.to_base64(),
-+                "peer_ed25519": peer.identity_keys().ed25519.to_base64(),
-+            }))
-+            .unwrap()
-+        }
-+
-+        fn hybrid_session(alice: &Account, bob: &Account) -> Session {
-+            let mut s = session(alice, bob, SessionConfig::version_2());
-+            s.hybrid_record = Some(record(bob));
-+            s
-+        }
-+
-+        /// What upstream reports for a session without a record.
-+        fn classical_algorithm(config: SessionConfig) -> EventEncryptionAlgorithm {
-+            #[cfg(feature = "experimental-algorithms")]
-+            if config.version() == 2 {
-+                return EventEncryptionAlgorithm::OlmV2Curve25519AesSha2;
-+            }
-+            let _ = config;
-+            EventEncryptionAlgorithm::OlmV1Curve25519AesSha2
-+        }
-+
-+        #[async_test]
-+        async fn test_hybrid_session_record_survives_the_pickle() {
-+            let (alice, bob) = accounts();
-+            let session = hybrid_session(&alice, &bob);
-+            assert_eq!(session.algorithm().await.as_str(), pqolm::ALGORITHM);
-+
-+            // Through JSON (the memory and IndexedDB stores) and through named
-+            // MessagePack (the SQLite store).
-+            let json = serde_json::to_string(&session.pickle().await).unwrap();
-+            let rmp = rmp_serde::to_vec_named(&session.pickle().await).unwrap();
-+            let pickles: [PickledSession; 2] =
-+                [serde_json::from_str(&json).unwrap(), rmp_serde::from_slice(&rmp).unwrap()];
-+            for pickle in pickles {
-+                let loaded = Session::from_pickle(alice.device_keys(), pickle).unwrap();
-+                assert_eq!(loaded.hybrid_record(), Some(&record(&bob)));
-+                assert_eq!(loaded.algorithm().await.as_str(), pqolm::ALGORITHM);
-+                assert_eq!(loaded.session_id(), session.session_id());
-+            }
-+        }
-+
-+        #[async_test]
-+        async fn test_session_without_a_record_is_never_hybrid() {
-+            let (alice, bob) = accounts();
-+            for config in [SessionConfig::version_1(), SessionConfig::version_2()] {
-+                let session = session(&alice, &bob, config);
-+                assert!(session.hybrid_record().is_none());
-+                assert_eq!(session.algorithm().await, classical_algorithm(config));
-+
-+                // Its pickle is upstream's: no record member.
-+                let json = serde_json::to_value(session.pickle().await).unwrap();
-+                assert!(json.get("hybrid_record").is_none());
-+                let loaded = Session::from_pickle(
-+                    alice.device_keys(),
-+                    serde_json::from_value(json).unwrap(),
-+                )
-+                .unwrap();
-+                assert!(loaded.hybrid_record().is_none());
-+                assert_eq!(loaded.algorithm().await, classical_algorithm(config));
-+            }
-+        }
-+
-+        #[async_test]
-+        async fn test_an_old_pickle_without_the_record_member_loads() {
-+            let (alice, bob) = accounts();
-+            let mut json =
-+                serde_json::to_value(hybrid_session(&alice, &bob).pickle().await).unwrap();
-+            assert!(json.as_object_mut().unwrap().remove("hybrid_record").is_some());
-+            assert_eq!(
-+                json.as_object().unwrap().keys().collect::<Vec<_>>(),
-+                [
-+                    "created_using_fallback_key",
-+                    "creation_time",
-+                    "last_use_time",
-+                    "pickle",
-+                    "sender_key"
-+                ]
-+            );
-+            let loaded =
-+                Session::from_pickle(alice.device_keys(), serde_json::from_value(json).unwrap())
-+                    .unwrap();
-+            assert!(loaded.hybrid_record().is_none());
-+            assert_eq!(loaded.algorithm().await, classical_algorithm(SessionConfig::version_2()));
-+        }
-+
-+        #[async_test]
-+        async fn test_a_record_that_does_not_match_its_session_is_refused() {
-+            let (alice, bob) = accounts();
-+            let (carol, _) = accounts();
-+            let mut wrong_peer = session(&alice, &bob, SessionConfig::version_2());
-+            wrong_peer.hybrid_record = Some(record(&carol));
-+            let mut olm_v1 = session(&alice, &bob, SessionConfig::version_1());
-+            olm_v1.hybrid_record = Some(record(&bob));
-+            for session in [wrong_peer, olm_v1] {
-+                let result = Session::from_pickle(alice.device_keys(), session.pickle().await);
-+                assert!(matches!(result, Err(SessionUnpickleError::HybridRecordMismatch)));
-+            }
-+
-+            // A record of another algorithm does not load at all.
-+            let mut json =
-+                serde_json::to_value(hybrid_session(&alice, &bob).pickle().await).unwrap();
-+            json["hybrid_record"]["algorithm"] = "m.olm.v1.curve25519-aes-sha2".into();
-+            assert!(serde_json::from_value::<PickledSession>(json).is_err());
-+        }
-+
-+        #[async_test]
-+        async fn test_hybrid_session_record_survives_the_memory_store() {
-+            let (alice, bob) = accounts();
-+            let store = MemoryStore::new();
-+            store
-+                .save_pending_changes(PendingChanges { account: Some(alice.deep_clone()) })
-+                .await
-+                .unwrap();
-+            let own =
-+                DeviceChanges { new: vec![DeviceData::from_account(&alice)], ..Default::default() };
-+            store.save_changes(Changes { devices: own, ..Default::default() }).await.unwrap();
-+
-+            let hybrid = hybrid_session(&alice, &bob);
-+            let mut other = accounts().1;
-+            other.generate_one_time_keys(1);
-+            let classical = session(&alice, &other, SessionConfig::version_2());
-+            let sessions = vec![hybrid.clone(), classical.clone()];
-+            store.save_changes(Changes { sessions, ..Default::default() }).await.unwrap();
-+
-+            let bob_key = bob.identity_keys().curve25519.to_base64();
-+            let loaded = store.get_sessions(&bob_key).await.unwrap().unwrap();
-+            assert_eq!(loaded.len(), 1);
-+            assert_eq!(loaded[0].session_id(), hybrid.session_id());
-+            assert_eq!(loaded[0].hybrid_record(), Some(&record(&bob)));
-+            assert_eq!(loaded[0].algorithm().await.as_str(), pqolm::ALGORITHM);
-+
-+            let other_key = other.identity_keys().curve25519.to_base64();
-+            let loaded = store.get_sessions(&other_key).await.unwrap().unwrap();
-+            assert!(loaded[0].hybrid_record().is_none());
-+        }
-+
-+        #[async_test]
-+        async fn test_sending_on_a_hybrid_session_is_not_supported_yet() {
-+            let (alice, bob) = accounts();
-+            let mut session = hybrid_session(&alice, &bob);
-+            let bob_device = DeviceData::from_account(&bob);
-+            let result = session
-+                .encrypt(
-+                    &bob_device,
-+                    "m.dummy",
-+                    ruma::events::dummy::ToDeviceDummyEventContent::new(),
-+                    None,
-+                )
-+                .await;
-+            assert!(matches!(result, Err(OlmError::EventError(_))));
-+        }
-+    }
- }

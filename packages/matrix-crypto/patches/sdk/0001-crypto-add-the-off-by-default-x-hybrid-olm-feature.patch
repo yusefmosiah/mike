@@ -5,14 +5,12 @@ Subject: [PATCH] crypto: add the off-by-default x-hybrid-olm feature
 
 The feature links the hybrid Olm session set-up crate as an optional
 dependency of matrix-sdk-crypto, declared once in the workspace. Nothing
-uses the crate yet: the only reference is a unit test that calls into it
-to prove it is compiled and linked. Behaviour with the feature off or on
-is unchanged.
+uses the crate yet. Behaviour with the feature off or on is unchanged.
 ---
- Cargo.toml                          |  4 ++++
- crates/matrix-sdk-crypto/Cargo.toml |  4 ++++
- crates/matrix-sdk-crypto/src/lib.rs | 13 +++++++++++++
- 3 files changed, 21 insertions(+)
+ Cargo.toml                          | 4 ++++
+ crates/matrix-sdk-crypto/Cargo.toml | 4 ++++
+ crates/matrix-sdk-crypto/src/lib.rs | 5 +++++
+ 3 files changed, 13 insertions(+)
 
 diff --git a/Cargo.toml b/Cargo.toml
 index c31ebe7..24bbeb6 100644
@@ -52,7 +50,7 @@ index 52bd2b2..024fa16 100644
  ring = { version = "0.17.14", optional = true, features = ["wasm32_unknown_unknown_js"] }
  rmp-serde.workspace = true
 diff --git a/crates/matrix-sdk-crypto/src/lib.rs b/crates/matrix-sdk-crypto/src/lib.rs
-index 8225553..b765684 100644
+index 8225553..0232890 100644
 --- a/crates/matrix-sdk-crypto/src/lib.rs
 +++ b/crates/matrix-sdk-crypto/src/lib.rs
 @@ -19,6 +19,11 @@
@@ -67,18 +65,3 @@ index 8225553..b765684 100644
  pub mod backups;
  mod ciphers;
  #[cfg(feature = "unstable-msc3814")]
-@@ -1142,6 +1147,14 @@ mod test {
-         assert_json_snapshot!(TrustRequirement::CrossSigned);
-     }
- 
-+    #[cfg(feature = "x-hybrid-olm")]
-+    #[test]
-+    fn hybrid_olm_crate_links() {
-+        // Calls into the linked crate to prove it is compiled in; no behaviour.
-+        let canonical = pqolm::signing_bytes(&serde_json::json!({ "b": 1, "a": 2 })).unwrap();
-+        assert_eq!(canonical, r#"{"a":2,"b":1}"#);
-+    }
-+
-     #[test]
-     fn snapshot_decryption_settings() {
-         assert_json_snapshot!(DecryptionSettings {

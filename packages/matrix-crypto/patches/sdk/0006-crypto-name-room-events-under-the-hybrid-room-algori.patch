@@ -1,0 +1,186 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: name room events under the hybrid room algorithm,
+ fail closed
+
+With x-hybrid-olm, `m.room.encrypted` room events under the hybrid room
+algorithm (named by the session set-up crate) deserialize to their own
+variant, `RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768`,
+holding Megolm v1 content (the room cipher is unchanged; only how its
+keys travel differs), and serialize under the same name.
+
+Nothing yet encrypts or decrypts with it, so no room key can reach or
+leave a hybrid room over a classical Olm session:
+
+- outbound: as upstream, no group session is created for the hybrid
+  room algorithm (`SessionCreationError::Algorithm`), and room settings
+  still refuse it;
+- inbound: an event under it is an unsupported algorithm for
+  decryption and encryption info, its key is reported unavailable, and
+  it is not requested from other devices; whichever Megolm session holds
+  its key is never used.
+
+A later patch enables both directions once room keys travel only over
+sessions carrying a hybrid record. `RoomKeyWithheldContent::new` given
+the hybrid room algorithm builds a Megolm v1 notice instead of reaching
+`unreachable!()`; which room algorithm a hybrid room's withheld notice
+names is not specified yet and is to be decided with the refusals.
+---
+ crates/matrix-sdk-crypto/src/machine/mod.rs     | 13 +++++++++++++
+ .../tests/decryption_verification_state.rs      |  2 ++
+ .../src/olm/group_sessions/inbound.rs           |  4 ++++
+ .../src/types/events/room/encrypted.rs          | 17 +++++++++++++++--
+ .../src/types/events/room_key_withheld.rs       | 12 ++++++++++++
+ 5 files changed, 46 insertions(+), 2 deletions(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
+index fb9dbe3..85c9656 100644
+--- a/crates/matrix-sdk-crypto/src/machine/mod.rs
++++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
+@@ -2500,6 +2500,11 @@ impl OlmMachine {
+             }
+             #[cfg(feature = "experimental-algorithms")]
+             RoomEventEncryptionScheme::MegolmV2AesSha2(c) => c.into(),
++            // Not decrypted until room keys travel only over hybrid sessions.
++            #[cfg(feature = "x-hybrid-olm")]
++            RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => {
++                return Err(EventError::UnsupportedAlgorithm.into());
++            }
+             RoomEventEncryptionScheme::Unknown(_) => {
+                 warn!("Received an encrypted room event with an unsupported algorithm");
+                 return Err(EventError::UnsupportedAlgorithm.into());
+@@ -2727,6 +2732,8 @@ impl OlmMachine {
+             RoomEventEncryptionScheme::MegolmV2AesSha2(c) => {
+                 (&c.session_id, c.ciphertext.message_index())
+             }
++            #[cfg(feature = "x-hybrid-olm")]
++            RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => return Ok(false),
+             RoomEventEncryptionScheme::Unknown(_) => {
+                 // We don't support this encryption algorithm, so clearly don't
+                 // have its key.
+@@ -2768,6 +2775,10 @@ impl OlmMachine {
+             RoomEventEncryptionScheme::MegolmV1AesSha2(c) => c.into(),
+             #[cfg(feature = "experimental-algorithms")]
+             RoomEventEncryptionScheme::MegolmV2AesSha2(c) => c.into(),
++            #[cfg(feature = "x-hybrid-olm")]
++            RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => {
++                return Err(EventError::UnsupportedAlgorithm.into());
++            }
+             RoomEventEncryptionScheme::Unknown(_) => {
+                 return Err(EventError::UnsupportedAlgorithm.into());
+             }
+@@ -3471,6 +3482,8 @@ fn megolm_error_to_utd_info(
+         RoomEventEncryptionScheme::MegolmV1AesSha2(s) => Some(s.session_id),
+         #[cfg(feature = "experimental-algorithms")]
+         RoomEventEncryptionScheme::MegolmV2AesSha2(s) => Some(s.session_id),
++        #[cfg(feature = "x-hybrid-olm")]
++        RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => None,
+         RoomEventEncryptionScheme::Unknown(_) => None,
+     });
+ 
+diff --git a/crates/matrix-sdk-crypto/src/machine/tests/decryption_verification_state.rs b/crates/matrix-sdk-crypto/src/machine/tests/decryption_verification_state.rs
+index b76c8f4..b3e945c 100644
+--- a/crates/matrix-sdk-crypto/src/machine/tests/decryption_verification_state.rs
++++ b/crates/matrix-sdk-crypto/src/machine/tests/decryption_verification_state.rs
+@@ -228,6 +228,8 @@ async fn load_session(
+         RoomEventEncryptionScheme::MegolmV1AesSha2(s) => &s.session_id,
+         #[cfg(feature = "experimental-algorithms")]
+         RoomEventEncryptionScheme::MegolmV2AesSha2(s) => &s.session_id,
++        #[cfg(feature = "x-hybrid-olm")]
++        RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(s) => &s.session_id,
+         RoomEventEncryptionScheme::Unknown(_) => {
+             panic!("Unknown encryption scheme - can't find session ID!")
+         }
+diff --git a/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs b/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs
+index e8f4629..6cc5381 100644
+--- a/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs
++++ b/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs
+@@ -614,6 +614,10 @@ impl InboundGroupSession {
+             RoomEventEncryptionScheme::MegolmV2AesSha2(c) => {
+                 self.decrypt_helper(&c.ciphertext).await?
+             }
++            #[cfg(feature = "x-hybrid-olm")]
++            RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => {
++                return Err(EventError::UnsupportedAlgorithm.into());
++            }
+             RoomEventEncryptionScheme::Unknown(_) => {
+                 return Err(EventError::UnsupportedAlgorithm.into());
+             }
+diff --git a/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs b/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
+index 3dbb48d..59d738b 100644
+--- a/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
++++ b/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
+@@ -60,6 +60,9 @@ impl EncryptedEvent {
+                 }
+                 .into(),
+             ),
++            // Not requested from other devices.
++            #[cfg(feature = "x-hybrid-olm")]
++            RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => None,
+             RoomEventEncryptionScheme::Unknown(_) => None,
+         }
+     }
+@@ -327,6 +330,10 @@ pub enum RoomEventEncryptionScheme {
+     /// algorithm.
+     #[cfg(feature = "experimental-algorithms")]
+     MegolmV2AesSha2(MegolmV2AesSha2Content),
++    /// The event content for events encrypted in a room with the hybrid room
++    /// algorithm of the `x-hybrid-olm` feature: Megolm v1, unchanged.
++    #[cfg(feature = "x-hybrid-olm")]
++    XMegolmV1AesSha2OlmMlkem768(MegolmV1AesSha2Content),
+     /// An event content that was encrypted with an unknown encryption
+     /// algorithm.
+     Unknown(UnknownEncryptedContent),
+@@ -343,6 +350,10 @@ impl RoomEventEncryptionScheme {
+             RoomEventEncryptionScheme::MegolmV2AesSha2(_) => {
+                 EventEncryptionAlgorithm::MegolmV2AesSha2
+             }
++            #[cfg(feature = "x-hybrid-olm")]
++            RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(_) => {
++                pqolm::ROOM_ALGORITHM.into()
++            }
+             RoomEventEncryptionScheme::Unknown(c) => c.algorithm.to_owned(),
+         }
+     }
+@@ -507,13 +518,15 @@ macro_rules! scheme_serialization {
+ scheme_serialization!(
+     RoomEventEncryptionScheme,
+     MegolmV1AesSha2 => MegolmV1AesSha2Content,
+-    MegolmV2AesSha2 => MegolmV2AesSha2Content
++    MegolmV2AesSha2 => MegolmV2AesSha2Content;
++    XMegolmV1AesSha2OlmMlkem768(pqolm::ROOM_ALGORITHM) => MegolmV1AesSha2Content
+ );
+ 
+ #[cfg(not(feature = "experimental-algorithms"))]
+ scheme_serialization!(
+     RoomEventEncryptionScheme,
+-    MegolmV1AesSha2 => MegolmV1AesSha2Content,
++    MegolmV1AesSha2 => MegolmV1AesSha2Content;
++    XMegolmV1AesSha2OlmMlkem768(pqolm::ROOM_ALGORITHM) => MegolmV1AesSha2Content
+ );
+ 
+ #[cfg(feature = "experimental-algorithms")]
+diff --git a/crates/matrix-sdk-crypto/src/types/events/room_key_withheld.rs b/crates/matrix-sdk-crypto/src/types/events/room_key_withheld.rs
+index 027d852..71d504f 100644
+--- a/crates/matrix-sdk-crypto/src/types/events/room_key_withheld.rs
++++ b/crates/matrix-sdk-crypto/src/types/events/room_key_withheld.rs
+@@ -131,6 +131,18 @@ impl RoomKeyWithheldContent {
+                     from_device
+                 )
+             }
++            // The hybrid room algorithm's sessions are Megolm v1 sessions.
++            #[cfg(feature = "x-hybrid-olm")]
++            a if a.as_str() == pqolm::ROOM_ALGORITHM => {
++                construct_withheld_content!(
++                    MegolmV1AesSha2,
++                    code,
++                    room_id,
++                    session_id,
++                    sender_key,
++                    from_device
++                )
++            }
+             _ => unreachable!("Unsupported algorithm {algorithm}"),
+         }
+     }
