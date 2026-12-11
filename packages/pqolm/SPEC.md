@@ -767,6 +767,31 @@ And these, which change nothing on the wire:
   normative text is unchanged: an implementation that holds the lock is
   conforming, and one that relies on the compare-and-swap alone departs
   from it in liveness, not in safety.
+- **Withheld notices for a room of this protocol** (implementation note,
+  2026-12-11, S3.6; for the audit). Section 12 names the room algorithm
+  and section 10 allows a sender to send `m.room_key.withheld`, in the
+  clear; neither says which algorithm a notice for such a room names. The
+  SDK series (`packages/matrix-crypto`) names the room's own,
+  `x.megolm.v1.aes-sha2.olm-mlkem768`, with Megolm v1's fields (`code`,
+  `reason`, `sender_key`, and `room_id` and `session_id`, or `from_device`
+  instead for `m.no_olm`). A stock client reads it as a notice for
+  an unknown algorithm; a client of this protocol records nothing from a
+  notice under that name (its notices are informational only). The notice
+  reveals no more than a stock one does: that this device withheld that
+  session from that device, and why.
+- **Forwarded room keys and key requests** (implementation note,
+  2026-12-11, S3.6; for the audit). Section 12 lets a person's new device
+  get old room keys from another of their devices over a session of this
+  protocol, and does not require it. The SDK series takes the narrower
+  reading: it neither sends nor accepts `m.forwarded_room_key`, nor sends
+  `m.room_key_request` for a room of this protocol. A forwarded key does
+  not record how its session first arrived, so accepting one would let a
+  key that once travelled over classical Olm, or through a backup, come
+  back as if it had come over this protocol. A new device therefore has
+  no history, as for a lone new device. Room keys reach a device only in
+  `m.room_key` events over sessions of this protocol, and the inbound
+  session records it (its stored algorithm is the room algorithm above).
+
 - The reviewer's provisional ruling on the KEM: keep the present
   crate, add two more Rust implementations and Go's as test-only
   cross-checks on the browser build and both phones' builds, keep the
