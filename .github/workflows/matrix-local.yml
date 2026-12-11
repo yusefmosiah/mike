@@ -1,0 +1,48 @@
+# CI: the local two-home Matrix federation harness (infra/matrix-local/).
+# Brings up two stock homeservers (pinned images) federating over TLS from a
+# throwaway CA in Docker, runs the federation proof, and tears everything
+# down, all through infra/matrix-local/verify.sh: once with Synapse on both
+# homes, once with Tuwunel as home B. Nothing here is deployed, so it does
+# not gate the staging deploy; it runs when its files change. See docs/ci.md.
+name: matrix-local
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "infra/matrix-local/**"
+      - ".github/workflows/matrix-local.yml"
+  pull_request:
+    paths:
+      - "infra/matrix-local/**"
+      - ".github/workflows/matrix-local.yml"
+
+concurrency:
+  group: matrix-local-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Federation harness (home B ${{ matrix.home_b }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        home_b: [synapse, tuwunel]
+    defaults:
+      run:
+        working-directory: infra/matrix-local
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - name: verify.sh
+        env:
+          MATRIX_LOCAL_HOME_B: ${{ matrix.home_b }}
+        run: ./verify.sh
