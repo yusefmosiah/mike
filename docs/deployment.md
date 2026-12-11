@@ -258,13 +258,26 @@ device is removed and the Matrix account is deactivated with erase. The
 database refuses to delete the account while its chat account is open, so a
 homeserver outage delays account deletion rather than skipping the chat
 account; a deletion that still cannot close it after the job's retries
-(about eight hours) fails and is reported as an error for an operator. See
-"Account deletion" in the linked page for what erase does and does not do.
+(about 7.8 hours) fails with an alert naming the job, and the operator must
+requeue it within 30 days, before the queue deletes failed jobs. While chat
+is switched off with chat accounts still open, their owners' deletions wait
+(an error is logged hourly and at startup). See "Account deletion" in the
+linked page for what erase does and does not do, and the SQL.
 
 Identity reset (the default, `MATRIX_IDENTITY_RESET=allowed`) sends an email
 notice before it authorises a reset, and no email sender for that notice is
 wired in this repository yet, so every reset is refused for now. An enabled
 bridge with reset allowed logs this once at startup.
+
+The bridge is not ready for real users yet: besides the missing email
+sender, account deletion does not purge chat media, the app's "log out
+everywhere" does not remove chat devices, and there is no client. Removing
+devices and resetting an identity need a fresh sign-in; with GoTrue's
+defaults a stolen session can change the password and so sign in afresh.
+`GOTRUE_SECURITY_UPDATE_PASSWORD_REQUIRE_CURRENT_PASSWORD=true` closes that
+for password and OAuth sessions, but the app's password form does not send
+the current password yet, so it is not set in `docker-compose.yml`. See
+"Fresh sign-in" in the linked page.
 
 When it is switched on, the backend refuses to start unless all of these are
 set:

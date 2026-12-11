@@ -36,13 +36,34 @@ Several copies remain.
 | Exports and job records | Short-lived copies | Expire on their own (24 hours to 30 days) |
 | Backups | Database copies | **No.** Kept until the backup is pruned. |
 | Model providers | Prompts sent to them | Governed by each provider's own policy |
-| Person-to-person chat account on this install's homeserver (only when the chat bridge is on) | The person's devices and their keys, display name, avatar, room memberships, account data, sessions | **Yes, on account deletion**, before anything else is deleted: every device is removed and the account is deactivated with erase. If that fails, the account deletion waits and retries; it never goes ahead with the chat account open. A row with no owner and no secret stays, to keep the erased account's random id from being reused. |
+| Person-to-person chat account on this install's homeserver (only when the chat bridge is on) | The person's devices and their keys, display name, avatar, room memberships, account data, sessions | **Yes, on account deletion**, before anything else is deleted: every device is removed and the account is deactivated with erase. If that fails, the account deletion waits and retries; it never goes ahead with the chat account open (see below). A record with no owner and no secret stays, to keep the erased account's random id from being reused (see below). |
 | Person-to-person messages and attachments | End-to-end encrypted events and files | **No.** Recipients' devices keep what they received and can read it. Other homes keep their encrypted copies and old room state. This home keeps the encrypted event rows and uploaded files. |
 
 Erasing a chat account on the homeserver is not final against its operator:
 anyone with the homeserver's admin access can reactivate it, after which a
 sign-in to it works again (it cannot replace the account's published
 identity). See `docs/matrix-identity.md` ("Account deletion").
+
+The record kept after a chat account is closed and its owner deleted holds
+exactly: its own random id; the kind (`person`); the random chat localpart;
+the server name; the state (`deactivated`); a provisioning attempt counter
+(and an expired lease time, if one was left); and the times it was created,
+last updated, provisioned, found in conflict, asked to close, and closed. No
+owner, no email, no password, no reset history.
+
+**When a deletion cannot finish.** If the chat account cannot be closed
+(the homeserver fails), the deletion job retries for about 7.8 hours (20
+attempts) and then stops as `failed`, with an alert naming the job. Until an
+operator requeues it, the person's sessions are revoked but their account
+and all their data remain, and they can sign in again. **The job queue
+deletes failed jobs after 30 days**, after which nothing records that the
+person asked to be deleted, and nothing will retry it. If chat has been
+switched off while the person still has a chat account, the deletion
+instead waits indefinitely (it never fails and is never deleted), and an
+error is logged hourly and at startup. In a deployment without a job runner,
+the person sees a generic error each time they try. The operator steps and
+exact SQL are in `docs/matrix-identity.md` ("When the deletion cannot
+finish").
 
 The privacy settings page and the account deletion dialog say "permanently
 delete". **For the model's conversation store, that is not true today.** We
@@ -210,6 +231,11 @@ a record of what happened that holds no content.
     hold need the chat account kept open (deletion refused while held), and is
     keeping the encrypted rows and media on the homeserver acceptable when the
     account is deleted without a hold?
+12. How long may an account deletion stay unfinished before it breaches the
+    deletion deadline (for example the one-month GDPR answer period)? Today a
+    deletion stopped by a failing chat homeserver waits for an operator, and
+    its record of the request disappears after 30 days. Should failed
+    deletions be kept until done, and who must be told when one stops?
 
 ## Plan once decided
 

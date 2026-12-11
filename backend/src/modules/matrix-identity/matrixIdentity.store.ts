@@ -67,7 +67,7 @@ export interface AccountStore {
   /** Forget a reset session once it is closed: compare-and-set on the sealed value the caller read. */
   clearResetSession(id: string, ciphertext: string): Promise<StoreResult<boolean>>;
   findById(id: string): Promise<StoreResult<MatrixAccountRow | null>>;
-  /** The home's reset sink, if it has one. */
+  /** The home's working reset sink (not a retired one), if it has one. */
   findSink(serverName: string): Promise<StoreResult<MatrixAccountRow | null>>;
   /** Insert the home's reset sink as `provisioning` with its sealed password; `duplicate` when it exists. */
   insertSink(sink: { id: string; serverName: string; localpart: string; sealed: SealedSecret }): Promise<StoreResult<MatrixAccountRow | "duplicate">>;
@@ -290,6 +290,7 @@ export function dbAccountStore(db: Db): AccountStore {
         .select(MATRIX_ACCOUNT_COLUMNS)
         .eq("server_name", serverName)
         .eq("kind", "reset_sink")
+        .neq("state", "deactivated")
         .maybeSingle();
       if (error) return { ok: false, error };
       return { ok: true, data: (data as MatrixAccountRow | null) ?? null };

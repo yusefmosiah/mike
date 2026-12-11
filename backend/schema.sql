@@ -8361,9 +8361,11 @@ create unique index if not exists matrix_accounts_one_person_per_home
   on public.matrix_accounts(owner_user_id, server_name)
   where kind = 'person';
 
+-- One working sink per home; a retired (deactivated) one stays as a
+-- tombstone and a new one can be made (docs/matrix-identity.md, "Rotating").
 create unique index if not exists matrix_accounts_one_sink_per_home
   on public.matrix_accounts(server_name)
-  where kind = 'reset_sink';
+  where kind = 'reset_sink' and state <> 'deactivated';
 
 create or replace function public.matrix_accounts_identity_immutable()
 returns trigger

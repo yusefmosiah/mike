@@ -195,6 +195,9 @@ export async function authorizeIdentityReset(
 
   const admin = await prepareAdmin(b);
   if (!admin.ok) return admin;
+  // Nothing is authorised that could not be closed again afterwards.
+  const sink = await resetSink(b);
+  if (!sink.ok) return sink;
 
   // A reset already recorded on the row.
   if (row.identity_reset_session_ciphertext) {

@@ -82,9 +82,12 @@ alter table public.matrix_accounts
         and cardinality(identity_reset_times) = 0)
   );
 
-create unique index if not exists matrix_accounts_one_sink_per_home
+-- One working sink per home; a retired (deactivated) one stays as a
+-- tombstone and a new one can be made (docs/matrix-identity.md, "Rotating").
+drop index if exists public.matrix_accounts_one_sink_per_home;
+create unique index matrix_accounts_one_sink_per_home
   on public.matrix_accounts(server_name)
-  where kind = 'reset_sink';
+  where kind = 'reset_sink' and state <> 'deactivated';
 
 alter table public.matrix_accounts alter column owner_user_id drop not null;
 

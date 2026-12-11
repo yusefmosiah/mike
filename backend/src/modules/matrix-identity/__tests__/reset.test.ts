@@ -324,6 +324,24 @@ describe("authorizeIdentityReset", () => {
     expect(t.hs.accounts.get(userIdOf(sinks[0]))!.admin).toBe(false);
   });
 
+  it("authorises nothing while the sink cannot close sessions, and works again once a retired sink is replaced", async () => {
+    const { t, alice, reset, finish } = await setup();
+    await reset();
+    await finish();
+    const sink = t.memory.rows().find((r) => r.kind === "reset_sink")!;
+    // Its password no longer opens (a rotated encryption secret, or a purge).
+    t.memory.patch(sink.id, { reauth_secret_ciphertext: null, reauth_secret_iv: null, reauth_secret_tag: null });
+    t.hs.openSession("S2");
+    expect(await reset("S2")).toMatchObject({ ok: false, kind: "error" });
+    expect(t.hs.sessions.get("S2")!.completedFor).toBeNull();
+    expect(t.logs.some((l) => l.message.startsWith("ALERT the reset sink's stored password does not decrypt"))).toBe(true);
+    // The operator retires it; the next reset makes a new one.
+    t.memory.patch(sink.id, { state: "deactivated", deactivated_at: new Date().toISOString() });
+    expect(await reset("S2")).toEqual({ ok: true, data: { status: "authorized" } });
+    expect(personRetry(t, "S2", alice)).toBe(true);
+    expect(t.memory.rows().filter((r) => r.kind === "reset_sink").map((r) => r.state).sort()).toEqual(["active", "deactivated"]);
+  });
+
   it("answers inert while the bridge is off, and typed refusals for a missing or closed account", async () => {
     const { t, alice, sender } = await setup();
     expect(await authorizeIdentityReset(db, { userId: ALICE, session: "S1", network: null }, { ...t.overrides, config: null, notice: sender })).toMatchObject({

@@ -113,14 +113,27 @@ export interface HomeserverAdmin {
    * Read (password omitted) or complete (password given) the password stage
    * of the interactive-auth session `session` on
    * `POST /_matrix/client/v3/keys/device_signing/upload`, using the admin
-   * service account's own token. Synapse 1.167 binds such a session to its
-   * route and method only, not to the token that opened it, and records a
-   * completed stage on the session before it compares the authenticated user
-   * with the requester. So the stage is recorded for the person (and this
-   * request itself is refused as "another user"); the person's own client
-   * then repeats its upload with the session and succeeds. A session opened
-   * on any other route is refused before the password is even checked.
-   * Neither the person's access token nor the password leaves the backend.
+   * service account's own token. Synapse 1.167 checks only that the session
+   * was opened on this route and method; it records which user created the
+   * session but does not compare it on this path. It records a completed
+   * stage on the session BEFORE it compares the authenticated user with the
+   * requester, and that comparison is the real binding: the stage is
+   * recorded for the account whose password was given (and this request
+   * itself is refused as "another user"); that account's own client then
+   * repeats its upload with the session and succeeds, and anyone else's is
+   * refused. A session opened on any other route is refused before the
+   * password is even checked. Neither the person's access token nor the
+   * password leaves the backend.
+   *
+   * A "read" is not free of effects. Synapse stores each request's body and
+   * the requester's address and user agent on the session, so every call
+   * replaces the session's stored body with this request's (a throwaway key
+   * for the admin account) and records the backend's address. That is
+   * harmless: the upload that finally succeeds uses its own body, not the
+   * stored one. And while the admin account has no master key yet, this
+   * request is a first upload, which needs no interactive auth: it would
+   * simply PUBLISH the throwaway key and touch no session (`not_challenged`).
+   * So callers run ensureAdminCrossSigning first.
    */
   uiaPasswordStage(args: {
     adminUserId: string;

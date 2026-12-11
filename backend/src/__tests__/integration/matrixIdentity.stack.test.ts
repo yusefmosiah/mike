@@ -391,7 +391,7 @@ maybeDescribe("matrix_accounts on Postgres", () => {
     const at = doc.indexOf(marker);
     expect(at, name).toBeGreaterThan(-1);
     const block = /```sql\n([\s\S]*?)```/.exec(doc.slice(at))!;
-    return block[1].replace(/^ {3}/gm, "").replace(/'<(row|job) id>'/g, () => "$1");
+    return block[1].replace(/^ +/gm, "").replace(/'<(row id|job id|server name)>'/g, () => "$1");
   }
 
   it("runs the documented operator SQL as written: delete a conflict row (never a closed one), close a row by hand", async () => {
@@ -413,6 +413,31 @@ maybeDescribe("matrix_accounts on Postgres", () => {
     expect(await stackSql("select id from public.matrix_accounts where id = $1", [row.id])).toHaveLength(1);
   });
 
+  it("runs the documented SQL that purges stored passwords (never the sink's) and retires a reset sink", async () => {
+    const store = dbAccountStore(db);
+    const home = `retire-${randomUUID().slice(0, 8)}.test`;
+    const sealed = { reauth_secret_ciphertext: "c", reauth_secret_iv: "i", reauth_secret_tag: "t" };
+    const sink = await store.insertSink({ id: randomUUID(), serverName: home, localpart: `p${"u".repeat(20)}`, sealed });
+    if (!sink.ok || sink.data === "duplicate") throw new Error("sink insert failed");
+    await store.markSinkActive(sink.data.id, new Date());
+    const { row } = await activeUser();
+    expect(row.reauth_secret_ciphertext).not.toBeNull();
+    // The purge is written for the whole table; run it inside a transaction scoped to these two rows' view.
+    await stackSql(operatorSql("purge-stored-passwords").replace(/;\s*$/, ` and id in ('${row.id}', '${sink.data.id}');`));
+    const [person] = await stackSql("select reauth_secret_ciphertext from public.matrix_accounts where id = $1", [row.id]);
+    const [kept] = await stackSql("select reauth_secret_ciphertext from public.matrix_accounts where id = $1", [sink.data.id]);
+    expect(person.reauth_secret_ciphertext).toBeNull();
+    expect(kept.reauth_secret_ciphertext).toBe("c");
+
+    await stackSql(operatorSql("retire-reset-sink"), [home]);
+    const [retired] = await stackSql("select state, reauth_secret_ciphertext from public.matrix_accounts where id = $1", [sink.data.id]);
+    expect(retired).toEqual({ state: "deactivated", reauth_secret_ciphertext: null });
+    expect(await store.findSink(home)).toEqual({ ok: true, data: null });
+    // A new sink may now be made for the home; the retired one stays.
+    const again = await store.insertSink({ id: randomUUID(), serverName: home, localpart: `p${"v".repeat(20)}`, sealed });
+    expect(again.ok && again.data !== "duplicate").toBe(true);
+  });
+
   it("runs the documented SQL that finds and requeues a failed account deletion", async () => {
     const [job] = await stackSql(
       "insert into public.db_jobs (kind, payload, status, attempts, max_attempts, finished_at, last_error) values ('account.delete', $1, 'failed', 20, 20, now(), 'chat account not closed: step=deactivate kind=server_error status=502') returning id",
@@ -428,10 +453,13 @@ maybeDescribe("matrix_accounts on Postgres", () => {
 
   it("counts, for the startup check, the person accounts chat as configured cannot close", async () => {
     await activeUser();
-    const off = await chatAccountsAwaitingBridge(db, null);
-    expect(off.status).toBe("waiting");
-    const elsewhere = await chatAccountsAwaitingBridge(db, { ...config(), serverName: `x${SERVER}` });
-    expect(elsewhere.status === "waiting" && off.status === "waiting" && elsewhere.open).toBe(off.status === "waiting" && off.open);
+    const count = async (sql: string, params: unknown[] = []) => Number((await stackSql(sql, params))[0].n);
+    const open = "select count(*) as n from public.matrix_accounts where kind = 'person' and state <> 'deactivated'";
+    // Switched off: every open person account waits.
+    expect(await chatAccountsAwaitingBridge(db, null)).toEqual({ status: "waiting", open: await count(open) });
+    // Configured for this home: only those on other homes wait.
+    const others = await count(`${open} and server_name <> $1`, [SERVER]);
+    expect(await chatAccountsAwaitingBridge(db, config())).toEqual(others === 0 ? { status: "fine" } : { status: "waiting", open: others });
   });
 
   it("finds active accounts among a list of owners on one home only", async () => {

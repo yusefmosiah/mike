@@ -213,11 +213,11 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
     async findSink(serverName) {
       const injected = fail("findSink");
       if (injected) return injected;
-      const row = rows.find((r) => r.kind === "reset_sink" && r.server_name === serverName);
+      const row = rows.find((r) => r.kind === "reset_sink" && r.server_name === serverName && r.state !== "deactivated");
       return { ok: true, data: row ? copy(row) : null };
     },
     async insertSink(sink) {
-      if (rows.some((r) => (r.kind === "reset_sink" && r.server_name === sink.serverName) || (r.server_name === sink.serverName && r.localpart === sink.localpart))) {
+      if (rows.some((r) => (r.kind === "reset_sink" && r.server_name === sink.serverName && r.state !== "deactivated") || (r.server_name === sink.serverName && r.localpart === sink.localpart))) {
         return { ok: true, data: "duplicate" as const };
       }
       const now = clock().toISOString();
