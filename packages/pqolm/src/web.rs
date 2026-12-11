@@ -59,7 +59,7 @@ pub struct PqSession {
     record: SessionRecord,
     kem_ciphertext: Vec<u8>,
     own_key: Curve25519PublicKey,
-    first_plaintext: Option<Zeroizing<String>>,
+    first_plaintext: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl PqAccount {
@@ -212,13 +212,15 @@ impl PqAccount {
             &kem.ciphertext,
         )
         .map_err(je)?;
-        let text = String::from_utf8(inbound.plaintext.to_vec()).map_err(je)?;
+        // The exchange has spent its keys by now, so nothing after it may
+        // fail: the plaintext is kept as bytes and read by `first_plaintext`.
+        let first = Zeroizing::new(inbound.plaintext.to_vec());
         Ok(PqSession {
             inner: inbound.session,
             record: inbound.record,
             kem_ciphertext: Vec::new(),
             own_key: self.inner.curve25519_key(),
-            first_plaintext: Some(Zeroizing::new(text)),
+            first_plaintext: Some(first),
         })
     }
     /// Signs any object with this device's key (known-answer builds only:
@@ -249,9 +251,13 @@ impl PqSession {
     pub fn used_fallback_key(&self) -> bool {
         self.record.one_time_fallback
     }
-    /// The decrypted first message, on the responder's side.
-    pub fn first_plaintext(&self) -> Option<String> {
-        self.first_plaintext.as_ref().map(|s| s.to_string())
+    /// The decrypted first message, on the responder's side. An error if it
+    /// is not UTF-8; the session stands either way.
+    pub fn first_plaintext(&self) -> Result<Option<String>, JsError> {
+        self.first_plaintext
+            .as_ref()
+            .map(|bytes| std::str::from_utf8(bytes).map(str::to_owned).map_err(je))
+            .transpose()
     }
     /// Encrypts and returns the to-device content for the peer, with `x.kem`
     /// on every pre-key message.
