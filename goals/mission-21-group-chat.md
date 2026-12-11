@@ -186,16 +186,16 @@ stations:
     class: orange
     review: one seat
     depends_on: []
-    carrier: none yet
-    status: pending
+    carrier: "main d14047c4 (local, unpushed; branch fix/shared-thread-connector-fence: 8a33267a + review fix d14047c4)"
+    status: landed
   - id: S2
     name: port and harden hybrid handshake crate (packages/pqolm)
     scope: "Import scratch exp-pqolm (Rust handshake on vodozemac =0.12.0 + ml-kem =0.3.7 behind a swappable KEM trait, WASM bindings, Go cross-check, NIST ACVP & Wycheproof vectors) into packages/pqolm/. Add negative vector suite covering every section 10 failure mode, settle D-HANDSHAKE-V21 (Curve25519 fallback-flag binding), keep all wire/key labels name-neutral, and wire reproducible verification commands."
     class: yellow
     review: one seat
     depends_on: [S0]
-    carrier: none yet
-    status: pending
+    carrier: "branch feat/pqolm-handshake-crate (Opus 5.5 worker lane, isolated worktree)"
+    status: working
   - id: S3
     name: matrix-sdk-crypto hybrid handshake integration (Choir R2a)
     scope: "Patch/extend matrix-sdk-crypto (upgrading vodozemac to 0.12.0 + packages/pqolm) to implement spec rev 2.1 end-to-end: upload/replenish 50/25 x.mlkem768 one-time keys + last-resort ML-KEM prekey with Curve25519 fallback; durable cross-tab/process lock and atomic transaction for step 9.4-9.11 (seed erasure, replay set SHA256(EK_A||CT) max 10,000, 1h/7d rotation & 14d grace, immediate post-restore retirement); explicit session algorithm records; device-store cross-signing/TOFU pin enforcement (Section 1); strict refusal of classical Olm, key backup, dehydrated devices, and stock room algorithm (rooms use x.megolm.v1.aes-sha2.olm-mlkem768); produce both WASM and native Swift/Kotlin FFI artifacts. Containment gate: if patch cannot stay bounded and maintainable, escalate to custom MLS hub fallback."
@@ -321,8 +321,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S1 + S2 (parallel: S1 shared-thread personal tool fence; S2 port & harden packages/pqolm)"
-  source_ref: "main 4f1316b08797f86b7e263263de36ddd328b2ebc4 (+ S0 commit)"
+  slice: "S2 (port & harden packages/pqolm; Opus 5.5 worker lane). S1 landed on local main, awaiting push + CI."
+  source_ref: "main d14047c4 (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
@@ -356,7 +356,17 @@ now:
   blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
   next_action: "Claude Fable 5.2 orchestrator spawns isolated Claude Opus 5.5 workers in parallel for S1 (shared-thread personal tool fence in streaming.ts) and S2 (port & harden exp-pqolm into packages/pqolm), then drives S3 through S10 end-to-end under the mission's acceptance and owner-gate boundaries."
 
-receipts: []
+receipts:
+  - id: S1
+    boundary: implement
+    identity: "main d14047c4 (8a33267a fence + d14047c4 approval refusal); local, not pushed"
+    proof_refs:
+      - "npm run verify -- backend --workers 2: exit 0 at 8a33267a (orchestrator rerun) and again at d14047c4"
+      - "Builder confirmed new tests fail on pre-fix streaming.ts (15 engine + 4 route shared-audience tests)"
+      - "Independent one-seat review of frozen 8a33267a (Opus 5.5): pass with non-blocking findings. Adopted: finding 1 (approval answered after sharing) fixed in d14047c4. Deferred to the owner: vault tools and personalisation in owner-sent shared turns; background subagent started privately before a share; computer-tool name list nit."
+      - "Not yet: pushed_commit, ci, deploy (push to main triggers CI and the staging app deploy; awaiting word)"
+    rollback_ref: "git revert d14047c4 8a33267a"
+    disposition: "landed locally; proved pending push + CI"
 ---
 
 # Mission 21: Federated Encrypted Human Group Chat & Addressable Artifact Threads
