@@ -210,8 +210,8 @@ stations:
     class: red
     review: two seats
     depends_on: [S3]
-    carrier: none yet
-    status: pending
+    carrier: "S4a local harness on main a598934e (infra/matrix-local/, started ahead of S3 because it does not depend on the crypto work); identity bridge not started, waits on S3"
+    status: working
   - id: S5
     name: web E2EE DM and group chat client
     scope: "Build human-only 1:1 DM and group chat UI in frontend/ using the S3 WASM crypto build (following docs/design-system.md): create/invite/accept encrypted rooms (x.megolm.v1.aes-sha2.olm-mlkem768), real-time sync, unread counts, device trust & key-change blocking UI, truthful no-prior-history notice for new members/devices, and explicit absence of @tag bot summoning in human rooms."
@@ -298,6 +298,11 @@ decisions_for_the_owner:
     why: "Two stores for one device diverge: two accounts, two sets of one-time keys and replay records (S3 sizing, risk 7). Decides the S7 plugin shape."
     options: "One native SQLite store shared by the app and the notification extension through a native plugin; two stores"
     default: "One native SQLite store shared through a native plugin; the mobile web view does not run the WASM crypto build."
+  - id: D-ACCEPT-ATOMIC
+    question: "May the first message's plaintext (the room key) be handed to the SDK's storage transaction before that transaction commits, so the room key is stored atomically with the spent prekeys?"
+    why: "SPEC section 9 releases plaintext only after the durable commit. Read strictly, a crash between the commit and the release loses the room key for good (S3.1 second review, finding 1); read as 'released to the application', the SDK can write the key's effects in the same transaction."
+    options: "Hand plaintext to the storage transaction only, application sees it after commit; strict release after commit and accept the loss on crash; second transaction with a documented gap"
+    default: "Hand it to the storage transaction only, never to the application before commit; record the reading in SPEC.md as an item the independent audit must accept."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
@@ -332,8 +337,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration). S3.0 (patch scaffold) landed on local main at 9815d91c: 39 lines inside upstream against the 2,000 limit, upstream tests 474 off / 475 on, verify.sh exit 0 on the orchestrator's clean rerun. S3.1 (pqolm persistence, branch feat/pqolm-persistence) was sent back by its independent review (stale check ran after the durable write) and is with its builder. S1 and S2 landed on local main, awaiting push + CI."
-  source_ref: "main 9815d91c (local; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 patch scaffold (9815d91c), S3.1 handshake-crate persistence and two-phase accept (8a9989d7; first review sent it back, second independent review passed), S4a local two-home federation harness (a598934e; 42 assertions pass on the orchestrator's rerun, Synapse+Synapse). In motion: S3.1b (accept atomicity with the room key, batching, review follow-ups) in an Opus 5.5 lane. Nothing is pushed."
+  source_ref: "main (local, S3.1 + S4a + lockfile commit; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
@@ -364,7 +369,7 @@ now:
   belief:
     believed_state: "S1 (connector fence, d14047c4) and S2 (packages/pqolm at spec revision 3, e6a897ce) are on local main, each reviewed by one independent seat and re-verified by the orchestrator; neither is pushed, so no CI or deploy receipt exists. The crate keeps prekey seeds, replay sets and the fallback-key record in memory only; persistence is S3 work."
     main_uncertainty: "Sizing (read and a dependency build, not an implementation) says contained with conditions: a feature-gated patch set of an estimated 1,150-1,850 lines inside upstream. Unproved: that account, session, seed erasure and replay record commit in one transaction on IndexedDB with no store schema change, and that two tabs cannot undo each other's writes."
-    next_observation: "S3.0 applies an empty patch set to the pinned upstream and builds native, WASM and FFI targets; S3.1 round-trips the prekey store. Then S3.5's single-transaction probe on IndexedDB, the first of the escalation triggers."
+    next_observation: "S3.1b review, then S3.2 (names and records) and S3.3 (prekeys) inside upstream, then S3.5's single-transaction probe on IndexedDB, the first of the escalation triggers."
   blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
   next_action: "Review and land S3.0 and S3.1, then S3.2-S3.9 in order with two independent review seats on the S3 whole. Escalate per GC-1 if: more than about 2,000 lines inside upstream files, any upstream store schema change, a rebase onto one release taking more than about a day, or no atomic transaction on IndexedDB. Push of main (CI + staging app deploy) awaits the owner's word."
 
