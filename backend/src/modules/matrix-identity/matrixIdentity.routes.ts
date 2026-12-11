@@ -68,8 +68,11 @@ matrixIdentityRouter.post(
   noStore,
   requireAuth,
   requireEnabled,
-  requireMfaIfEnrolled,
+  // Per-account limit before the MFA check (as computers' deviceLimiter runs
+  // before requireDevice): a flood is turned away before it costs an MFA
+  // lookup. It needs requireAuth's user id, so it cannot go earlier.
   sessionLimiter,
+  requireMfaIfEnrolled,
   asyncRoute(async (_req, res) => {
     const result = await createMatrixSession(createDb(), {
       userId: res.locals.userId as string,

@@ -58,6 +58,12 @@ function value(env: NodeJS.ProcessEnv, name: string): string {
   return env[name]?.trim() ?? "";
 }
 
+/** 127.0.0.0/8, ::1 and localhost: traffic that never leaves the machine. */
+function isLoopbackHost(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "");
+  return host === "localhost" || host === "::1" || /^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$/.test(host);
+}
+
 function httpUrl(raw: string, name: string, errors: string[], production: boolean, mustBeHttps: boolean): string {
   if (!raw) {
     errors.push(`${name} is required`);
@@ -134,6 +140,20 @@ export function matrixIdentityConfiguration(
   }
 
   const homeserverUrl = httpUrl(value(env, "MATRIX_HOMESERVER_URL"), "MATRIX_HOMESERVER_URL", errors, production, false);
+  // This link carries the admin token, the registration MAC exchange, the
+  // re-authentication password and registration's access token. In
+  // production it is TLS, the loopback interface, or a private network the
+  // operator vouches for explicitly.
+  if (
+    production &&
+    homeserverUrl.startsWith("http:") &&
+    !isLoopbackHost(new URL(homeserverUrl).hostname) &&
+    value(env, "MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL").toLowerCase() !== "true"
+  ) {
+    errors.push(
+      "MATRIX_HOMESERVER_URL must use https in production unless it is a loopback address or MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL=true",
+    );
+  }
   const homeserverPublicUrl = httpUrl(
     value(env, "MATRIX_HOMESERVER_PUBLIC_URL"),
     "MATRIX_HOMESERVER_PUBLIC_URL",
@@ -190,4 +210,16 @@ export function matrixIdentityConfiguration(
       requestTimeoutMs,
     },
   };
+}
+
+/**
+ * The one warning an enabled bridge logs at startup (no ids, no values):
+ * deleting a person's account here does not yet close their chat account
+ * (that is the next work package's account-deletion step).
+ */
+export const MATRIX_IDENTITY_DELETION_WARNING =
+  "chat identity bridge is enabled, but deleting an account does not yet deactivate its chat account; do not enable it for real users until the account-deletion step lands (docs/matrix-identity.md)";
+
+export function matrixIdentityStartupWarning(env: NodeJS.ProcessEnv = process.env): string | null {
+  return matrixIdentityConfiguration(env).status === "ready" ? MATRIX_IDENTITY_DELETION_WARNING : null;
 }

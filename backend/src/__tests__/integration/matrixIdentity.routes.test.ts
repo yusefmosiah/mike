@@ -334,6 +334,15 @@ describe("POST /matrix/session", () => {
     expect(requests.filter((r) => r === "POST /_synapse/admin/v1/register")).toHaveLength(2);
   });
 
+  it("counts requests that stop at the MFA check against the same limit", async () => {
+    enable();
+    const user = newUser();
+    const statuses: number[] = [];
+    for (let i = 0; i < 11; i += 1) statuses.push((await session(user).set("x-test-mfa", "required")).status);
+    expect(statuses.slice(0, 10).every((s) => s === 403)).toBe(true);
+    expect(statuses[10]).toBe(429);
+  });
+
   it("never writes a token or a secret to the logs", async () => {
     enable();
     const user = newUser();

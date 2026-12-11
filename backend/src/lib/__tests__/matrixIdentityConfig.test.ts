@@ -1,6 +1,10 @@
 import crypto from "node:crypto";
 import { describe, expect, it } from "vitest";
-import { carriesProductName, matrixIdentityConfiguration } from "../matrixIdentityConfig";
+import {
+  carriesProductName,
+  matrixIdentityConfiguration,
+  matrixIdentityStartupWarning,
+} from "../matrixIdentityConfig";
 import { BRAND } from "../brand";
 import { validateRuntimeConfiguration } from "../runtimeConfig";
 
@@ -95,10 +99,38 @@ describe("matrixIdentityConfiguration", () => {
   });
 
   it("requires https for the browser-facing URL in production, not for the internal one", () => {
-    const production = { ...complete, NODE_ENV: "production" };
+    const production = { ...complete, NODE_ENV: "production", MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL: "true" };
     expect(matrixIdentityConfiguration(production).status).toBe("ready");
     const result = matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_PUBLIC_URL: "http://matrix.example.test" });
     expect(result.status === "invalid" && result.errors).toEqual(["MATRIX_HOMESERVER_PUBLIC_URL must use https in production"]);
+  });
+
+  it("in production refuses a plain-http internal URL unless it is loopback or explicitly allowed", () => {
+    const production = { ...complete, NODE_ENV: "production" };
+    const insecure = matrixIdentityConfiguration(production);
+    expect(insecure.status === "invalid" && insecure.errors).toEqual([
+      "MATRIX_HOMESERVER_URL must use https in production unless it is a loopback address or MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL=true",
+    ]);
+    expect(matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL: "true" }).status).toBe("ready");
+    expect(matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL: "yes" }).status).toBe("invalid");
+    for (const url of ["http://127.0.0.1:8008", "http://127.8.9.10:8008", "http://localhost:8008", "http://[::1]:8008"]) {
+      expect(matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_URL: url }).status, url).toBe("ready");
+    }
+    for (const url of ["http://10.0.0.5:8008", "http://127.0.0.1.example.test", "http://localhost.example.test"]) {
+      expect(matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_URL: url }).status, url).toBe("invalid");
+    }
+    expect(matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_URL: "https://synapse.internal" }).status).toBe("ready");
+    // Outside production plain http is accepted (the local harness).
+    expect(matrixIdentityConfiguration(complete).status).toBe("ready");
+  });
+
+  it("warns once at startup, without values, only when the bridge is on", () => {
+    expect(matrixIdentityStartupWarning({})).toBeNull();
+    const warning = matrixIdentityStartupWarning(complete);
+    expect(warning).toMatch(/deleting an account does not yet deactivate its chat account/);
+    for (const secret of Object.values(complete)) {
+      if (secret && secret.length > 8) expect(warning).not.toContain(secret);
+    }
   });
 
   it("clamps the request deadline", () => {

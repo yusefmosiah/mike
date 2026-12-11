@@ -7,6 +7,7 @@ import { app, publicationContentApp } from "./app";
 import { enforceDocumentLifecycleMigration } from "./lib/dbq/lifecycleGuard";
 import { manifestPublicKey } from "./lib/manifestSigning";
 import { validateRuntimeConfiguration } from "./lib/runtimeConfig";
+import { matrixIdentityStartupWarning } from "./lib/matrixIdentityConfig";
 import {
   startAllWorkers,
   startApiProcessJobRunner,
@@ -40,6 +41,8 @@ async function validateBootConfiguration(): Promise<void> {
   let stage = "runtime-config";
   try {
     validateRuntimeConfiguration();
+    const matrixWarning = matrixIdentityStartupWarning();
+    if (matrixWarning) console.warn(`[matrix-identity] ${matrixWarning}`);
     stage = "manifest-key";
     const signingKey = manifestPublicKey();
     if (signingKey) {
