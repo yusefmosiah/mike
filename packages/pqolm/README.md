@@ -99,11 +99,11 @@ impl PreparedBatch<K> {
     fn base_generation(&self) -> u64           // the stored generation the write must find
     fn generation(&self) -> u64                // base + 1: what the write stores
     fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool  // MUST be true just before the write
-    fn account_pickle(&self) -> AccountPickle  // the account in memory, after each exchange's step 11
-    fn prekey_store_pickle_without_replay(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error>  // bounded; Stale unless store is the base
+    fn account_pickle(&self, account: &Account) -> Result<AccountPickle, Error>  // after each exchange's step 11; Stale if the account changed since
+    fn prekey_store_pickle_without_replay(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error>  // bounded; Stale unless store is the base value
     fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error>                 // replay records inline
-    fn device_pickle_without_replay(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>
-    fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>
+    fn device_pickle_without_replay(&self, account: &Account, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>  // both checks
+    fn device_pickle(&self, account: &Account, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>
     fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<Vec<Inbound>, (Error, Self)>  // memory only; after the transaction committed
     fn recover(self, store: &PrekeyStore<K>) -> Result<Vec<Inbound>, Vec<PendingInbound<K>>>  // after a reload: did this write land?
     fn into_pending(self) -> Vec<PendingInbound<K>>
@@ -174,8 +174,11 @@ impl Serialize, Deserialize for SessionRecord   // the same form
 
 **Changed in S3.1b** (nothing has shipped): `PreparedBatch` and
 `BatchEntry` are new, and `PreparedInbound` is now a batch of one. The
-pickles a prepared value gives take the store (`Stale` unless it is the
-base). `plaintext_for_durable_write` and `recover` are new. The generation
+pickles a prepared value gives take the account, the store or both, and
+are `Stale` unless the account is unchanged (by digest) and the store is
+the very value in memory the write was prepared from (a reload of the same
+stored state is not). `add` names a later message of a session the batch
+is accepting (`Error::SessionPendingInBatch { session_id }`, new). `plaintext_for_durable_write` and `recover` are new. The generation
 moves on every write and no longer on every change; with that,
 `PrekeyStore::record_account_change` is removed (nothing needs reporting),
 and `commit` no longer has a second, write-id path (that is `recover`).
@@ -254,7 +257,9 @@ first release fixes it; any later change bumps the number.
   of other than 64 bytes, a repeated key id or counter, two current (or two
   previous) last-resort prekeys, a previous pair without a current one, a
   replay record out of order or longer than 10,000 entries, more than 16
-write ids or a repeated one, an undecodable or missing replay digest, a counter past
+write ids or a repeated one, an undecodable or missing replay digest, base64 in
+  write ids, replay digests or replay records that is padded or otherwise
+  not the one canonical unpadded spelling, a counter past
   2^53 − 1 (`made` at `u64::MAX` used to load and then overflow), a time
   past `MAX_TIME` (`created_at` at `u64::MAX` made a pair that never
   expired), a pair retired before it was made: `Error::Malformed`. The
@@ -298,7 +303,10 @@ write ids or a repeated one, an undecodable or missing replay digest, a counter 
   The digest is the sum modulo 2^256 of HKDF-SHA-256-Expand(K, tag), 32
   bytes (HMAC-SHA-256 under K: a pseudorandom function), over the
   entries, where K is HKDF-SHA-256-Extract with the salt
-  `x.mlkem768 replay record digest` from the prekey's 64-byte seed. Why
+  `x.mlkem768 replay record digest` from the prekey's 64-byte seed (the
+  bytes are a stored format: `the_replay_digest_is_pinned` fixes them for
+  a fixed seed and entries, against an independent computation, and the
+  label guard in `tests/labels.rs` scans private string constants too). Why
   this one: it is a set function (order-independent, one value however
   the rows are stored) and incremental (one HKDF expansion per accept,
   nothing proportional to the record). The key is secret, because the seed
@@ -318,7 +326,9 @@ write ids or a repeated one, an undecodable or missing replay digest, a counter 
   rows naming a prekey that is not in the pickle at all (a rotation erased
   it and the write did not delete its rows) are not an error: they are
   ignored and listed by `replay_rows_to_delete()`, and the next write
-  deletes them.
+  deletes them; committing that write to memory empties the list (a write
+  that lands without `commit` is settled by a reload, which finds no
+  leftovers; deleting a row twice is harmless).
 - **Secrets.** Seeds are held in `Box<Zeroizing<[u8; 64]>>` in the store
   and in the pickle, so they are erased on drop and a growing map moves a
   pointer, never the seed (`a_seed_lives_at_one_heap_address_while_the_map_grows`);
@@ -388,7 +398,7 @@ stored state (threads, processes, tabs, copies):
    start again from step 1 on the current state.
 5. Write, in one transaction that succeeds only if the stored generation
    equals `base_generation()` (compare-and-swap) and stores
-   `generation()`: `account_pickle()`; the store pickle
+   `generation()`: `account_pickle(&account)`; the store pickle
    (`prekey_store_pickle_without_replay(&store)` plus each entry's
    `changes().replay_entry` row, or the full `prekey_store_pickle(&store)`);
    each entry's `session_pickle()` and `record()`; the state derived in
@@ -403,7 +413,8 @@ stored state (threads, processes, tabs, copies):
      generation): nothing was written. Reload the stored state,
      `batch.into_pending()`, and fold the same pending values into a new
      batch (step 1). An exchange another writer accepted meanwhile is
-     refused as a duplicate; its derived state was stored by that writer.
+     refused as a duplicate; its derived state was stored by that writer
+     (or its keys were removed meanwhile; see "If the write fails").
    - **Failed, and known not to have written** (the transaction aborted
      before committing): the same as a refused compare-and-swap, or drop
      the batch: nothing was spent.
@@ -412,10 +423,14 @@ stored state (threads, processes, tabs, copies):
      then `batch.recover(&reloaded_store)`: `Ok(inbound)` means the write
      landed (its derived state is stored; release to the application);
      `Err(pending)` means it is not there: fold the pending values into a
-     new batch, which accepts them if the write did not land and refuses
-     them as duplicates if some write did.
+     new batch, which accepts them if the write did not land. A refusal
+     (`Replay`, `UnknownKemPrekey`, `UnknownOneTimeKey`) means the message
+     was accepted by some write, or its keys are gone (see "If the write
+     fails").
    - **`commit` returned `Stale`** (memory changed between the write and
-     the commit): the same as an unknown outcome: reload, `recover`.
+     the commit, or `commit` was given a reload rather than the memory the
+     batch was made from): the same as an unknown outcome: reload,
+     `recover`.
 
 **The plaintext before the commit** (decision D-ACCEPT-ATOMIC, its
 default). Section 9 releases the plaintext "to the caller only after that
@@ -453,7 +468,32 @@ four `LR`/`FB` combinations):
 **What `commit` can and cannot know.** `commit` sees memory only, so it
 cannot know whether the write landed: a caller that ignores a failed
 compare-and-swap and commits on its old memory gets the plaintext anyway
-(`the_in_memory_commit_cannot_see_a_failed_write_and_recover_can`).
+(`the_in_memory_commit_cannot_see_a_failed_write_and_recover_can`). What
+it does check is that the memory is the very value the batch was made
+from: each `PrekeyStore` in memory carries an instance number (a process
+counter, never stored), and a batch records it. A reload of the stored
+state is another instance, however alike, so `commit` on a reload is
+`Stale` and pushes the caller to `recover`
+(`a_commit_on_a_reloaded_store_is_refused`), and a batch made on one load
+is `Stale` on another at every step
+(`a_batch_is_tied_to_the_memory_it_was_made_from`). The account is
+vodozemac's and carries no such number; it is checked by digest, and
+`account_pickle` and the device pickles refuse an account that changed
+after the batch was made
+(`the_account_pickle_of_a_batch_is_refused_after_the_account_changed`).
+
+**If the write fails** and the exchange is prepared again, a refusal
+(`Replay`, `UnknownKemPrekey`, `UnknownOneTimeKey`) says the message cannot
+be accepted now: either a write accepted it (and stored what it carried
+in the same transaction), or *its keys are gone*. The second happens only
+if this write did not land and, before the reload, another write removed
+the one-time key or ML-KEM prekey the message names:
+`remove_one_time_prekey`, two rotations of the reusable keys, or a
+fallback key forgotten. Then the message is refused and its room key was
+never stored, and the refusal alone does not tell the two apart. Under
+the section 9 lock the reload follows the uncertain write at once, with no
+write between, so this is rare; a client that wants certainty looks for
+the session id in its session store.
 
 **Recovery matches the write id.** Each batch draws a random 16-byte write
 id, and the stored state keeps the ids of its last `WRITE_HISTORY` (16)
@@ -465,8 +505,9 @@ its write even after other correct writers moved the generation
 the reviewer's probe). The limit, stated: if more than 16 writes land
 between an uncertain write and the reload, `recover` cannot tell "did not
 land" from "landed too long ago" and returns the exchanges pending;
-preparing them again refuses them as duplicates, and their derived state is
-in storage, so nothing stored is lost, only the release to the application.
+preparing them again refuses them (accepted, or their keys are gone, as
+above); when the write did land, their derived state is in storage and
+only the release to the application is missed.
 Under the section 9 lock, a reload follows an uncertain write at once, so
 16 intervening writes means the lock failed.
 
@@ -557,6 +598,31 @@ per write, by the number of exchanges in the batch; none of the per-write
 work grows with the replay records except the full pickle, which the
 caller chooses. Nothing is measured or budgeted; first messages are rare
 compared with normal messages, which do not pass through here.
+
+### Later messages on a session accepted in the same batch
+
+A sender that writes twice before any reply sends two pre-key messages on
+one session: message 1 carries the same session id, base key, ML-KEM
+prekey id and KEM ciphertext as message 0. Against the state in memory,
+`create_inbound` accepts message 1 as a first message in its own right.
+Once message 0 is in a batch, `add` refuses message 1 (outside a batch it
+would be `UnknownKemPrekey` for `LR` = 0 or `Replay` for `LR` = 1, as for
+any copy), and that is right as replay logic, but message 1 is a real
+message. So when the refusal would be `Replay`, `UnknownKemPrekey` or
+`UnknownOneTimeKey` and the message's session id is that of an entry
+already in this batch, `add` returns
+`Error::SessionPendingInBatch { session_id }` instead, and the batch is
+unchanged.
+
+The SDK integration must hold such a message until the batch is
+committed, then decrypt it on that entry's session (`Inbound::session`
+after `commit`, or the stored session): a second decrypt pass after the
+write. A second copy of message 0 gets the same error; decrypting it on
+the session then fails as an ordinary duplicate would. Nothing about the
+message is trusted from the error: decrypting on the session
+authenticates it
+(`a_later_message_on_a_session_in_the_batch_is_named_and_opens_after_the_commit`,
+all four `LR`/`FB` combinations).
 
 ### Fallback keys: one source of truth
 
@@ -926,9 +992,13 @@ These are the client crypto layer's, and the crate cannot enforce them:
   (`zeroize`); X25519 results and keys, including the
   working copies of the account, are erased by vodozemac, the
   decapsulation key by ml-kem. HKDF's internal key, stack copies inside the
-  libraries, the replay digest's HKDF key (held inside `hkdf`'s HMAC state
-while a record is checked or an entry added), and serde_json's small
-formatting buffers were not inspected.
+  libraries, and serde_json's small formatting buffers were not inspected.
+- The replay digest's key is held in `hkdf`'s HMAC state, which is not
+  zeroized, while a record is checked or an entry added. Acceptable: it is
+  a one-way function of the seed (HKDF-Extract under its own label), so
+  it reveals nothing about the seed or the session keys, and it only lets
+  its holder forge that prekey's replay digest, which anyone who can read
+  the seed in the same memory could do anyway.
 - No panic on attacker-controlled input or a malformed pickle: parsing
   returns `Error` (`mutated_pickles_never_panic` replaces every scalar of a
   stored pickle with awkward values and runs every operation); the two
