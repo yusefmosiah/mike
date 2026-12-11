@@ -308,6 +308,16 @@ decisions_for_the_owner:
     why: "The limit is the mission's own measure of whether the matrix-sdk-crypto patch stays bounded and rebaseable (GC-1). It was set by the S3 sizing, not by the owner; raising it silently would be lowering the bar."
     options: "Hold 2,000 and keep the bindings' surface out of the upstream trees (our own thin binding crates over the patched crate); raise the limit to a stated number after the S3.9 rebase rehearsal shows the real rebase cost; stop and take the custom MLS hub fallback"
     default: "Hold 2,000. S3.6 proceeds; before S3.7 the binding design must keep its surface outside the counted upstream trees. If that cannot be done, stop at the limit and escalate with the S3.9 rebase measurement; do not raise the limit without the owner's word."
+  - id: D-RECOVERY
+    question: "With no key backup, no key export and no forwarded keys (all refused so that room keys only ever travel over the hybrid handshake), is it acceptable that a new device has no message history, that losing every device loses all history, that there is no export for moving to another client, and that QR-code login is unavailable?"
+    why: "These follow from the owner's rule 'server key backup off' and the handshake specification's section 12, but the owner has not seen them listed as product behaviour (S3.6 review A). They decide what S5's client must tell people, and whether a hybrid-encrypted recovery path is needed before launch."
+    options: "Accept for the first release and state it truthfully in the client; design a hybrid-protected recovery (own-device history sharing over hybrid sessions, or a recovery key) as a follow-on station; relax a refusal"
+    default: "Accept for the first release: no refusal is relaxed; S5 states each consequence in plain words where people will meet it; own-device history sharing over hybrid sessions is recorded as a candidate follow-on, not built."
+  - id: D-TRUST-RULE
+    question: "Is the device-trust rule as implemented the one the owner wants: every user must have cross-signing set up before sending or receiving anything; a second device can neither send nor read until an existing device verifies it; another user's identity change blocks both directions until acknowledged; a local blacklist or local-only verification does not substitute for cross-signing?"
+    why: "The handshake specification's section 1 is ambiguous on nine points (packages/matrix-crypto/README.md lists them); each was decided the strict way. They shape onboarding in S4 and S5."
+    options: "Keep the strict readings; relax specific ones"
+    default: "Keep the strict readings; S4 bootstraps cross-signing automatically at first login; the independent audit reviews the nine readings."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
