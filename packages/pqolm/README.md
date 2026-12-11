@@ -13,9 +13,10 @@ users in terms of its security properties until that audit is done.
 It is a library and its checks only: Rust (native and WebAssembly), a Go
 second implementation of the key derivation used as a cross-check, and
 the vectors. It gives a client's crypto store what it needs to persist the
-responder's state and commit an accepted first message in one transaction
-(see "The responder's state"); integrating it into a Matrix client is the
-next step and is not here (see "What the crate does not do").
+responder's state and to write any number of accepted first messages, with
+what they carry, in one transaction (see "The responder's state");
+integrating it into a Matrix client is the next step and is not here (see
+"What the crate does not do").
 
 ## Names (revision 3)
 
@@ -44,16 +45,16 @@ signed prekey freshness time the same review raised is deferred.
 | Path | What |
 | --- | --- |
 | `SPEC.md` | The specification, revision 3, with the change note against 2.1 |
-| `src/lib.rs` | Names, errors, signed-object checks (6.1 to 6.8), `create_outbound` (6.9 to 6.12), `create_inbound`, `PendingInbound` and `PreparedInbound` (9.2 to 9.11), `SessionRecord` |
-| `src/store.rs` | `PrekeyStore`, its pickle and the device pickle, the fallback keys read from the account, section 11's rotation and supply |
+| `src/lib.rs` | Names, errors, signed-object checks (6.1 to 6.8), `create_outbound` (6.9 to 6.12), `create_inbound`, `PendingInbound`, `PreparedBatch` and `PreparedInbound` (9.2 to 9.11), `SessionRecord` |
+| `src/store.rs` | `PrekeyStore`, its pickle and the device pickle, the replay record's digest, the fallback keys read from the account, section 11's rotation and supply |
 | `src/pickle.rs` | Serde helpers: the version tag, seeds, the replay record, JSON written without reallocation |
 | `src/schedule.rs` | The key derivation (section 7) |
 | `src/kem.rs` | The `Kem` trait and the shipped implementation (RustCrypto `ml-kem` 0.3.7); swap it here |
 | `src/event.rs` | The to-device content of section 8 and the content checks of section 9 |
-| `src/web.rs` | The WebAssembly surface (wasm-bindgen) |
+| `src/web.rs` | The WebAssembly test surface (wasm-bindgen), compiled only with the `wasm` feature |
 | `src/kat.rs`, `src/vectors.rs`, `src/bin/vectors.rs` | Known-answer entry points and the vector tool (`kat` feature only) |
-| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending, prepare, commit, and two exchanges from one state), `persistence.rs` (pickles), `rotation.rs` (section 11), `end_to_end.rs` (the vectors through the handshake functions, and the wrapper vectors through the public entry points), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
-| `wasm-tests/` | Node tests against the WebAssembly builds |
+| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending, batches, commit and recover, crash points, two exchanges and two processes on one stored state), `persistence.rs` (pickles), `rotation.rs` (section 11), `end_to_end.rs` (the vectors through the handshake functions, and the wrapper vectors through the public entry points), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
+| `wasm-tests/` | Node tests against the WebAssembly builds; `exports.mjs` checks a built module for this crate's exports |
 | `gocross/` | The Go implementation (standard library only, so no `go.sum`) |
 | `vectors/` | NIST ACVP, Wycheproof, and the handshake vectors |
 | `verify.sh` | The one entry point that runs every check |
@@ -80,38 +81,56 @@ KemPrekey::from_signed_json(json, key_id, &VerifiedDevice) -> Result<KemPrekey, 
 fn create_outbound<K: Kem>(account: &Account, local_user: &str, local_device: &str,
     device: &VerifiedDevice, one_time_key: &CurveOneTimeKey, kem: &KemPrekey<K>) -> Result<Outbound, Error>
 
-// The responder: create, prepare, commit (see "Accepting a first message").
+// The responder: create, then fold into a write (see "Accepting first messages").
 fn create_inbound<K: Kem>(account: &Account, local_user: &str, local_device: &str,
     store: &PrekeyStore<K>, initiator: &VerifiedDevice, pre_key: &PreKeyMessage,
     kem_key_id: &str, kem_ciphertext: &[u8]) -> Result<PendingInbound<K>, Error>
-impl PendingInbound<K> {                       // nothing to persist yet
+impl PendingInbound<K> {                       // nothing to persist, nothing released
     fn record(&self) -> &SessionRecord
     fn session_id(&self) -> String
-    fn prepare(self, account: &Account, store: &PrekeyStore<K>) -> Result<PreparedInbound<K>, (Error, Self)>
+    fn prepare(self, account: &Account, store: &PrekeyStore<K>) -> Result<PreparedInbound<K>, (Error, Self)>  // a write of this one exchange
 }
-impl PreparedInbound<K> {                      // the only source of state to write
+
+// One write of the device's state, with any number of first messages folded in.
+impl PreparedBatch<K> {
+    fn new(account: &Account, store: &PrekeyStore<K>) -> Result<PreparedBatch<K>, Error>
+    fn add(&mut self, store: &PrekeyStore<K>, pending: PendingInbound<K>) -> Result<&BatchEntry<K>, (Error, PendingInbound<K>)>
+    fn entries(&self) -> &[BatchEntry<K>]
     fn base_generation(&self) -> u64           // the stored generation the write must find
-    fn generation(&self) -> u64                // the generation the write stores
+    fn generation(&self) -> u64                // base + 1: what the write stores
     fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool  // MUST be true just before the write
+    fn account_pickle(&self) -> AccountPickle  // the account in memory, after each exchange's step 11
+    fn prekey_store_pickle_without_replay(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error>  // bounded; Stale unless store is the base
+    fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error>                 // replay records inline
+    fn device_pickle_without_replay(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>
+    fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>
+    fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<Vec<Inbound>, (Error, Self)>  // memory only; after the transaction committed
+    fn recover(self, store: &PrekeyStore<K>) -> Result<Vec<Inbound>, Vec<PendingInbound<K>>>  // after a reload: did this write land?
+    fn into_pending(self) -> Vec<PendingInbound<K>>
+}
+impl BatchEntry<K> {
     fn record(&self) -> &SessionRecord
     fn changes(&self) -> &InboundChanges       // removed_one_time_key, erased_kem_prekey, replay_entry: Option<ReplayEntry>, reusable_keys_used
     fn session_id(&self) -> String
     fn session_pickle(&self) -> SessionPickle
-    fn account_pickle(&self) -> AccountPickle  // the account after step 9.11
-    fn prekey_store_pickle_without_replay(&self) -> PrekeyStorePickle  // bounded size
-    fn device_pickle_without_replay(&self) -> DevicePickle
-    fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error>  // replay inline; Stale unless store is the base
-    fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error>
-    fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<Inbound, (Error, Self)>  // Inbound { session, record, plaintext }
+    fn plaintext_for_durable_write(&self) -> Zeroizing<Vec<u8>>  // the write's own transaction only, never the application
+}
+impl PreparedInbound<K> {                      // PreparedBatch with exactly one entry
+    // record, changes, session_id, session_pickle, plaintext_for_durable_write: as BatchEntry
+    // base_generation, generation, is_current, account_pickle, the four pickles: as PreparedBatch
+    fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<Inbound, (Error, Self)>
+    fn recover(self, store: &PrekeyStore<K>) -> Result<Inbound, PendingInbound<K>>
     fn into_pending(self) -> PendingInbound<K>
 }
+// Inbound { session, record, plaintext }
 
 // The prekey store.
 impl PrekeyStore<K> {
-    fn new(account: &Account) -> Self           // records the account's identity key
+    fn new(account: &Account) -> Self           // records the account's identity key; generation 0 = nothing stored
     fn identity_key(&self) -> Curve25519PublicKey
-    fn generation(&self) -> u64                 // +1 on every change; the caller's CAS value
-    fn record_account_change(&mut self) -> Result<u64, Error>  // for account changes made outside the store
+    fn generation(&self) -> u64                 // of the stored state memory was loaded from or last committed as
+    fn has_unwritten_changes(&self) -> bool     // this store changed in memory since
+    fn replay_rows_to_delete(&self) -> &[String]  // leftover rows found at load (see "Replay rows")
     fn needs_retirement(&self) -> bool          // fallback keys moved behind the store's back
     fn generate_one_time_prekey(&mut self, now: u64) -> Result<(String, Vec<u8>), Error>
     fn rotate_reusable_keys(&mut self, account: &mut Account, now: u64) -> Result<ReusableKeys, Error>
@@ -131,16 +150,14 @@ impl PrekeyStore<K> {
     fn len(&self) -> usize; fn is_empty(&self) -> bool; fn replay_record_len(&self, key_id: &str) -> usize
     fn replay_entries(&self) -> Vec<ReplayEntry>  // { kem_key_id, tag }, sorted
     fn check_consistency(&self, account: &Account) -> Result<(), Error>
-    fn pickle(&self) -> PrekeyStorePickle                // replay records inline
-    fn pickle_without_replay(&self) -> PrekeyStorePickle // counts only
     fn from_pickle(pickle: PrekeyStorePickle, account: &Account) -> Result<Self, Error>
     fn from_pickle_with_replay(pickle: PrekeyStorePickle, entries: impl IntoIterator<Item = ReplayEntry>, account: &Account) -> Result<Self, Error>
+    // `kat` builds only (snapshots, not writes): fn pickle(&self), fn pickle_without_replay(&self)
 }
 // ReusableKeys { kem_key_id, kem_public, fallback_key, erased_kem_prekeys: Vec<String> }
-fn pickle_device<K: Kem>(account: &Account, store: &PrekeyStore<K>) -> DevicePickle
-fn pickle_device_without_replay<K: Kem>(account: &Account, store: &PrekeyStore<K>) -> DevicePickle
 fn unpickle_device<K: Kem>(pickle: DevicePickle) -> Result<(Account, PrekeyStore<K>), Error>
 fn unpickle_device_with_replay<K: Kem>(pickle: DevicePickle, entries: impl IntoIterator<Item = ReplayEntry>) -> Result<(Account, PrekeyStore<K>), Error>
+// `kat` builds only (snapshots): fn pickle_device, fn pickle_device_without_replay
 PrekeyStorePickle::{to_json(&self) -> Result<Zeroizing<String>, Error>, from_json(&str) -> Result<Self, Error>, generation(&self) -> u64}
 DevicePickle::{to_json, from_json, generation}  // the same
 fn fallback_keys(account: &Account) -> Result<FallbackKeys, Error>  // { current, previous }, read from the account
@@ -148,31 +165,48 @@ fn is_fallback_key(account: &Account, key: &Curve25519PublicKey) -> Result<bool,
 fn supply_shortfall(reported_on_home: u64, unpublished: usize) -> usize
 const MAX_TIME: u64 = 253_402_300_799;   // 9999-12-31T23:59:59Z; a later `now` or stored time is refused
 const MAX_COUNTER: u64 = 2^53 - 1;       // generation and creation counter
+const WRITE_HISTORY: usize = 16;         // write ids a stored state keeps, for recover
 
 // The session record.
 SessionRecord::to_json(&self) -> Value; SessionRecord::from_json(&Value) -> Result<SessionRecord, Error>
 impl Serialize, Deserialize for SessionRecord   // the same form
 ```
 
-Removed: `PrekeyStore::generate(last_resort)`, `generate_fallback_key`,
-`forget_fallback_key`, `fallback_keys`, `is_fallback_key` (methods),
-`remove`, `retire_reusable_keys`, `PrekeyStore::default` (a store needs its
-account: `PrekeyStore::new`). New errors: `UnknownPickleVersion(u32)`,
-`Inconsistent(&str)`, `NeedsRetirement`, `Stale`, `TimeOutOfRange`,
-`Exhausted`.
+**Changed in S3.1b** (nothing has shipped): `PreparedBatch` and
+`BatchEntry` are new, and `PreparedInbound` is now a batch of one. The
+pickles a prepared value gives take the store (`Stale` unless it is the
+base). `plaintext_for_durable_write` and `recover` are new. The generation
+moves on every write and no longer on every change; with that,
+`PrekeyStore::record_account_change` is removed (nothing needs reporting),
+and `commit` no longer has a second, write-id path (that is `recover`).
+The snapshot pickles (`PrekeyStore::pickle`, `pickle_without_replay`,
+`pickle_device`, `pickle_device_without_replay`) exist in `kat` builds only:
+a snapshot keeps the generation, so writing one over stored state would
+defeat the compare-and-swap. `PrekeyStore::has_unwritten_changes`,
+`replay_rows_to_delete` and `WRITE_HISTORY` are new. The pickle's
+`last_accept` became `writes`, and each last-resort prekey carries
+`replay_digest`. Earlier: `PrekeyStore::generate(last_resort)`,
+`generate_fallback_key`, `forget_fallback_key`, the `fallback_keys` and
+`is_fallback_key` methods, `remove`, `retire_reusable_keys` and
+`PrekeyStore::default` were removed; the errors `UnknownPickleVersion(u32)`,
+`Inconsistent(&str)`, `NeedsRetirement`, `Stale`, `TimeOutOfRange` and
+`Exhausted` were added.
 
-The WebAssembly surface (`src/web.rs`) follows: `PqAccount.create_inbound`
-returns a `PqPendingInbound` (`session_id`, `record`, nothing else) and
-changes nothing; `PqAccount.commit_inbound(pending)` prepares it against the
-device as it is now and commits it, returning the `PqSession`, whose
-`first_plaintext` is readable only then. A refusal leaves the pending value
-as it was (a duplicate is refused as such); a pending value commits at
-most once. `retire_kem_prekey` now returns a result. `rotate_reusable_keys(now)`
-and `retire_after_restore(now)` return both signed reusable objects as one
-map; `generate_kem_prekey(now)` makes one-time prekeys only. The surface
-keeps the device in memory and exposes no pickle (a plaintext secret
-pickle in JavaScript is the client's decision, with its store's
-encryption).
+**The WebAssembly surface** (`src/web.rs`) is a test and known-answer
+surface, not a persistent client. It is compiled only with the cargo
+feature `wasm` (off by default; this package's own wasm-pack builds turn it
+on), so a crate that links this one, such as the matrix-sdk-crypto binding,
+gets none of its exports. `PqAccount.create_inbound` returns a
+`PqPendingInbound` (`session_id`, `record`, nothing else) and changes
+nothing; `PqAccount.commit_inbound(pending)` prepares it against the device
+as it is now and commits it **to memory only**, returning the `PqSession`,
+whose `first_plaintext` is readable only then. Nothing is written anywhere
+and no pickle is exposed, so the write-before-release protocol below does
+not apply to it: it keeps the device in memory for the tests. A refusal
+leaves the pending value as it was (a duplicate is refused as such); a
+pending value commits at most once. `rotate_reusable_keys(now)` and
+`retire_after_restore(now)` return both signed reusable objects as one map;
+`generate_kem_prekey(now)` makes one-time prekeys only.
 
 ## The responder's state
 
@@ -187,9 +221,9 @@ form, version 1:
 ```text
 { "version": 1,
   "identity": "<base64>",             // the account's Curve25519 identity key
-  "generation": <u64>,                // +1 on every change; ≤ 2^53 − 1
+  "generation": <u64>,                // the write that stored it (+1 per write); ≤ 2^53 − 1
   "made": <u64: the last creation counter>,   // ≤ 2^53 − 1
-  "last_accept": null | "<base64 of 16 bytes>",  // the last accepted exchange's write id
+  "writes": ["<base64 of 16 bytes>", ...],    // the last ≤ 16 writes' ids, oldest first
   "prekeys": [                        // ordered by "made"
     { "key_id": "<kid>",
       "seed": [64 numbers],           // d || z
@@ -198,6 +232,7 @@ form, version 1:
           "fallback_key": "<base64>",   // the Curve25519 fallback key made with it (a check value)
           "used": <bool>, "retired_at": null | <u64, created_at ≤ it ≤ MAX_TIME>,
           "replay_len": <entries in the replay record, ≤ 10,000>,
+          "replay_digest": "<base64 of 32 bytes>",   // which entries (see "Replay rows")
           "replay": "<base64 of the sorted 32-byte entries>"   // or null when kept separately
       } } ] }
 ```
@@ -205,9 +240,10 @@ form, version 1:
 `DevicePickle` is `{"version": 1, "account": <vodozemac AccountPickle>,
 "prekeys": <PrekeyStorePickle>}`, for a caller that wants one value.
 
-Nothing has shipped, so the format changed in place and stays version 1:
-there is no earlier version 1 in any store to read. The first release
-fixes it; any later change bumps the number.
+Nothing has shipped, so the format changed in place and stays version 1
+(this revision replaced `last_accept` with `writes` and added
+`replay_digest`): there is no earlier version 1 in any store to read. The
+first release fixes it; any later change bumps the number.
 
 - **Versions.** The `version` member is read by its own type, which
   accepts only the version this build writes: any other number is an
@@ -217,7 +253,8 @@ fixes it; any later change bumps the number.
 - **Strict.** Unknown members, a repeated member, trailing bytes, a seed
   of other than 64 bytes, a repeated key id or counter, two current (or two
   previous) last-resort prekeys, a previous pair without a current one, a
-  replay record out of order or longer than 10,000 entries, a counter past
+  replay record out of order or longer than 10,000 entries, more than 16
+write ids or a repeated one, an undecodable or missing replay digest, a counter past
   2^53 − 1 (`made` at `u64::MAX` used to load and then overflow), a time
   past `MAX_TIME` (`created_at` at `u64::MAX` made a pair that never
   expired), a pair retired before it was made: `Error::Malformed`. The
@@ -236,19 +273,52 @@ fixes it; any later change bumps the number.
   `needs_retirement()` set; see "Fallback keys". Only an unrecoverable
   state (malformed, out of range, another account, replay entries that do
   not match) refuses to load.
-- **Replay records inline or apart.** `pickle()` and `pickle_device` put
-  the replay records inline; `pickle_without_replay()` and
-  `pickle_device_without_replay` write only each record's `replay_len`, so
+- **Replay records inline or apart.** A write's `prekey_store_pickle` and
+  `device_pickle` put the replay records inline; the `_without_replay`
+  forms write only each record's `replay_len` and `replay_digest`, so
   their size is bounded by the prekeys held. A caller storing the records
-  as rows keeps `replay_entries()` (one `ReplayEntry { kem_key_id, tag }`
-  each) and loads with `from_pickle_with_replay` /
-  `unpickle_device_with_replay`, which require exactly `replay_len`
-  distinct entries per last-resort prekey and refuse an entry under any
-  other id (`Error::Inconsistent`). A pickle without its records refuses
-  to load through `from_pickle` rather than load empty records. The rows
-  to delete come back from the calls that erase a last-resort prekey:
-  `ReusableKeys::erased_kem_prekeys` (rotate, retire) and
-  `erase_expired_reusable_keys`'s `Some(id)`.
+  as rows writes each entry's `changes().replay_entry`, keeps
+  `replay_entries()` (one `ReplayEntry { kem_key_id, tag }` each) for a
+  full copy, and loads with `from_pickle_with_replay` /
+  `unpickle_device_with_replay` (see "Replay rows" next). A pickle without
+  its records refuses to load through `from_pickle` rather than load empty
+  records. The rows to delete come back from the calls that erase a
+  last-resort prekey: `ReusableKeys::erased_kem_prekeys` (rotate, retire)
+  and `erase_expired_reusable_keys`'s `Some(id)`; rows a write left behind
+  anyway come back at load (below).
+- **Replay rows: which, not only how many.** Each last-resort prekey's
+  pickle entry carries `replay_digest`, an order-independent digest of its
+  record, checked on every load (inline or as rows) and updated entry by
+  entry on accept. Loading with rows requires, per last-resort prekey,
+  exactly `replay_len` distinct entries whose digest is the stored one;
+  otherwise `Error::Inconsistent("replay entries: count")` or
+  `("replay entries: digest")`. Before, a row replaced by a different tag
+  (count unchanged) loaded, and the original message was accepted again
+  (the reviewer's probe, now in `replay_records_can_be_kept_outside_the_pickle`).
+  The digest is the sum modulo 2^256 of HKDF-SHA-256-Expand(K, tag), 32
+  bytes (HMAC-SHA-256 under K: a pseudorandom function), over the
+  entries, where K is HKDF-SHA-256-Extract with the salt
+  `x.mlkem768 replay record digest` from the prekey's 64-byte seed. Why
+  this one: it is a set function (order-independent, one value however
+  the rows are stored) and incremental (one HKDF expansion per accept,
+  nothing proportional to the record). The key is secret, because the seed
+  is only in the encrypted pickle; someone who can change the rows but not
+  read the pickle knows no entry's term, so matching the digest after
+  removing or swapping rows means guessing 256 bits. An unkeyed XOR or sum
+  of SHA-256 values was rejected: with up to 10,000 entries the attacker
+  chooses, XOR falls to linear algebra over GF(2) and a modular sum to the
+  generalized-birthday attack, so rows could be swapped with the digest
+  kept. A sorted hash is collision-resistant but must be recomputed over
+  the whole record on every accept. Someone who can read the pickle holds
+  the seeds and can rewrite the digest itself; no digest stored beside the
+  rows can stop that, and none is claimed. K is derived from the seed with
+  a label of its own, so it reveals nothing about the seed; it lives and
+  dies with the seed. Rows naming a one-time prekey are
+  `Error::Inconsistent("replay entries: one-time prekey")`. **Repair:**
+  rows naming a prekey that is not in the pickle at all (a rotation erased
+  it and the write did not delete its rows) are not an error: they are
+  ignored and listed by `replay_rows_to_delete()`, and the next write
+  deletes them.
 - **Secrets.** Seeds are held in `Box<Zeroizing<[u8; 64]>>` in the store
   and in the pickle, so they are erased on drop and a growing map moves a
   pointer, never the seed (`a_seed_lives_at_one_heap_address_while_the_map_grows`);
@@ -262,7 +332,7 @@ fixes it; any later change bumps the number.
   member is its version; reading a record of another algorithm is
   `Error::WrongAlgorithm`, and an unknown member is refused.
 
-### Accepting a first message
+### Accepting first messages
 
 `create_inbound` takes the account and the store by shared reference and
 changes nothing. It runs steps 9.2 to 9.10 in the same order as before:
@@ -272,116 +342,221 @@ of the account, which is dropped. The result, `PendingInbound`, holds the
 session, its record, the plaintext, and the delta step 11 must apply: the
 one-time key and `FB`, the prekey id and `LR`, and the replay tag. It
 holds no copy of the account or the store, and nothing in it can be
-persisted.
+persisted or read.
 
-`PendingInbound::prepare(&account, &store)` checks the delta against the
-state given and builds step 11 from that state. It reruns the state checks
-of 9.2 to 9.6: the account is the store's and the exchange's; the prekey is
-still held, as the same kind; for a last-resort prekey, the tag is not in
-its record and the record is not full; the account still holds the one-time
-key, as the same kind. It then builds the account after step 11 (a copy of
-the given account with the one-time key removed) and the store pickle after
-step 11 without the replay records. It records the store's generation as
-`base_generation()`, with `generation()` = base + 1, and a digest of the
-given account. Because `prepare` works from whatever state it is given,
-preparing again after another exchange committed is correct. A different
-exchange succeeds. The same exchange already accepted gets `Replay`,
-`UnknownKemPrekey` or `UnknownOneTimeKey`. On refusal the pending value
-comes back with the error.
+**A write.** `PreparedBatch` is one write of the device's state: the
+account and the store as they are in memory, with any number of first
+messages folded in. `PreparedBatch::new(&account, &store)` captures the
+state; `add(&store, pending)` reruns the state checks of 9.2 to 9.6 for one
+exchange against that state *with the earlier exchanges of the batch
+applied* (their spent one-time keys, erased seeds and new replay entries),
+then folds in its step 11. So two copies of one first message in a batch
+give one accept and one refusal (`Replay` for `LR` = 1, `UnknownKemPrekey`
+for `LR` = 0), and a message whose one-time key an earlier message of the
+batch spent is `UnknownOneTimeKey`. A refusal hands the pending value back
+and leaves the batch as it was; it spends nothing. The batch exposes one
+`base_generation()`, one `generation()` (base + 1), one set of pickles, and
+one `BatchEntry` per accepted exchange (session, record, changes, and the
+plaintext for the transaction). `PendingInbound::prepare` is the same thing
+for one message: it returns a `PreparedInbound`, a batch of one.
 
-`PreparedInbound` is the only value that hands out state to write.
+**The generation counts writes.** The stored state carries the generation
+of the write that stored it (0 means nothing stored yet).
+`PrekeyStore::generation()` is the generation memory was loaded from or
+last committed as. Changes in memory (new prekeys, rotations, publication,
+the account's own new keys) do not move it; every write stores the next
+one, under a compare-and-swap on the current one. A batch with no exchange
+is how any other change is written.
 
-**The caller's protocol**, for every first message:
+**The caller's protocol**, once per sync (or per message), holding the
+lock that section 9 requires, which excludes every other user of the same
+stored state (threads, processes, tabs, copies):
 
-1. Take the lock that section 9 requires. It excludes every other user of
-   the same stored state: other threads, processes, tabs and copies.
-2. `create_inbound(...)`, then `pending.prepare(&account, &store)`.
-3. Immediately before writing, `prepared.is_current(&account, &store)`
-   (mandatory). If it is false, do not write: `prepared.into_pending()`,
-   then go back to `prepare` against the current state.
-4. Write, in one transaction: `account_pickle()`, the store pickle
-   (`prekey_store_pickle_without_replay()` plus the
-   `changes().replay_entry` row, or the full
-   `prekey_store_pickle(&store)`), `session_pickle()` and `record()`.
-   The transaction must succeed only if the stored generation equals
-   `base_generation()` (compare-and-swap), and it stores `generation()`.
-   For a one-time prekey (`changes().erased_kem_prekey`), a caller keeping
-   rows deletes that prekey's row in the same transaction.
-5. If the transaction failed because the stored generation moved, reload
-   the stored state and redo step 2 for the same message. `create_inbound`
-   again, or `into_pending()` then `prepare`, both work. This gives success
-   for a different exchange and `Replay` / `UnknownKemPrekey` /
-   `UnknownOneTimeKey` for one that was already accepted. If the
-   transaction failed for any other reason, drop the value: nothing was
-   spent.
-6. After the transaction committed, `prepared.commit(&mut account, &mut
-   store)` applies the delta to memory in place and returns the session,
-   its record and the plaintext.
+1. Make the sync's other changes to the account and store first (new
+   one-time keys, rotation), then `PreparedBatch::new(&account, &store)`.
+   A change made after this makes the batch stale (step 4).
+2. For each first message: `create_inbound(...)`, then
+   `batch.add(&store, pending)`. A refusal of either spends nothing; go on
+   with the next message.
+3. For each entry, derive what the first message carries from
+   `entry.plaintext_for_durable_write()` (for a room key: the inbound group
+   session) into the same transaction. Do not hand it to the application,
+   emit an event, share a key or reply (see "The plaintext before the
+   commit").
+4. Immediately before writing, `batch.is_current(&account, &store)`
+   (mandatory). If it is false, do not write: `batch.into_pending()`, then
+   start again from step 1 on the current state.
+5. Write, in one transaction that succeeds only if the stored generation
+   equals `base_generation()` (compare-and-swap) and stores
+   `generation()`: `account_pickle()`; the store pickle
+   (`prekey_store_pickle_without_replay(&store)` plus each entry's
+   `changes().replay_entry` row, or the full `prekey_store_pickle(&store)`);
+   each entry's `session_pickle()` and `record()`; the state derived in
+   step 3; and the deletion of any rows `store.replay_rows_to_delete()`
+   names.
+6. Then, by the outcome of the transaction:
+   - **Committed:** `batch.commit(&mut account, &mut store)` applies the
+     write to memory in place (memory then equals what was written) and
+     returns each exchange's `Inbound` (session, record, plaintext). Only
+     now may the application see anything.
+   - **Refused by the compare-and-swap** (another writer moved the
+     generation): nothing was written. Reload the stored state,
+     `batch.into_pending()`, and fold the same pending values into a new
+     batch (step 1). An exchange another writer accepted meanwhile is
+     refused as a duplicate; its derived state was stored by that writer.
+   - **Failed, and known not to have written** (the transaction aborted
+     before committing): the same as a refused compare-and-swap, or drop
+     the batch: nothing was spent.
+   - **Outcome unknown** (the write may or may not have landed): never
+     `commit` on the old memory and never drop the value blindly. Reload,
+     then `batch.recover(&reloaded_store)`: `Ok(inbound)` means the write
+     landed (its derived state is stored; release to the application);
+     `Err(pending)` means it is not there: fold the pending values into a
+     new batch, which accepts them if the write did not land and refuses
+     them as duplicates if some write did.
+   - **`commit` returned `Stale`** (memory changed between the write and
+     the commit): the same as an unknown outcome: reload, `recover`.
 
-`commit` refuses with `Error::Stale` and hands the prepared value back,
-plaintext unread, if memory is not the base state. Its write may still
-have landed. If so, reload the stored state and call `commit` again: the
-store is then at `generation()`, its `last_accept` is this exchange's
-random write id, and the plaintext is released without changing anything.
-A different prepared value of the same message, whose write did not land,
-does not match that write id and stays `Stale`. If the write did not land,
-use `into_pending()` and step 5.
+**The plaintext before the commit** (decision D-ACCEPT-ATOMIC, its
+default). Section 9 releases the plaintext "to the caller only after that
+commit succeeds". Read strictly, the room key a first message carries could
+then only be stored in a second transaction, after the first committed, and
+a crash between the two would lose it for good: the keys are spent, the
+message is refused if it comes again, and the stored session cannot open
+message 0 a second time (`MissingMessageKey(0)`). The crate reads "the
+caller" as the application: the plaintext may enter the caller's storage
+transaction, never the application, before the commit.
+`plaintext_for_durable_write()` is that access, named narrowly: derive from
+it only state written in the same transaction as this write's pickles; act
+on nothing until the transaction committed and `commit` (or `recover`)
+returned. If the transaction fails, what was derived goes with it. SPEC.md
+section 16 records this reading as an open item the audit must accept.
+
+**Crash behaviour**, at each point
+(`the_room_key_is_stored_with_the_spent_keys_at_every_crash_point`, all
+four `LR`/`FB` combinations):
+
+- **Before the transaction commits:** nothing stored changed. The keys are
+  unspent, no session and no derived state are stored, and the message, if
+  it is delivered again, is accepted again. (Whether it is delivered again
+  is the client's: it must not move its sync position past the message
+  before the write.)
+- **After the transaction committed, before `commit`:** the keys are spent,
+  and the session, its record and the caller's derived state (the room key)
+  are stored, all in the one transaction. Nothing is lost. The message, if
+  delivered again, is refused as a duplicate. The plaintext itself is not
+  recoverable later and need not be: what it carried is stored. What does
+  not happen is the in-process release to the application, which learns of
+  the room key from the store.
+- **After `commit`:** the same as above.
+
+**What `commit` can and cannot know.** `commit` sees memory only, so it
+cannot know whether the write landed: a caller that ignores a failed
+compare-and-swap and commits on its old memory gets the plaintext anyway
+(`the_in_memory_commit_cannot_see_a_failed_write_and_recover_can`).
+
+**Recovery matches the write id.** Each batch draws a random 16-byte write
+id, and the stored state keeps the ids of its last `WRITE_HISTORY` (16)
+writes, oldest first: every write appends its own and drops the oldest
+beyond 16. Loading, changes in memory, and other writes of any kind keep
+the list; only the 16th later write drops an id. So `recover` recognises
+its write even after other correct writers moved the generation
+(`a_landed_write_is_recognised_after_other_writers_moved_the_generation`,
+the reviewer's probe). The limit, stated: if more than 16 writes land
+between an uncertain write and the reload, `recover` cannot tell "did not
+land" from "landed too long ago" and returns the exchanges pending;
+preparing them again refuses them as duplicates, and their derived state is
+in storage, so nothing stored is lost, only the release to the application.
+Under the section 9 lock, a reload follows an uncertain write at once, so
+16 intervening writes means the lock failed.
+
+What `commit` is still for, after a landed write: it applies the write to
+memory in place, which saves a reload, and it releases the plaintext to the
+application. The earlier second path of `commit` (a reloaded store at
+exactly `generation()` with a matching `last_accept`) protected the
+plaintext, which is no longer at stake after a landed write; it was removed
+and replaced by `recover`, which matches the id and nothing else, and does
+not depend on the generation.
+
+**Account changes need no report.** vodozemac 0.12.0's `Account` changes
+through `generate_one_time_keys`, `generate_fallback_key`,
+`forget_fallback_key`, `mark_keys_as_published`, `remove_one_time_key`
+(`low-level-api`) and `create_inbound_session` (which removes the one-time
+key; this crate never calls it, section 12). `create_outbound_session` and
+`sign` take it by shared reference. The previous version asked the caller
+to call `record_account_change()` after each such change, so that the
+generation moved; a caller that forgot could have the change overwritten by
+another process's accept (one-time keys already uploaded lost, vodozemac's
+key-id counter rolled back, a forgotten fallback key back). Two ways out
+were considered and not taken. A type owning the account would have to
+replace matrix-sdk-crypto's own `olm::Account`, which holds the vodozemac
+account (`inner: Box<vodozemac::olm::Account>`) and changes it directly
+(`olm/account.rs` lines 529, 642, 711 and 1130 at the pinned commit): far
+more upstream change than the containment budget allows. Verifying the
+account digest at every pickle and refusing (`UnrecordedAccountChange`)
+would turn a forgotten report into an error, but would still depend on the
+report. Instead the generation moves with every write and with nothing
+else: a write carries the account as it is in memory, whatever changed it,
+and always stores the next generation, so another process's write prepared
+from the older state fails its compare-and-swap
+(`account_changes_from_another_process_survive_an_accept`, the reviewer's
+two-process probe: the uploaded keys survive, the accept is retried and
+succeeds). `record_account_change` is gone. The rule left is one that the
+type system cannot enforce from here: **every write of the account goes
+through a `PreparedBatch`**. A write of the account made any other way
+keeps the stored generation, and the next writer's compare-and-swap cannot
+see it. The client's own account write (matrix-sdk-crypto's
+`save_pending_changes`, which writes `CORE/account`) must take its account
+and store from a batch (S3.5); its `PickledAccount` wraps vodozemac's
+`AccountPickle` with fields of its own and is built from `account_pickle()`.
 
 **What the in-memory check covers, and what it does not.** `is_current`
-and `commit` see this process's memory only. They catch a race lost inside
-one process. They cannot protect the stored state from a second process
-or a second copy of the device, each of which passes the check against its
-own memory. That protection is the caller's: the lock across processes and
-the compare-and-swap on the stored generation in step 4. The generation
-moves with every change to the store, and every write of the account must
-go with one (`record_account_change()` for account-only changes such as
-new one-time keys). So a second process's write, prepared from a
-generation that has since moved, fails its compare-and-swap instead of
-overwriting a spent key back into storage.
+and `commit` see this process's memory only: the generation, the store's
+in-memory changes since the last load or commit, and a digest of the
+account's pickle (the account is vodozemac's and cannot count its own
+changes). They catch a race lost inside one process. They cannot protect
+the stored state from a second process or a second copy of the device,
+each of which passes the check against its own memory. That protection is
+the caller's: the lock across processes and the compare-and-swap in step 5.
 `two_exchanges_from_one_stored_state_in_two_processes_are_each_accepted_once`
-runs this with a compare-and-swap "disk". The reviewer's probe, two
-different messages accepted from one state with the second write landing
-last, cannot happen under this order: the second `is_current` is false,
-its pickles can no longer be had (`device_pickle(&store)` is `Stale`), and
-its compare-and-swap fails. Both messages are accepted exactly once, in
-all four `LR`/`FB` combinations
+and `a_batch_beside_a_concurrent_writer_loses_nothing` run this with a
+compare-and-swap "disk". Two different messages accepted from one state,
+with the second write landing last, cannot happen under this order: the
+second `is_current` is false, its pickles can no longer be had (`Stale`),
+and its compare-and-swap fails
 (`two_exchanges_from_one_state_in_one_process_are_each_accepted_once`).
 
-**Why a generation and not a digest.** The previous version compared a
+**Why a generation and not a digest.** An earlier version compared a
 SHA-256 of the whole serialized account and store, replay records
 included. That costs time in proportion to a record a sender can grow (up
 to 2 × 10,000 entries), and it is no use as a stored compare-and-swap
-value. The generation is one integer, stored in the pickle, compared in
-constant time. The account is vodozemac's and cannot count its own
-changes, so `is_current` also compares a digest of the account's pickle.
-That catches an in-memory account change the caller did not record, and
-its cost follows the account's size, never the replay records.
+value. The generation is one integer, stored in the pickle.
 
-**What an accept costs**, after this change:
+**What a write costs:**
 
 - `create_inbound`: one account pickle round trip (the `FB` test), a hash
   lookup in the replay record, and the handshake itself.
-- `prepare`: one account pickle round trip (the account after step 11),
-  one serialization of the account's pickle for `fallback_keys` and one
-  for the digest, and a copy of the prekeys' seeds for the bounded store
-  pickle. All of this is bounded by the device's own key counts (vodozemac
-  keeps at most 5,000 one-time keys; the store holds what the device
-  generated). None of it grows with the replay records.
-- `is_current`: one serialization of the account's pickle.
-- `commit`: constant work. The delta is applied in place: one removal, or
-  one insertion into a hash set.
-- Writing: the bounded pickle and one replay row. The full
-  `prekey_store_pickle(&store)` copies and sorts the replay records (up to
-  2 × 10,000 × 32 bytes); a caller that writes it pays that per accept.
+- `PreparedBatch::new` (and `prepare`): one account pickle round trip (the
+  account after step 11), one serialization of the account's pickle for
+  `fallback_keys` and one for the digest.
+- `add`: hash lookups in the replay record and the batch's own additions,
+  one one-time key removal, and for `LR` = 1 one HKDF expansion (the
+  replay digest's term).
+- `is_current` and `commit`: one serialization of the account's pickle;
+  `commit` then applies the delta in place.
+- Writing: the bounded pickle (a copy of the prekeys' seeds) and one replay
+  row per `LR` = 1 exchange. The full `prekey_store_pickle(&store)` copies
+  and sorts the replay records (up to 2 × 10,000 × 32 bytes); a caller
+  that writes it pays that per write.
+- Loading with the replay records: one HKDF expansion per entry, to check
+  the digest.
 
-What remains attacker-drivable is only that full pickle, which the caller
-chooses. The record itself is still held in memory as a set and loaded
-whole. Nothing is measured or budgeted; first messages are rare compared
-with normal messages, which do not pass through here.
-
-A crash after the write and before `commit` comes back from storage as
-committed. A crash before the write comes back with nothing spent. Both
-are in `tests/two_phase.rs`.
+All of this is bounded by the device's own key counts (vodozemac keeps at
+most 5,000 one-time keys; the store holds what the device generated) and,
+per write, by the number of exchanges in the batch; none of the per-write
+work grows with the replay records except the full pickle, which the
+caller chooses. Nothing is measured or budgeted; first messages are rare
+compared with normal messages, which do not pass through here.
 
 ### Fallback keys: one source of truth
 
@@ -433,7 +608,19 @@ every fallback-key generate and forget through `PrekeyStore`**
 (`rotate_reusable_keys`, `erase_expired_reusable_keys`,
 `retire_after_restore`) and switch off its library's own fallback-key
 rotation. Otherwise every such rotation costs a retirement and the
-in-flight exchanges to the retired keys.
+in-flight exchanges to the retired keys. For the SDK integration this
+means turning off matrix-sdk-crypto's own rotation
+(`generate_fallback_key_if_needed`, driven by the home's unused-fallback
+count) and routing it through the store.
+
+**A home can force rotation.** The home reports which fallback kinds are
+unused; reporting the reusable keys used makes `mark_reusable_keys_used`
+right and `rotation_due` answer `Used`. A home that does this twice within
+14 days makes the device rotate twice, and the second rotation erases the
+oldest pair at once (below): exchanges in flight to it are refused and
+their senders start again. That is an availability attack only, in the
+same class as a home withholding or exhausting classical Olm keys; it
+spends no secret and accepts nothing it should not.
 
 ### Rotation (section 11)
 
@@ -491,9 +678,13 @@ the choice made is the simplest reading, and listed for the owner):
 
 ## Builds
 
-- **Shipped**: `cargo build`, or `wasm-pack build --target web` for the
-  browser. No known-answer entry point is compiled in;
-  `wasm-tests/surface.test.mjs` checks the exact export list.
+- **Shipped**: `cargo build`. The WebAssembly test surface needs the
+  `wasm` feature (`wasm-pack build --target web -- --features wasm`); no
+  known-answer entry point is compiled in, and
+  `wasm-tests/surface.test.mjs` checks the exact export list. Without
+  `wasm`, a wasm32 build carries none of this crate's exports
+  (`wasm-tests/exports.mjs`), which is how a crate linking this one gets
+  it.
 - **Known-answer** (`--features kat`): adds raw-secret entry points, the
   ML-KEM operations with caller-chosen randomness and imported expanded
   keys (which section 3 forbids in the handshake), and an object signer for
@@ -513,8 +704,8 @@ wasm-pack 0.14+, the wasm-bindgen CLI at the version `Cargo.lock` pins
 Node 22+. It runs, stopping at the first failure:
 
 1. `cargo fmt --check`; `cargo clippy -D warnings` on all targets with all
-   features, and on the library natively and for wasm32, with and without
-   `kat`;
+   features, on the library natively, and for wasm32 without features, with
+   `wasm`, and with `wasm` and `kat`;
 2. `cargo test --locked`: the positive and negative handshake tests, NIST
    ACVP and Wycheproof through the `Kem` trait, the committed vector files,
    the name-neutrality guard;
@@ -525,7 +716,9 @@ Node 22+. It runs, stopping at the first failure:
    (Node), plus the shipped browser package, and runs `node --test
    wasm-tests/*.test.mjs`: the handshake both ways and its refusals, the
    export list, NIST ACVP and Wycheproof inside the wasm build, and the
-   positive and negative handshake vectors;
+   positive and negative handshake vectors; then builds the library for
+   wasm32 without and with `wasm` and checks the module carries none, and
+   then some, of this crate's exports;
 5. `gofmt`, `go vet`, and the Go implementation recomputing every positive
    vector (`wrappers.json` included), every negative vector, and the NIST and Wycheproof vectors its
    seed-only API accepts.
@@ -666,7 +859,7 @@ Each asserts the specific error.
 | Pre-key message's identity key is not the device's | 9.2 | `s9_2_identity_key_not_the_devices_is_refused_and_nothing_is_spent` (`IdentityMismatch`); wasm "9.2, 9.3, 9.4, 9.10" and "section 9" (a `sender_key` not the device's) |
 | `CT` of the wrong length; unknown `kid`; unknown one-time key | 9.3, 9.4, 9.6 | `s9_3_ciphertext_of_the_wrong_length_is_refused_and_nothing_is_spent` (`BadKemCiphertextLength`), `s9_4_unknown_prekey_id_is_refused_and_nothing_is_spent` (`UnknownKemPrekey`), `s9_6_unknown_one_time_key_is_refused_and_nothing_is_spent`, `s9_6_a_forgotten_fallback_key_is_unknown` (`UnknownOneTimeKey`, with a nothing-spent snapshot); wasm; three vectors (`refused:ciphertext_length`). `FB` read from the account: `s9_6_fb_is_read_from_the_account_even_for_a_fallback_key_made_behind_the_stores_back` |
 | `CT`, `kid`, or any bound value altered; a wrong party on either side | 9.10 | `s9_10_altered_ciphertext_fails_the_tag`, `s9_10_a_ciphertext_altered_and_a_bound_value_altered_fail_alike`, `s9_10_the_ciphertext_of_another_exchange_fails_the_tag`, `s9_10_another_held_prekey_id_fails_the_tag`, `s9_10_initiator_under_another_user_or_device_fails_the_tag`, `s9_10_initiator_with_another_signing_key_fails_the_tag`, `s9_10_responder_under_another_name_fails_the_tag`, `s9_10_last_resort_flag_disagreement_fails_the_tag`, `s9_10_last_resort_flag_claimed_for_a_one_time_prekey_fails_the_tag`, `s9_10_fallback_flag_hidden_from_the_initiator_fails_the_tag`, `s9_10_fallback_flag_claimed_for_a_one_time_key_fails_the_tag`, `s9_10_altered_inner_message_fails_the_tag` (`FirstMessage`, each checking nothing was spent, counts and the whole persisted state, and the true message still opens); wasm (altered `CT`); 11 vectors (`keys_differ`); and in `tests/handshake.rs`, `every_bound_value_changes_the_keys` |
-| A repeat of an accepted first message | 9.4, 9.5, 9.6 | `replay_with_one_time_keys_of_both_kinds_is_refused_at_9_4`, `replay_with_a_one_time_prekey_and_the_fallback_key_is_refused_at_9_4` (`UnknownKemPrekey`), `replay_with_the_last_resort_prekey_and_a_one_time_key_is_refused_at_9_5_and_9_6`, `replay_with_both_reusable_keys_is_refused_at_9_5_by_the_record` (`Replay`); wasm "replays". Two accepts of one message from one state: `the_same_message_prepared_twice_from_one_state_commits_once` (`Stale`, then a duplicate when prepared again); two different messages from one state, in one process and in two: `two_exchanges_from_one_state_in_one_process_are_each_accepted_once`, `two_exchanges_from_one_stored_state_in_two_processes_are_each_accepted_once`; wasm "two phases". After a restore from the committed state: `a_crash_between_the_write_and_the_commit_comes_back_as_committed`, `a_store_mid_life_round_trips_exactly` |
+| A repeat of an accepted first message | 9.4, 9.5, 9.6 | `replay_with_one_time_keys_of_both_kinds_is_refused_at_9_4`, `replay_with_a_one_time_prekey_and_the_fallback_key_is_refused_at_9_4` (`UnknownKemPrekey`), `replay_with_the_last_resort_prekey_and_a_one_time_key_is_refused_at_9_5_and_9_6`, `replay_with_both_reusable_keys_is_refused_at_9_5_by_the_record` (`Replay`); wasm "replays". Two accepts of one message from one state: `the_same_message_prepared_twice_from_one_state_commits_once` (`Stale`, then a duplicate when prepared again); two different messages from one state, in one process and in two: `two_exchanges_from_one_state_in_one_process_are_each_accepted_once`, `two_exchanges_from_one_stored_state_in_two_processes_are_each_accepted_once`; in one batch: `two_copies_of_one_message_in_a_batch_give_one_accept_and_one_refusal`; wasm "two phases". After a restore from the committed state: `the_room_key_is_stored_with_the_spent_keys_at_every_crash_point`, `a_store_mid_life_round_trips_exactly` |
 | ML-KEM failure surfaces only at 9.10; no branch on it before | 10, note | `s9_10_a_ciphertext_altered_and_a_bound_value_altered_fail_alike` (an altered `CT` and a wrong name give the same `FirstMessage`); the code never inspects the shared secret. The NIST decapsulation vectors and Wycheproof's `mlkem_768_test.json` check implicit rejection in the KEM |
 | A responder MUST NOT tell the sender which step failed | 10, note | **Not enforceable here: the client integration's (station S3).** The crate returns a detailed `Error` for local use and sends nothing; S3 must not put it on the wire |
 | Refusing never falls back to another algorithm | 10, note | `s6_2_*`, `s12_*` below, wasm "6.2" and `surface.test.mjs` |
@@ -684,8 +877,8 @@ Each asserts the specific error.
 | A full replay record (10,000) accepts no further exchange | 11 | `src/lib.rs` `a_full_replay_record_accepts_no_further_exchange` (`ReplayRecordFull`) |
 | At most two last-resort prekeys and two fallback keys; a record dies with its seed | 11 | `src/lib.rs` `at_most_two_last_resort_prekeys_and_the_oldest_goes_with_its_record`, `fallback_keys_are_read_from_the_account_itself`; `tests/rotation.rs` |
 | Retirement after use, 7 days, 14-day grace, after a restore; the 50/25 supply | 11 | `tests/rotation.rs` (each rule at its boundary second) |
-| Nothing spent until committed; the plaintext only after the commit; a failed write spends nothing; a stale commit hands the plaintext back | 9 | `tests/two_phase.rs`; wasm "two phases"; `surface.test.mjs` (`PqPendingInbound` has no plaintext accessor) |
-| Seeds, replay records (inline or as rows), the generation and the fallback pairing persisted; unknown versions, malformed, out-of-range or foreign pickles refused; a moved fallback key loads and asks for retirement | 11, 13 | `tests/persistence.rs` |
+| Nothing spent until committed; the plaintext to the application only after the commit, to the write's own transaction before it; a failed write spends nothing; every crash point; an unknown write outcome settled by the write id; several first messages in one write | 9 | `tests/two_phase.rs`; wasm "two phases"; `surface.test.mjs` (`PqPendingInbound` has no plaintext accessor) |
+| Seeds, replay records (inline or as rows, bound by their digest), the generation, the write history and the fallback pairing persisted; unknown versions, malformed, out-of-range or foreign pickles refused, and none panics; leftover rows reported, not refused; a moved fallback key loads and asks for retirement | 11, 13 | `tests/persistence.rs` |
 | No secret in `Debug` output | 13 | `src/lib.rs` `debug_output_carries_no_secret` (store and both pickles), `a_seed_lives_at_one_heap_address_while_the_map_grows` |
 | Olm message version 4 (full tag) | 2 | `tests/handshake.rs` `round_trip_ratchet_and_records` |
 | Labels free of product names | — | `tests/labels.rs` (wire names, every string literal and string constant in `src/`, and the member names of the stored pickles and record) |
@@ -695,11 +888,15 @@ Each asserts the specific error.
 These are the client crypto layer's, and the crate cannot enforce them:
 
 - **Section 9's lock and the durable transaction itself.** The crate gives
-  the prepared state as pickles, the generation to compare-and-swap on,
-  and the in-memory check, and releases the plaintext only on `commit`.
-  Writing the pickles, the session and its record in one transaction, the
-  lock across processes and tabs, and the compare-and-swap on the stored
-  generation are the client store's ("Accepting a first message").
+  each write as pickles, the generation to compare-and-swap on, the
+  in-memory check, the plaintext for the transaction, and the write id to
+  recover by; it releases the plaintext to the application only on
+  `commit` or `recover`. Writing the pickles, the sessions and records and
+  the derived room keys in one transaction, routing every write of the
+  account through a `PreparedBatch`, keeping the plaintext from the
+  application until the commit, the lock across processes and tabs, and
+  the compare-and-swap on the stored generation are the client store's
+  ("Accepting first messages").
 - **Routing every fallback-key change through `PrekeyStore`**, and
   switching off the client library's own fallback-key rotation.
 - **Encrypting the pickles at rest** and keeping them out of backups.
@@ -725,25 +922,30 @@ These are the client crypto layer's, and the crate cannot enforce them:
 - Secrets are erased on drop: prekey seeds (in the store and its pickles,
   each at one heap address), encapsulation randomness, the ratchet seed,
   the shared secret, the HKDF input and output, root and chain keys, the
-  held-back plaintext (`zeroize`); X25519 results and keys, including the
+  held-back plaintext and the copy `plaintext_for_durable_write` hands out
+  (`zeroize`); X25519 results and keys, including the
   working copies of the account, are erased by vodozemac, the
   decapsulation key by ml-kem. HKDF's internal key, stack copies inside the
-  libraries, and serde_json's small formatting buffers were not inspected.
-- No panic on attacker-controlled input: parsing returns `Error`; the one
-  `unreachable!` is HKDF asked for 64 bytes, which cannot fail. Counters
+  libraries, the replay digest's HKDF key (held inside `hkdf`'s HMAC state
+while a record is checked or an entry added), and serde_json's small
+formatting buffers were not inspected.
+- No panic on attacker-controlled input or a malformed pickle: parsing
+  returns `Error` (`mutated_pickles_never_panic` replaces every scalar of a
+  stored pickle with awkward values and runs every operation); the two
+  `unreachable!` are HKDF asked for 64 and 32 bytes, which cannot fail. Counters
   use checked arithmetic and refuse with `Error::Exhausted` at 2^53 − 1.
 - Randomness: the read path (`fallback_keys`, `check_consistency`,
   loading a pickle) draws none. The crate's own draws go through
-  `getrandom` and fail as `Error::Random`: prekey seeds and ids,
-  `prepare`'s 16-byte write id, and the initiator's `m` and first ratchet
+  `getrandom` and fail as `Error::Random`: prekey seeds and ids, each
+  write's 16-byte id, and the initiator's `m` and first ratchet
   seed. vodozemac's own generation panics if the system's random source
   fails: `generate_fallback_key` in `rotate_reusable_keys` and
   `retire_after_restore`, `Account::new`, the client's one-time keys, the
   initiator's base key, and an Olm session's next ratchet key. That
   surface is vodozemac's and is not reached from the read path.
 - `Debug` on `PrekeyStore`, `PrekeyStorePickle`, `DevicePickle`,
-  `KemPrekey`, `Outbound`, `PendingInbound`, `PreparedInbound` and `Inbound` shows public
-  values only.
+  `KemPrekey`, `Outbound`, `PendingInbound`, `PreparedBatch`, `BatchEntry`,
+  `PreparedInbound` and `Inbound` shows public values only.
 - Constant-time comparison: the tag is checked by vodozemac; the replay
   record compares SHA-256 values of public data. The specification asks for
   no other comparison of secrets.

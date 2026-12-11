@@ -601,20 +601,27 @@ client that integrates it, and why:
 - **Durability, the lock and the transaction (sections 9 and 13).** The
   crate's responder only reads the account and the prekey store. It
   returns a pending exchange holding the session, its record and the
-  plaintext held back. A prepare step checks the exchange against the
-  current state and gives the account and prekey store as they must be
-  after step 11, with the store's generation before and after. The
-  generation is a counter kept in the store's pickle and moved by every
-  change. The plaintext is released only by a commit step the caller
-  calls after its own write succeeded; a dropped exchange spends
-  nothing, and a stale commit hands the exchange back. The account and
-  the prekey store pickle together (seeds, replay records inline or as
-  separate rows, publication and rotation state, the account's identity
-  key). Writing those pickles, the session and its record as one durable
-  transaction belongs to the client's crypto store. So do the lock that
-  excludes every other user of the stored state and a compare-and-swap
-  on the stored generation. The crate's own check sees one process's
-  memory only (README, "Accepting a first message").
+  plaintext held back. A write (a batch of any number of pending
+  exchanges, each checked against the state the earlier ones leave) gives
+  the account and prekey store as they must be after step 11 of each,
+  with the stored generation the write must find and the one it stores.
+  The generation is a counter kept in the store's pickle and moved by
+  every write. The plaintext reaches the caller's storage transaction, so
+  that what the first message carries is stored with the spent keys, and
+  reaches the application only through a commit step the caller calls
+  after its write succeeded; this is a reading of step 11's release rule,
+  recorded in section 16 ("The plaintext in the storage transaction") for
+  the audit. A dropped exchange spends nothing, a stale commit hands the
+  exchanges back, and a write whose outcome is unknown is recognised
+  after a reload by its random id. The account and the prekey store
+  pickle together (seeds, replay records inline or as separate rows bound
+  by a keyed digest, publication and rotation state, the account's
+  identity key). Writing those pickles, the sessions, their records and
+  the derived state as one durable transaction belongs to the client's
+  crypto store. So do the lock that excludes every other user of the
+  stored state and a compare-and-swap on the stored generation. The
+  crate's own check sees one process's memory only (README, "Accepting
+  first messages").
 - **Which session opens a message (section 9), and section 1's
   condition on the device store.** The crate takes the device object the
   caller's store holds; it does not look devices up, hold messages for
@@ -676,6 +683,27 @@ And these, which change nothing on the wire:
   starting again with new keys, and a full top-up of the supply. The
   package does not do this now (`retire_after_restore` keeps one-time
   prekeys). The choice is the owner's.
+- **The plaintext in the storage transaction** (implementation note,
+  2026-12-11; owner decision D-ACCEPT-ATOMIC, its default; for the audit
+  to accept or reject). Section 9 says the decrypted plaintext "is
+  released to the caller only after that commit succeeds". The first
+  message carries a room key. Read strictly, the key could be stored only
+  in a second transaction after the commit, and a crash between the two
+  loses it for good: the one-time key and seed are spent (or the replay
+  entry recorded), a repeat of the message is refused, and the stored
+  session cannot open message 0 again. The package reads "the caller" as
+  the application. The plaintext may be handed, before the commit, to the
+  caller's storage transaction only, to derive state written in that same
+  transaction (`plaintext_for_durable_write`); nothing may act on it (no
+  event to the application, no key shared, no reply) until the transaction
+  committed and the commit step returned. If the transaction fails,
+  everything derived goes with it, so the section's guarantees (nothing
+  accepted twice, nothing spent by a refused or failed exchange) hold
+  unchanged. What the reading changes: after the commit, the derived
+  state is already durable. The section's normative text is unchanged;
+  if the audit rejects the reading, the alternatives are the strict one
+  with the loss on a crash accepted, or a second transaction with the gap
+  documented.
 - The reviewer's provisional ruling on the KEM: keep the present
   crate, add two more Rust implementations and Go's as test-only
   cross-checks on the browser build and both phones' builds, keep the
