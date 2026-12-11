@@ -5,9 +5,13 @@ import {
 } from "./user.dataCleanup";
 import { NonRetryableJobError } from "../../lib/dbq/runner";
 import { deleteFile } from "../../lib/storage";
-import { type Db, type DbJob } from "../../lib/dbq/types";
+import { DbJobDeferredError, type Db, type DbJob } from "../../lib/dbq/types";
 import { authAdmin } from "../../lib/gotrue";
-import { closeMatrixAccountsForUser, describeCloseFailure } from "../matrix-identity/matrixIdentity.service";
+import { closeMatrixAccountsForUser, countOpenChatAccounts, describeCloseFailure } from "../matrix-identity/matrixIdentity.service";
+
+/** How long a deletion waits before asking again while chat cannot be reached at all. */
+const CHAT_UNCONFIGURED_RETRY_MS = 60 * 60 * 1000;
+const CHAT_BUSY_RETRY_MS = 60 * 1000;
 
 export async function handleAccountDelete(db: Db, job: DbJob): Promise<void> {
     const userId = job.payload.userId as string | undefined;
@@ -37,13 +41,31 @@ export async function handleAccountDelete(db: Db, job: DbJob): Promise<void> {
     // deleted, the account deactivated with erase, the row recorded as
     // closed. The database will not delete the auth user while the row is
     // anything else (20261211_02_matrix_account_lifecycle.sql), so this step
-    // cannot be skipped, only delayed: a homeserver that is down fails the
-    // job, which retries on the queue's backoff (maxAttempts 20, about eight
-    // hours) and then lands in `failed`, reported as an error, for an
-    // operator. Nothing below has run by then. With the bridge off and no
-    // chat account this does nothing.
+    // cannot be skipped, only delayed:
+    // - the bridge switched off (or moved to another server name) while the
+    //   person still has a chat account: nothing can close it, so the job
+    //   DEFERS, hourly, without spending its retries and without ever
+    //   reaching `failed` (and so the 30-day sweep of failed rows). Each
+    //   deferral logs an error naming the job, and startup logs how many
+    //   chat accounts are waiting (docs/matrix-identity.md);
+    // - a provisioning attempt still holding its lease: defer a minute;
+    // - a homeserver that fails: the job retries on the queue's backoff
+    //   (maxAttempts 20, about eight hours) and then lands in `failed`,
+    //   reported as an error; the failure hook (handleAccountDeleteFailed)
+    //   adds an ALERT naming the job.
+    // Nothing below has run in any of these cases. With the bridge off and
+    // no chat account this does nothing.
     const chat = await closeMatrixAccountsForUser(db, userId);
-    if (!chat.ok) throw new Error(describeCloseFailure(chat));
+    if (!chat.ok) {
+        if (chat.kind !== "error" && chat.code === "chat_identity_unconfigured") {
+            console.error("[account.delete] waiting: the chat account cannot be closed while chat is not configured", { job_id: job.id });
+            throw new DbJobDeferredError(new Date(Date.now() + CHAT_UNCONFIGURED_RETRY_MS).toISOString(), "chat_identity_unconfigured");
+        }
+        if (chat.kind !== "error" && chat.code === "chat_identity_busy") {
+            throw new DbJobDeferredError(new Date(Date.now() + CHAT_BUSY_RETRY_MS).toISOString(), "chat_identity_busy");
+        }
+        throw new Error(describeCloseFailure(chat));
+    }
 
     // The whole cascade is deletes — idempotent by nature, so a crash midway
     // simply re-runs. The user's sessions were revoked by the route, so no new
@@ -180,4 +202,23 @@ export async function handleAccountDelete(db: Db, job: DbJob): Promise<void> {
     // "not found" is success: a previous attempt got this far before dying.
     if (error && !/not\s*found/i.test(error.message))
         throw new Error(`Failed to delete auth user: ${error.message}`);
+}
+
+/**
+ * Failure hook for account.delete (jobs/registry.ts): the job ran out of
+ * attempts. When the person's chat account is still open, that is why, and
+ * nothing of theirs was deleted: say so loudly, naming the job. The queue
+ * deletes failed rows 30 days after they failed (lib/dbq/runner.ts), after
+ * which no record of the unfinished deletion is left.
+ */
+export async function handleAccountDeleteFailed(db: Db, job: DbJob): Promise<void> {
+    const userId = job.payload.userId as string | undefined;
+    if (!userId) return;
+    const open = await countOpenChatAccounts(db, userId);
+    if (open === 0) return;
+    // null: the table could not be read; say so rather than stay quiet.
+    console.error(
+        "[account.delete] ALERT account deletion failed with the chat account still open; nothing was deleted. Fix the homeserver and set the job back to pending within 30 days, before the queue sweeps it (docs/matrix-identity.md)",
+        { job_id: job.id, open_chat_accounts: open ?? "unknown" },
+    );
 }

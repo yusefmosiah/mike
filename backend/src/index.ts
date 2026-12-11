@@ -8,6 +8,7 @@ import { enforceDocumentLifecycleMigration } from "./lib/dbq/lifecycleGuard";
 import { manifestPublicKey } from "./lib/manifestSigning";
 import { validateRuntimeConfiguration } from "./lib/runtimeConfig";
 import { matrixIdentityStartupWarning } from "./lib/matrixIdentityConfig";
+import { chatAccountsAwaitingBridge } from "./modules/matrix-identity/matrixIdentity.service";
 import {
   startAllWorkers,
   startApiProcessJobRunner,
@@ -121,6 +122,27 @@ function spawnWorkerThread(): void {
 let server: Server | null = null;
 let contentServer: Server | null = null;
 
+/**
+ * Chat accounts the bridge cannot close as configured now hold their owners'
+ * account deletions (they wait, deferred, until it can). Count only.
+ */
+async function reportChatAccountsAwaitingBridge(): Promise<void> {
+  try {
+    const result = await chatAccountsAwaitingBridge(createDb());
+    if (result.status === "waiting") {
+      console.error(
+        `[matrix-identity] ${result.open} chat account(s) are open on a homeserver chat is not configured for now; account deletions for their owners wait until chat is configured again (docs/matrix-identity.md)`,
+      );
+    } else if (result.status === "unreadable") {
+      console.error(
+        "[matrix-identity] public.matrix_accounts cannot be read; account deletion fails until the database migrations are applied",
+      );
+    }
+  } catch (error) {
+    console.error("[matrix-identity] could not check for chat accounts awaiting chat configuration", error instanceof Error ? error.name : "error");
+  }
+}
+
 async function main(): Promise<void> {
   await validateBootConfiguration();
   // Deploying this code against a database that has not run the
@@ -156,6 +178,7 @@ async function main(): Promise<void> {
     void resumeInterruptedTurns(createDb());
     // What background subagents sent chats that were idle, then and from now on.
     void startAgentMessageDelivery(createDb());
+    void reportChatAccountsAwaitingBridge();
   });
 
   // Published pages (docs/publishing.md) get their own port, which the

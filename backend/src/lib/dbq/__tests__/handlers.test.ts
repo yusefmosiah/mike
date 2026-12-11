@@ -42,7 +42,10 @@ vi.mock("../../../modules/user/user.dataCleanup", () => ({
 
 // The chat account step of account deletion (modules/matrix-identity). Its
 // own behaviour is tested in that module; here only its place in the order.
-type CloseResult = { ok: true; data: { closed: number; alreadyClosed: number } } | { ok: false; kind: "error"; error: unknown };
+type CloseResult =
+    | { ok: true; data: { closed: number; alreadyClosed: number } }
+    | { ok: false; kind: "error"; error: unknown }
+    | { ok: false; kind: "unavailable" | "conflict"; detail: string; code: string };
 const closeMatrixAccountsForUser = vi.fn<(db: Db, userId: string) => Promise<CloseResult>>(async () => ({
     ok: true,
     data: { closed: 0, alreadyClosed: 0 },
@@ -50,7 +53,9 @@ const closeMatrixAccountsForUser = vi.fn<(db: Db, userId: string) => Promise<Clo
 vi.mock("../../../modules/matrix-identity/matrixIdentity.service", async (importOriginal) => ({
     ...(await importOriginal<typeof import("../../../modules/matrix-identity/matrixIdentity.service")>()),
     closeMatrixAccountsForUser: (db: Db, userId: string) => closeMatrixAccountsForUser(db, userId),
+    countOpenChatAccounts: (db: Db, userId: string) => countOpenChatAccounts(db, userId),
 }));
+const countOpenChatAccounts = vi.fn<(db: Db, userId: string) => Promise<number | null>>(async () => 0);
 
 const buildUserAccountExport =
     vi.fn<
@@ -142,12 +147,13 @@ vi.mock("../../storage", () => ({
 import {
     handleChatTurnAudit,
     handleAccountDelete,
+    DB_JOB_FAILURE_HOOKS,
     handleStorageCleanup,
     handleExportBuild,
     MAX_ZIP_EXPORT_DOCUMENTS,
 } from "../../../jobs/registry";
 import { NonRetryableJobError } from "../runner";
-import type { DbJob } from "../types";
+import { DbJobDeferredError, type DbJob } from "../types";
 
 const JOB = (kind: string, payload: Record<string, unknown>): DbJob => ({
     id: "job-1",
@@ -353,6 +359,42 @@ describe("handleAccountDelete", () => {
         expect(deleteUserAccountData).not.toHaveBeenCalled();
         expect(db.deletes).toHaveLength(0);
         expect(db.auth.admin.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("waits, without spending retries, while chat is not configured or the account is being set up", async () => {
+        for (const [code, minMs, maxMs] of [
+            ["chat_identity_unconfigured", 59 * 60_000, 61 * 60_000],
+            ["chat_identity_busy", 50_000, 70_000],
+        ] as const) {
+            const db = makeDb([]);
+            closeMatrixAccountsForUser.mockResolvedValueOnce({ ok: false, kind: code === "chat_identity_busy" ? "conflict" : "unavailable", detail: "x", code });
+            const error = await handleAccountDelete(db as never, JOB("account.delete", { userId: "u1" })).catch((e: unknown) => e);
+            expect(error).toBeInstanceOf(DbJobDeferredError);
+            const wait = Date.parse((error as DbJobDeferredError).runAt) - Date.now();
+            expect(wait).toBeGreaterThan(minMs);
+            expect(wait).toBeLessThan(maxMs);
+            expect(deleteUserAccountData).not.toHaveBeenCalled();
+            expect(db.auth.admin.deleteUser).not.toHaveBeenCalled();
+        }
+    });
+
+    it("raises an alert naming the job when it fails for good with the chat account still open", async () => {
+        const handleAccountDeleteFailed = DB_JOB_FAILURE_HOOKS["account.delete"];
+        const errors = vi.spyOn(console, "error").mockImplementation(() => undefined);
+        try {
+            countOpenChatAccounts.mockResolvedValueOnce(1);
+            await handleAccountDeleteFailed(makeDb([]) as never, { ...JOB("account.delete", { userId: "u1" }), id: "job-7" });
+            expect(errors).toHaveBeenCalledWith(expect.stringContaining("ALERT account deletion failed with the chat account still open"), {
+                job_id: "job-7",
+                open_chat_accounts: 1,
+            });
+            errors.mockClear();
+            countOpenChatAccounts.mockResolvedValueOnce(0);
+            await handleAccountDeleteFailed(makeDb([]) as never, JOB("account.delete", { userId: "u1" }));
+            expect(errors).not.toHaveBeenCalled();
+        } finally {
+            errors.mockRestore();
+        }
     });
 
     it("does not reach the chat step for an account an organization still blocks", async () => {

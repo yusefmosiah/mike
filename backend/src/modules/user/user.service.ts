@@ -135,7 +135,7 @@ export {
     type DictationVocabulary,
 } from "./user.dictationVocabulary";
 
-export { handleAccountDelete } from "./user.accountJobs";
+export { handleAccountDelete, handleAccountDeleteFailed } from "./user.accountJobs";
 export { handleExportBuild } from "./user.exportJobs";
 export { handleMcpRefreshToken, MCP_TOKEN_REFRESH_WINDOW_MS } from "./user.mcpJobs";
 export { EXPORT_TYPES, MAX_ZIP_EXPORT_DOCUMENTS, type ExportType } from "./user.exportContracts";
