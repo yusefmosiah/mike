@@ -67,6 +67,21 @@ vi.mock("../../lib/mcpConnectors", async (importOriginal) => ({
     buildUserMcpTools: vi.fn(async () => []),
 }));
 
+// The sender's other personal sources, real unless a test configures them
+// (see "the sender's personal connectors in a shared turn").
+const personalSources = vi.hoisted(() => ({
+    drive: vi.fn(),
+    workspace: vi.fn(),
+    devices: vi.fn(),
+    real: {} as Record<"drive" | "workspace" | "devices", (...args: never[]) => unknown>,
+}));
+vi.mock("../../modules/computers/computers.service", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../../modules/computers/computers.service")>();
+    personalSources.real.devices = actual.listOnlineDevices;
+    personalSources.devices.mockImplementation(actual.listOnlineDevices);
+    return { ...actual, listOnlineDevices: personalSources.devices };
+});
+
 const { executeApprovedGoogleWorkspaceCall } = vi.hoisted(() => ({
     executeApprovedGoogleWorkspaceCall: vi.fn(),
 }));
@@ -74,15 +89,27 @@ const { executeApprovedGoogleWorkspaceCall } = vi.hoisted(() => ({
 const { executeApprovedGoogleDriveCall } = vi.hoisted(() => ({
     executeApprovedGoogleDriveCall: vi.fn(),
 }));
-vi.mock("../../lib/integrations/googleDrive", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../lib/integrations/googleDrive")>()),
-    executeApprovedGoogleDriveCall,
-}));
+vi.mock("../../lib/integrations/googleDrive", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../../lib/integrations/googleDrive")>();
+    personalSources.real.drive = actual.buildGoogleDriveTools;
+    personalSources.drive.mockImplementation(actual.buildGoogleDriveTools);
+    return {
+        ...actual,
+        executeApprovedGoogleDriveCall,
+        buildGoogleDriveTools: personalSources.drive,
+    };
+});
 
-vi.mock("../../lib/integrations/googleWorkspace", async (importOriginal) => ({
-    ...(await importOriginal<typeof import("../../lib/integrations/googleWorkspace")>()),
-    executeApprovedGoogleWorkspaceCall,
-}));
+vi.mock("../../lib/integrations/googleWorkspace", async (importOriginal) => {
+    const actual = await importOriginal<typeof import("../../lib/integrations/googleWorkspace")>();
+    personalSources.real.workspace = actual.buildGoogleWorkspaceTools;
+    personalSources.workspace.mockImplementation(actual.buildGoogleWorkspaceTools);
+    return {
+        ...actual,
+        executeApprovedGoogleWorkspaceCall,
+        buildGoogleWorkspaceTools: personalSources.workspace,
+    };
+});
 
 beforeEach(() => {
     resetAssistantTurnRunsForTests();
@@ -424,6 +451,7 @@ vi.mock("../../lib/llm", async (importOriginal) => {
 import { app } from "../../app";
 import { resetAssistantTurnRunsForTests } from "../../lib/assistantTurnRuns";
 import { createDb } from "../../lib/db";
+import { buildUserMcpTools } from "../../lib/mcpConnectors";
 
 const VALID_BODY = {
     messages: [{ role: "user", content: "hello" }],
@@ -3761,5 +3789,193 @@ describe("POST /chat/:chatId/notes", () => {
             .send({ content: "See attached", files: [{ filename: "" }] });
         expect(badFiles.status).toBe(400);
         expect(badFiles.body.detail).toMatch(/files\[0\]\.filename/);
+    });
+});
+
+/**
+ * The sender's own connectors (MCP, Google Drive, Gmail, Calendar) and
+ * computer, through POST /chat and the real model loop. Each audience is
+ * derived by the route from the stored chat, project and grants; in every
+ * shared one the sender's sources are configured and online, and none of
+ * them is read, shown to the model, or reachable from its code.
+ */
+describe("the sender's personal connectors in a shared turn", () => {
+    const mockedCreate = vi.mocked(createDb);
+    const PERSONAL_NAMES = [
+        "mcp_notes_search_notes",
+        "google_drive_search_files",
+        "gmail_search_messages",
+        "google_calendar_list_events",
+        "computer_observe",
+    ];
+    const MARKERS = ["Sender's private notes", "Sender's Drive", "Sender's mail", "Sender's calendar", "Studio Mac"];
+    const schema = (name: string, description: string) => ({
+        type: "function" as const,
+        function: { name, description, parameters: { type: "object", properties: {} } },
+    });
+    // A cell that names each personal tool and reports whether it ran.
+    const FORCE_CODE = [
+        `for name in ${JSON.stringify(PERSONAL_NAMES)}:`,
+        "    try:",
+        "        await getattr(tools, name)()",
+        "        print('ran', name)",
+        "    except Exception:",
+        "        print('refused', name)",
+    ].join("\n");
+
+    beforeEach(() => {
+        vi.clearAllMocks();
+        runLLMStream.mockReset();
+        dbInserts.length = 0;
+        dbUpdates.length = 0;
+        dbRpcCalls.length = 0;
+        vi.stubEnv("CODE_MODE_LOCAL_KERNEL_DIR", mkdtempSync(path.join(tmpdir(), "mike-kernel-")));
+        // The subagent host (offered on these turns) looks up model prices
+        // once per process; answer that lookup, and nothing else, offline.
+        vi.stubGlobal("fetch", vi.fn(async (url: unknown) => {
+            if (String(url) === "https://openrouter.ai/api/v1/models") return new Response("{}", { status: 503 });
+            return unexpectedFetch();
+        }));
+        vi.mocked(buildUserMcpTools).mockResolvedValue([
+            schema("mcp_notes_search_notes", "Search the Sender's private notes."),
+        ] as never);
+        personalSources.drive.mockResolvedValue([schema("google_drive_search_files", "Search the Sender's Drive.")]);
+        personalSources.workspace.mockResolvedValue([
+            schema("gmail_search_messages", "Search the Sender's mail."),
+            schema("google_calendar_list_events", "List the Sender's calendar."),
+        ]);
+        personalSources.devices.mockResolvedValue([
+            { id: "d1", name: "Studio Mac", platform: "macos", capabilities: {} },
+        ]);
+    });
+
+    afterEach(async () => {
+        vi.unstubAllEnvs();
+        vi.mocked(buildUserMcpTools).mockImplementation(async () => []);
+        personalSources.drive.mockImplementation(personalSources.real.drive);
+        personalSources.workspace.mockImplementation(personalSources.real.workspace);
+        personalSources.devices.mockImplementation(personalSources.real.devices);
+        mockedCreate.mockImplementation(() => mockDb() as never);
+        const { kernels } = await import("../../lib/codemode/index.js");
+        await kernels.closeAll();
+    });
+
+    async function turn(db: unknown, { force }: { force: boolean }) {
+        const realChat = await vi.importActual<typeof import("../../modules/chat/engine/index.js")>(
+            "../../modules/chat/engine/index.js",
+        );
+        const mockedChat = await import("../../modules/chat/engine/index.js");
+        const model = await scriptPiModel("gpt-5.6-terra", (faux) => [
+            ...(force ? [faux.call("cell-1", "run_python", { code: FORCE_CODE })] : []),
+            faux.text("Done."),
+        ]);
+        runLLMStream.mockImplementationOnce(realChat.runLLMStream);
+        vi.mocked(mockedChat.buildMessages).mockImplementationOnce(realChat.buildMessages);
+        vi.mocked(mockedChat.enrichWithPriorEvents).mockImplementationOnce(realChat.enrichWithPriorEvents);
+        mockedCreate.mockImplementation(() => db as never);
+        await seedResolvableModel();
+        const res = await request(app)
+            .post("/chat")
+            .set("Authorization", "Bearer test")
+            .send({ ...VALID_BODY, model: "gpt-5.6-terra", chat_id: "chat-1" });
+        return { res, model };
+    }
+
+    function expectNothingPersonalLoaded() {
+        expect(buildUserMcpTools).not.toHaveBeenCalled();
+        expect(personalSources.drive).not.toHaveBeenCalled();
+        expect(personalSources.workspace).not.toHaveBeenCalled();
+        expect(personalSources.devices).not.toHaveBeenCalled();
+    }
+
+    function expectNothingPersonalShown(request: unknown) {
+        const seen = JSON.stringify(request);
+        expect(seen).toContain("read_document");
+        for (const name of PERSONAL_NAMES) expect(seen).not.toContain(name);
+        for (const marker of MARKERS) expect(seen).not.toContain(marker);
+    }
+
+    // The sender (u1) started each of these chats; what makes it shared is
+    // the stored state the route reads.
+    const SHARED: [string, () => unknown][] = [
+        [
+            "a chat shared with specific people",
+            () =>
+                makeRbacDb(null, "u1", {
+                    chat: { project_id: null, org_id: null },
+                    chatGrants: [{ id: "cg-1", chat_id: "chat-1", email: "colleague-1@test.local", role: "editor" }],
+                }),
+        ],
+        [
+            "an org chat",
+            () =>
+                makeRbacDb("admin", "u1", {
+                    chat: { project_id: "proj-1", org_id: "org-1" },
+                    project: { user_id: "u1", org_id: "org-1" },
+                }),
+        ],
+        [
+            "a chat in a personal project shared with a colleague",
+            () =>
+                makeRbacDb(null, "u1", {
+                    chat: { project_id: "proj-1", org_id: null },
+                    project: { user_id: "u1", org_id: null },
+                    grantRole: "editor",
+                }),
+        ],
+    ];
+
+    it.each(SHARED)("%s: nothing personal is loaded, offered, or callable", async (_label, db) => {
+        const { res, model } = await turn(db(), { force: true });
+
+        expect(res.status).toBe(200);
+        expect(runLLMStream).toHaveBeenCalledWith(expect.objectContaining({ memorySharedAudience: true }));
+        expectNothingPersonalLoaded();
+        expect(model.requests).toHaveLength(2);
+        expectNothingPersonalShown(model.requests[0]);
+        // The forced cell's result, as the model read it.
+        const cell = JSON.stringify(model.requests[1]);
+        for (const name of PERSONAL_NAMES) expect(cell).toContain(`refused ${name}`);
+        expect(cell).not.toContain("ran ");
+        expect(res.text).not.toContain('"type":"mcp_tool_start"');
+        expect(res.text).not.toContain('"type":"mcp_tool_result"');
+    });
+
+    it("a guest's turn in someone else's thread: nothing of the guest's is loaded or offered", async () => {
+        // The thread's code runs in its starter's workstation.
+        vi.stubEnv("WORKSTATION_USER_IDS", "colleague-1");
+        vi.stubEnv("WORKSTATION_SSH_HOST", "127.0.0.1");
+        vi.stubEnv("WORKSTATION_SSH_PORT", "2222");
+        vi.stubEnv("WORKSTATION_SSH_IDENTITY_FILE", "/keys/dev");
+        const { res, model } = await turn(
+            makeRbacDb(null, "colleague-1", {
+                chat: { project_id: null, org_id: null },
+                chatGrantRole: "editor",
+            }),
+            { force: false },
+        );
+
+        expect(res.status).toBe(200);
+        expect(runLLMStream).toHaveBeenCalledWith(
+            expect.objectContaining({ userId: "u1", workstationUserId: "colleague-1", memorySharedAudience: true }),
+        );
+        expectNothingPersonalLoaded();
+        expect(model.requests).toHaveLength(1);
+        expectNothingPersonalShown(model.requests[0]);
+    });
+
+    it("a private chat still offers the sender's connectors and computer", async () => {
+        const { res, model } = await turn(
+            makeRbacDb(null, "u1", { chat: { project_id: null, org_id: null } }),
+            { force: false },
+        );
+
+        expect(res.status).toBe(200);
+        expect(runLLMStream).toHaveBeenCalledWith(expect.objectContaining({ memorySharedAudience: false }));
+        expect(buildUserMcpTools).toHaveBeenCalledWith("u1", expect.anything());
+        expect(personalSources.devices).toHaveBeenCalledWith(expect.anything(), "u1");
+        const seen = JSON.stringify(model.requests[0]);
+        for (const name of PERSONAL_NAMES) expect(seen).toContain(name);
+        expect(seen).toContain("Studio Mac");
     });
 });

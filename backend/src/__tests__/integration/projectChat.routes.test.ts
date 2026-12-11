@@ -190,6 +190,7 @@ import { app } from "../../app";
 import { resetAssistantTurnRunsForTests } from "../../lib/assistantTurnRuns";
 import { spotlight } from "../../modules/chat/engine/index";
 import { createDb } from "../../lib/db";
+import { projectHasSharedAudience } from "../../lib/access";
 
 const VALID_BODY = {
     messages: [{ role: "user", content: "hello" }],
@@ -916,5 +917,116 @@ describe("POST /projects/:projectId/chat", () => {
       expect.objectContaining({ projectId: "p1" }),
     );
     expect(scheduleMemoryConsolidation).toHaveBeenCalledTimes(1);
+    });
+});
+
+/**
+ * The engine withholds the sender's personal connectors and computer when a
+ * turn has a shared audience or is a guest's (streamingPersonalToolFence
+ * .test.ts). This route must hand it both facts for every way a project chat
+ * comes to be seen by others.
+ */
+describe("POST /projects/:projectId/chat hands a shared turn to the engine as shared", () => {
+    const CHAT = { id: "chat-1", title: null, project_id: "p1", user_id: "u1", org_id: null };
+
+    /** The stored chat, and whether anyone holds a grant on it. */
+    function dbWith(chat: Record<string, unknown>, chatGrants: unknown[] = []) {
+        const db = mockDb();
+        db.from = vi.fn((table: string) => {
+            const q = makeQuery(table);
+            const answer = (data: unknown) => {
+                const result = Promise.resolve({ data, error: null });
+                q.single = vi.fn(() => result);
+                q.maybeSingle = vi.fn(() => result);
+                q.then = (resolve: (v: unknown) => unknown, reject?: (e: unknown) => unknown) =>
+                    result.then(resolve, reject);
+            };
+            if (table === "chats") answer({ ...CHAT, ...chat });
+            if (table === "chat_access_grants") answer(chatGrants);
+            return q;
+        });
+        return db;
+    }
+
+    const send = () =>
+        request(app)
+            .post("/projects/p1/chat")
+            .set("Authorization", "Bearer test")
+            .send({ ...VALID_BODY, chat_id: "chat-1" });
+
+    beforeEach(() => {
+        resetAssistantTurnRunsForTests();
+        vi.clearAllMocks();
+        buildMessages.mockReturnValue([]);
+        buildProjectDocContext.mockResolvedValue({ docIndex: {}, docStore: new Map(), folderPaths: new Map() });
+        runLLMStream.mockResolvedValue({ fullText: "Done.", events: [], citations: [] });
+        checkProjectAccess.mockResolvedValue({
+            ok: true,
+            isCreator: true,
+            orgRole: null,
+            projectRole: "owner",
+            project: { id: "p1", user_id: "u1", org_id: null },
+        });
+        ensureChatAccess.mockResolvedValue({ ok: true, isCreator: true, orgRole: null, projectRole: "owner" });
+    });
+
+    afterEach(() => {
+        vi.mocked(projectHasSharedAudience).mockResolvedValue(false);
+    });
+
+    it("an org project's chat", async () => {
+        checkProjectAccess.mockResolvedValue({
+            ok: true,
+            isCreator: false,
+            orgRole: "member",
+            projectRole: "editor",
+            project: { id: "p1", user_id: "colleague-1", org_id: "org-1" },
+        });
+        vi.mocked(projectHasSharedAudience).mockResolvedValue(true);
+        vi.mocked(createDb).mockReturnValueOnce(dbWith({ org_id: "org-1" }) as never);
+
+        expect((await send()).status).toBe(200);
+        expect(projectHasSharedAudience).toHaveBeenCalledWith(expect.anything(), "p1", "org-1");
+        expect(runLLMStream).toHaveBeenCalledWith(
+            expect.objectContaining({ memorySharedAudience: true, workstationUserId: "u1" }),
+        );
+    });
+
+    it("a personal project shared with a colleague", async () => {
+        vi.mocked(projectHasSharedAudience).mockResolvedValue(true);
+        vi.mocked(createDb).mockReturnValueOnce(dbWith({}) as never);
+
+        expect((await send()).status).toBe(200);
+        expect(runLLMStream).toHaveBeenCalledWith(
+            expect.objectContaining({ memorySharedAudience: true, workstationUserId: "u1" }),
+        );
+    });
+
+    it("a chat in a private project shared with specific people", async () => {
+        vi.mocked(createDb).mockReturnValueOnce(dbWith({}, [{ id: "cg-1" }]) as never);
+
+        expect((await send()).status).toBe(200);
+        expect(runLLMStream).toHaveBeenCalledWith(
+            expect.objectContaining({ memorySharedAudience: true, workstationUserId: "u1" }),
+        );
+    });
+
+    it("a guest's turn in a colleague's chat", async () => {
+        vi.mocked(createDb).mockReturnValueOnce(dbWith({ user_id: "colleague-1" }) as never);
+
+        expect((await send()).status).toBe(200);
+        // The thread runs in its starter's workstation: the sender is a guest.
+        expect(runLLMStream).toHaveBeenCalledWith(
+            expect.objectContaining({ userId: "u1", workstationUserId: "colleague-1" }),
+        );
+    });
+
+    it("a private project's own chat stays private (control)", async () => {
+        vi.mocked(createDb).mockReturnValueOnce(dbWith({}) as never);
+
+        expect((await send()).status).toBe(200);
+        expect(runLLMStream).toHaveBeenCalledWith(
+            expect.objectContaining({ memorySharedAudience: false, workstationUserId: "u1" }),
+        );
     });
 });

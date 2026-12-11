@@ -149,6 +149,8 @@ const TURN_ONE: TurnShape = {
   documents: ["lease.pdf"],
   now: new Date("2026-10-13T09:00:00Z"),
   pythonNames: [],
+  // A private turn: the sender's connectors are offered (never in a shared one).
+  connectorTool: "crm_lookup",
   skills: ["contract-review"],
   sharedAudience: false,
   memory: "",
@@ -160,7 +162,6 @@ const TURN_TWO: TurnShape = {
   documents: ["lease.pdf", "board memo.docx"],
   now: new Date("2026-10-14T17:45:00Z"),
   pythonNames: ["rates", "helper"],
-  connectorTool: "crm_lookup",
   autoMode: true,
   skills: ["contract-review", "nda-triage"],
   sharedAudience: true,
@@ -180,6 +181,7 @@ describe("the chat system prompt", () => {
   });
 
   it("names none of the turn's varying facts", async () => {
+    expect((await runTurn(TURN_ONE)).systemPrompt).not.toContain("crm_lookup");
     const { systemPrompt } = await runTurn(TURN_TWO);
     for (const varying of ["board memo.docx", "lease.pdf", "rates, helper", "crm_lookup", "nda-triage", "gpt-5.4", "Matter Alpha", "AUDIENCE: SHARED", "2026", "Grace", "USER PERSONALISATION"]) {
       expect(systemPrompt).not.toContain(varying);
@@ -211,7 +213,10 @@ describe("the chat system prompt", () => {
     expect(section(call, "skills")).toContain("nda-triage");
     expect(section(call, "code-mode")).toContain("CODE MODE:");
     expect(section(call, "tool-index")).toContain("TOOLS IN PYTHON:");
-    expect(section(call, "tool-index")).toMatch(/^- crm_lookup\(/m);
+    // A shared turn is not offered the sender's connectors; a private one is,
+    // in the tool index, never the system prompt.
+    expect(section(call, "tool-index")).not.toContain("crm_lookup");
+    expect(section(await runTurn(TURN_ONE), "tool-index")).toMatch(/^- crm_lookup\(/m);
     expect(section(call, "python-session")).toContain("rates, helper");
     expect(section(call, "subagents")).toContain("gpt-5.4");
     // Memory's own content is the thread's first user message, never turn context.

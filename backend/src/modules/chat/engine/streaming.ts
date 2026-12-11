@@ -115,6 +115,7 @@ import {
   type KernelToolSpec,
 } from "../../../lib/codemode";
 import { createSubagentHost, delegateToolSchema } from "./subagents/subagentHost";
+import { isPersonalTool } from "./tools/personalTools";
 import { StepSummariser, requestText, summariserFor } from "./stepSummaries";
 import { READ_MEMORY_TOOL } from "../../../lib/memory/editTool";
 import { getAutoModeDecisionModel, getAutocompactTokensFor } from "../../user/user.service";
@@ -637,10 +638,6 @@ export async function runLLMStream(params: {
   const write = (chunk: string) =>
     unsafeWrite(sanitizeAssistantSseChunk(chunk));
   const researchTools = includeResearchTools ? COURTLISTENER_TOOLS : [];
-  const mcpTools = await buildUserMcpTools(userId, db);
-  const googleDriveTools = await buildGoogleDriveTools(userId, db);
-  // The person's own computer, while its helper app is connected.
-  const computers = userId ? await listOnlineDevices(db, userId) : [];
   // Auto Mode has no one to answer a question, so `ask_inputs` is withheld
   // exactly as it is for surfaces that cannot render it. Enforcement for a
   // call the model emits anyway is in the `runTools` wrapper below.
@@ -651,6 +648,17 @@ export async function runLLMStream(params: {
   const workstationOwner = params.workstationUserId === undefined ? userId : params.workstationUserId;
   const guestCode = workstationOwner && workstationOwner !== userId ? params.guestCode ?? null : null;
   const isGuest = !!workstationOwner && workstationOwner !== userId;
+  // The sender's own connectors (MCP, Google Drive, Gmail, Calendar) and
+  // computer act as them, and what they return lands in the transcript. In a
+  // turn other people can see, or a guest's turn in someone else's thread,
+  // they are not loaded, so the model is never shown them; `runTurnTools`
+  // refuses a call for one that arrives anyway (isPersonalTool).
+  const personalToolsFenced = memorySharedAudience || isGuest;
+  const mcpTools = personalToolsFenced ? [] : await buildUserMcpTools(userId, db);
+  const googleDriveTools = personalToolsFenced ? [] : await buildGoogleDriveTools(userId, db);
+  const googleWorkspaceTools = personalToolsFenced ? [] : await buildGoogleWorkspaceTools(userId, db);
+  // The person's own computer, while its helper app is connected.
+  const computers = userId && !personalToolsFenced ? await listOnlineDevices(db, userId) : [];
   const workstationProvisioning: {
     failure: WorkstationProvisioningFailure | null;
   } = { failure: null };
@@ -690,14 +698,14 @@ export async function runLLMStream(params: {
     ...workstationTools,
     // Publishing pauses for the person, like ask_inputs.
     ...(includeAskInputs && !autoMode && !isGuest && publishingConfig().enabled ? PUBLISH_TOOLS : []),
-    // Never for a guest: it is the signed-in person's computer.
-    ...(computers.length > 0 && !isGuest ? computerToolsFor(computers) : []),
+    // Never in a shared or guest turn: it is the signed-in person's computer.
+    ...(computers.length > 0 ? computerToolsFor(computers) : []),
   ];
   const advertisedTools = [
     ...baseTools,
     ...mcpTools,
     ...googleDriveTools,
-    ...(await buildGoogleWorkspaceTools(userId, db)),
+    ...googleWorkspaceTools,
     ...(extraTools ?? []),
     ...(clientTools?.schemas ?? []),
   ];
@@ -1596,6 +1604,13 @@ export async function runLLMStream(params: {
       // "Tool 'x' is not available." answer below, which every tool_use
       // without a result already gets, so the model is told plainly rather
       // than left waiting on a call that silently did nothing.
+      //
+      // The same holds for the sender's personal connectors and computer in a
+      // shared or guest turn: the call never reaches a gate, classifier or
+      // the dispatcher, and the model reads the ordinary "not available".
+      const reachableCalls = personalToolsFenced
+        ? calls.filter((c) => !isPersonalTool(c.name))
+        : calls;
       let permittedCalls: NormalizedToolCall[];
       if (autoMode) {
         // Every call in the round is judged at once: the gate runs before
@@ -1603,15 +1618,15 @@ export async function runLLMStream(params: {
         // verdict, not the sum. Each call still sees the tools before it.
         const before = [...priorToolNames];
         const refusals = await Promise.all(
-          calls.map((call, index) =>
+          reachableCalls.map((call, index) =>
             applyAutoModeGuardrails(call, [
               ...before,
-              ...calls.slice(0, index).map((earlier) => earlier.name),
+              ...reachableCalls.slice(0, index).map((earlier) => earlier.name),
             ]),
           ),
         );
         permittedCalls = [];
-        calls.forEach((call, index) => {
+        reachableCalls.forEach((call, index) => {
           const refusal = refusals[index];
           if (refusal === null) permittedCalls.push(call);
           else guardrailResultByCallId.set(call.id, refusal);
@@ -1619,8 +1634,8 @@ export async function runLLMStream(params: {
         });
       } else {
         permittedCalls = allowDocumentMutation
-          ? calls
-          : calls.filter((c) => !isDocumentMutatingTool(c.name));
+          ? reachableCalls
+          : reachableCalls.filter((c) => !isDocumentMutatingTool(c.name));
       }
       const serverCalls = clientTools
         ? permittedCalls.filter((c) => !clientTools.owns(c.name))

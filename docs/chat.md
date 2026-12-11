@@ -26,6 +26,19 @@ kernels as local `python3` processes instead (never in production). The
 background memory review follows the same rule: it retries when it cannot
 reach the person's workstation, and never runs without one.
 
+## Personal connectors stay out of shared turns
+
+The sender's MCP connectors, Google Drive, Gmail and Calendar, and their
+connected computer act as them, and what they return lands in the transcript.
+A turn that other people can see (a chat shared with specific people, an org
+chat, a chat in a shared project) or a guest's turn in someone else's thread
+does not load them, so the model is never shown them, and a call for one that
+arrives anyway is answered as an unavailable tool without running
+(`personalToolsFenced` in `modules/chat/engine/streaming.ts`,
+`isPersonalTool` in `modules/chat/engine/tools/personalTools.ts`). The routes
+decide the audience as they do for memory (`memorySharedAudience`), and a
+guest is a sender who did not start the thread.
+
 ## Streaming reader
 
 The web chat reader does not impose a byte-idle deadline on an established
