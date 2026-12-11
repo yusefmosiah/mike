@@ -1,0 +1,133 @@
+# Local two-home Matrix federation harness. Run it through up.sh / down.sh /
+# verify.sh (they set the project name, profiles and ports from lib.sh); see
+# README.md. Stock images pinned by digest. Every published port binds
+# 127.0.0.1 only.
+
+x-synapse-image: &synapse-image matrixdotorg/synapse:v1.167.0@sha256:f71842bcef5d2b5e233944500f60ac1e11220425dccb125f8e1212ec25e3138a
+x-tuwunel-image: &tuwunel-image jevolk/tuwunel:v2.1.0@sha256:d63ce59869f341c09ee89e3a4e355147b18488f9293cc78bc9ab14ff2036f2b5
+x-postgres-image: &postgres-image postgres:17.6@sha256:00bc86618629af00d2937fdc5a5d63db3ff8450acf52f0636ec813c7f4902929
+
+x-postgres: &postgres
+  image: *postgres-image
+  environment:
+    POSTGRES_USER: synapse
+    POSTGRES_DB: synapse
+    POSTGRES_PASSWORD_FILE: /run/secrets/db_password
+    # Synapse requires a C collation.
+    POSTGRES_INITDB_ARGS: --encoding=UTF8 --lc-collate=C --lc-ctype=C
+  healthcheck:
+    test: ["CMD-SHELL", "pg_isready -U synapse -d synapse"]
+    interval: 1s
+    timeout: 3s
+    retries: 60
+  restart: "no"
+
+x-synapse: &synapse
+  image: *synapse-image
+  environment:
+    SYNAPSE_CONFIG_PATH: /config/homeserver.yaml
+    UID: ${HARNESS_UID:?run through up.sh}
+    GID: ${HARNESS_GID:?run through up.sh}
+  healthcheck:
+    test: ["CMD-SHELL", "curl -fsS http://localhost:8008/health || exit 1"]
+    interval: 1s
+    timeout: 3s
+    retries: 120
+    start_period: 2s
+  sysctls:
+    # The federation listener binds 443 inside the container as a non-root user.
+    net.ipv4.ip_unprivileged_port_start: "0"
+  restart: "no"
+
+services:
+  db-a:
+    <<: *postgres
+    networks: [home-a-internal]
+    volumes:
+      - db-a:/var/lib/postgresql/data
+      - ${HARNESS_STATE:?run through up.sh}/home-a/db_password:/run/secrets/db_password:ro
+
+  home-a:
+    <<: *synapse
+    depends_on:
+      db-a: { condition: service_healthy }
+    networks:
+      home-a-internal: {}
+      federation:
+        aliases: [home-a.test]
+    ports:
+      - "127.0.0.1:${HOME_A_CLIENT_PORT:-38008}:8008"
+      - "127.0.0.1:${HOME_A_FED_PORT:-38448}:443"
+    volumes:
+      - ./config/home-a.yaml:/config/homeserver.yaml:ro
+      - ./config/log.yaml:/config/log.yaml:ro
+      - ${HARNESS_STATE}/home-a:/secrets:ro
+      - ${HARNESS_STATE}/home-a/media:/media
+
+  db-b:
+    <<: *postgres
+    profiles: [home-b-synapse]
+    networks: [home-b-internal]
+    volumes:
+      - db-b:/var/lib/postgresql/data
+      - ${HARNESS_STATE}/home-b/db_password:/run/secrets/db_password:ro
+
+  home-b:
+    <<: *synapse
+    profiles: [home-b-synapse]
+    depends_on:
+      db-b: { condition: service_healthy }
+    networks:
+      home-b-internal: {}
+      federation:
+        aliases: [home-b.test]
+    ports:
+      - "127.0.0.1:${HOME_B_CLIENT_PORT:-38009}:8008"
+      - "127.0.0.1:${HOME_B_FED_PORT:-38449}:443"
+    volumes:
+      - ./config/home-b.yaml:/config/homeserver.yaml:ro
+      - ./config/log.yaml:/config/log.yaml:ro
+      - ${HARNESS_STATE}/home-b:/secrets:ro
+      - ${HARNESS_STATE}/home-b/media:/media
+
+  # Optional: home B on Tuwunel instead (MATRIX_LOCAL_HOME_B=tuwunel).
+  home-b-tuwunel:
+    image: *tuwunel-image
+    profiles: [home-b-tuwunel]
+    command: ["--config", "/config/tuwunel.toml"]
+    environment:
+      # Outbound TLS trusts only the harness CA: it replaces the image's
+      # system bundle (also mounted over it below).
+      SSL_CERT_FILE: /secrets/ca.crt
+    healthcheck:
+      test: ["CMD", "tuwunel", "--config", "/config/tuwunel.toml", "--health-check"]
+      interval: 1s
+      timeout: 5s
+      retries: 120
+      start_period: 2s
+    networks:
+      federation:
+        aliases: [home-b.test]
+    ports:
+      - "127.0.0.1:${HOME_B_CLIENT_PORT:-38009}:8008"
+      - "127.0.0.1:${HOME_B_FED_PORT:-38449}:443"
+    volumes:
+      - ./config/home-b-tuwunel.toml:/config/tuwunel.toml:ro
+      - ${HARNESS_STATE}/home-b:/secrets:ro
+      - ${HARNESS_STATE}/home-b/ca.crt:/etc/ssl/certs/ca-certificates.crt:ro
+      - tuwunel-b:/var/lib/tuwunel
+    restart: "no"
+
+networks:
+  # The only network the two homes share.
+  federation: {}
+  # Each home's database is reachable from that home only.
+  home-a-internal:
+    internal: true
+  home-b-internal:
+    internal: true
+
+volumes:
+  db-a: {}
+  db-b: {}
+  tuwunel-b: {}

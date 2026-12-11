@@ -1,0 +1,52 @@
+# Tuwunel configuration for home-b.test, used only by the optional
+# `home-b-tuwunel` profile (MATRIX_LOCAL_HOME_B=tuwunel). Stock image,
+# unmodified. Secrets and keys are files up.sh generates into .state/home-b/
+# (mounted at /secrets). Options marked HARNESS ONLY exist for a local,
+# private-network test and must not be copied into a real deployment.
+
+[global]
+server_name = "home-b.test"
+database_path = "/var/lib/tuwunel"
+# Tuwunel stores the signing key in its database; no key file is needed.
+trusted_servers = []
+
+[global.http.listen]
+address = ["0.0.0.0"]
+# 443 is federation (and the server well-known); 8008 is the client API the
+# harness publishes on 127.0.0.1. Tuwunel's TLS covers every port, so
+# dual_protocol lets the host-side scripts use plain HTTP on 8008.
+port = [443, 8008]
+
+[global.tls]
+certs = "/secrets/tls-chain.crt"
+key = "/secrets/tls.key"
+# HARNESS ONLY: every port also accepts plain HTTP (see above).
+dual_protocol = true
+
+[global.well_known]
+server = "home-b.test:443"
+
+[global.federation]
+# Two homes, each allowing only the other.
+allowed_remote_server_names_experimental = ['^home-a\.test$']
+
+[global.network.http]
+# HARNESS ONLY: the Compose network uses private addresses.
+ip_range_denylist = []
+
+[global.sending]
+# HARNESS ONLY: retry a home that went down quickly.
+retry_grace = 2
+retry_backoff_limit = 5
+
+[global.registration]
+enable = false
+shared_secret_file = "/secrets/registration_shared_secret"
+
+[global.directory.rooms]
+allow_over_federation = false
+
+[global.presence]
+allow_local = false
+allow_incoming = false
+allow_outgoing = false

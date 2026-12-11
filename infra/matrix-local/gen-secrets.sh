@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+# Generate a throwaway certificate authority, one TLS certificate per home
+# signed by it, and each home's signing key and shared secrets, into .state/.
+# Run by up.sh; everything here is disposable and gitignored. Uses only
+# openssl, so it works with OpenSSL 3 and LibreSSL alike.
+set -euo pipefail
+source "$(dirname "$0")/lib.sh"
+
+state="$HARNESS_STATE"
+mkdir -p "$state/ca"
+chmod 700 "$state"
+umask 077
+
+# The CA: valid for a week, never reused across bring-ups.
+openssl ecparam -name prime256v1 -genkey -noout -out "$state/ca/ca.key"
+cat > "$state/ca/ca.cnf" <<CNF
+[req]
+distinguished_name = dn
+prompt = no
+x509_extensions = v3_ca
+[dn]
+CN = matrix-local throwaway federation CA
+[v3_ca]
+basicConstraints = critical, CA:TRUE, pathlen:0
+keyUsage = critical, keyCertSign, cRLSign
+subjectKeyIdentifier = hash
+CNF
+openssl req -new -x509 -sha256 -days 7 -key "$state/ca/ca.key" -config "$state/ca/ca.cnf" -out "$state/ca/ca.crt"
+
+for home in home-a home-b; do
+  dir="$state/$home"
+  mkdir -p "$dir/media" "$dir/tuwunel"
+  name="$home.test"
+  openssl ecparam -name prime256v1 -genkey -noout -out "$dir/tls.key"
+  openssl req -new -sha256 -key "$dir/tls.key" -subj "/CN=$name" -out "$dir/tls.csr"
+  cat > "$dir/tls.ext" <<EXT
+basicConstraints = critical, CA:FALSE
+keyUsage = critical, digitalSignature, keyEncipherment
+extendedKeyUsage = serverAuth, clientAuth
+subjectAltName = DNS:$name
+EXT
+  openssl x509 -req -sha256 -days 7 -in "$dir/tls.csr" -CA "$state/ca/ca.crt" -CAkey "$state/ca/ca.key" \
+    -CAcreateserial -extfile "$dir/tls.ext" -out "$dir/tls.crt" 2>/dev/null
+  # The full chain the listener presents, and the CA each home trusts.
+  cat "$dir/tls.crt" "$state/ca/ca.crt" > "$dir/tls-chain.crt"
+  cp "$state/ca/ca.crt" "$dir/ca.crt"
+
+  # Synapse's signing key format: "ed25519 <key id> <unpadded base64 seed>".
+  printf 'ed25519 a_%s %s\n' "$(openssl rand -hex 3)" "$(openssl rand -base64 32 | tr -d '=\n')" > "$dir/signing.key"
+  for secret in registration_shared_secret macaroon_secret_key form_secret db_password; do
+    openssl rand -hex 32 | tr -d '\n' > "$dir/$secret"
+  done
+  printf '*:*:*:*:%s\n' "$(cat "$dir/db_password")" > "$dir/pgpass"
+  rm -f "$dir/tls.csr" "$dir/tls.ext"
+done
+rm -f "$state/ca/ca.cnf" "$state/ca/ca.srl"
+# The homeservers run as the invoking user, so their 0600 files are readable.
+# The Postgres image reads its password file as its own user after dropping
+# root, through a single-file bind mount: that one throwaway file is 0644.
+for home in home-a home-b; do chmod 644 "$state/$home/db_password"; done
+echo "matrix-local: generated a throwaway CA and keys in $state"

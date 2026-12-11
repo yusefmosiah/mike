@@ -1,0 +1,89 @@
+# Synapse configuration for home-a.test in the local federation harness.
+# Stock image, unmodified. Secrets and keys are files that up.sh generates
+# into .state/home-a/ (mounted at /secrets); nothing secret is in this file.
+# Options marked HARNESS ONLY exist to make a local, private-network test
+# deterministic and must not be copied into a real deployment.
+
+server_name: home-a.test
+public_baseurl: https://home-a.test/
+signing_key_path: /secrets/signing.key
+report_stats: false
+log_config: /config/log.yaml
+media_store_path: /media
+pid_file: /tmp/homeserver.pid
+
+listeners:
+  # TLS: federation, plus the server well-known that tells the other home to
+  # use port 443 (Synapse serves the well-known only from a client resource,
+  # so the client API is on this listener too; a real deployment's reverse
+  # proxy would not expose /_synapse/admin here).
+  - port: 443
+    type: http
+    tls: true
+    bind_addresses: ["0.0.0.0"]
+    x_forwarded: false
+    resources:
+      - names: [client, federation]
+        compress: false
+  # Plain HTTP client API for the harness's own scripts, published on
+  # 127.0.0.1 only.
+  - port: 8008
+    type: http
+    tls: false
+    bind_addresses: ["0.0.0.0"]
+    x_forwarded: false
+    resources:
+      - names: [client]
+        compress: false
+
+tls_certificate_path: /secrets/tls-chain.crt
+tls_private_key_path: /secrets/tls.key
+serve_server_wellknown: true
+
+database:
+  name: psycopg2
+  args:
+    user: synapse
+    passfile: /secrets/pgpass
+    dbname: synapse
+    host: db-a
+    cp_min: 2
+    cp_max: 5
+
+# Federation: two homes, each allowing only the other.
+federation_domain_whitelist:
+  - home-b.test
+federation_verify_certificates: true
+# Trust only the harness's throwaway CA for federation (this replaces the
+# system trust store for federation traffic).
+federation_custom_ca_list:
+  - /secrets/ca.crt
+# No notary: each home fetches the other's signing keys directly.
+trusted_key_servers: []
+suppress_key_server_warning: true
+# HARNESS ONLY: the Compose network uses private addresses, which Synapse
+# refuses for outbound federation by default.
+ip_range_whitelist:
+  - 10.0.0.0/8
+  - 172.16.0.0/12
+  - 192.168.0.0/16
+# HARNESS ONLY: retry a home that went down after seconds, not the default
+# ten minutes, so the reconnect proof finishes quickly.
+federation:
+  destination_min_retry_interval: 2s
+  destination_retry_multiplier: 1
+  destination_max_retry_interval: 5s
+
+# Mission constraints the server can enforce.
+enable_registration: false
+registration_shared_secret_path: /secrets/registration_shared_secret
+macaroon_secret_key_path: /secrets/macaroon_secret_key
+form_secret_path: /secrets/form_secret
+url_preview_enabled: false
+presence:
+  enabled: false
+allow_public_rooms_over_federation: false
+allow_public_rooms_without_auth: false
+require_auth_for_profile_requests: true
+limit_profile_requests_to_users_who_share_rooms: true
+enable_metrics: false

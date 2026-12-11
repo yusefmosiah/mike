@@ -20,3 +20,6 @@ packages/pqolm/target
 # upstream clones and build output out of the build context.
 packages/matrix-crypto/.upstream
 packages/matrix-crypto/target
+# The local federation harness is not in any image: keep its throwaway CA,
+# keys and secrets out of the build context while a stack is up.
+infra/matrix-local/.state

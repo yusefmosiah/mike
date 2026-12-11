@@ -1,0 +1,3 @@
+# Generated at bring-up by up.sh and removed by down.sh: the throwaway CA,
+# each home's TLS key and certificate, signing keys, shared secrets, media.
+/.state/

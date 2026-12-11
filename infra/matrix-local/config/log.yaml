@@ -1,0 +1,24 @@
+# Console logging for the harness's homeservers (read with
+# `docker compose logs`, or printed by verify.sh on failure).
+version: 1
+formatters:
+  precise:
+    format: "%(asctime)s %(name)s %(levelname)s %(request)s %(message)s"
+filters:
+  context:
+    (): synapse.logging.context.LoggingContextFilter
+    request: ""
+handlers:
+  console:
+    class: logging.StreamHandler
+    formatter: precise
+    filters: [context]
+loggers:
+  synapse.storage.SQL:
+    level: WARNING
+  synapse.access:
+    level: WARNING
+root:
+  level: INFO
+  handlers: [console]
+disable_existing_loggers: false
