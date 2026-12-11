@@ -202,8 +202,8 @@ stations:
     class: red
     review: two seats
     depends_on: [S2]
-    carrier: none yet
-    status: pending
+    carrier: "work packages S3.0-S3.9 (docs/reports/mission-21-s3-sizing-2026-12-11.md), each on its own branch; patch set lives in packages/matrix-crypto/ against pinned upstream matrix-rust-sdk 615b381 and matrix-sdk-crypto-wasm d1d03af"
+    status: working
   - id: S4
     name: federated Matrix homeserver harness and identity bridge
     scope: "Build reproducible local two-homeserver federation harness (Docker Compose, two stock homeservers federating over TLS) plus staging deployment blueprint (unapplied until owner approves). Implement Mike-to-Matrix account/identity bridge (name@home over immutable IDs, cross-signing bootstrap, multi-device verification, key-change warning blocking sends until acknowledged) decoupled from today's workstation VM and free of product-name protocol labels."
@@ -293,6 +293,17 @@ decisions_for_the_owner:
     options: "Keep conservative research defaults or override specific items"
     default: "Admin sees membership only (never hidden escrow); no prior history for new members/devices (stated in UI); two-home allowlisted federation first, third-party open federation later with abuse bounds and no public directory; org billing on web only (no IAP/call-to-purchase in app); manual human copy/quote to private agent allowed with visible room notice unless room policy forbids; reporter's home handles reports and forwards to sender's home."
 
+  - id: D-MOBILE-STORE
+    question: "On mobile, does one device keep one crypto store, or does the web view (WASM on IndexedDB) keep one and the notification extension (native on SQLite) another?"
+    why: "Two stores for one device diverge: two accounts, two sets of one-time keys and replay records (S3 sizing, risk 7). Decides the S7 plugin shape."
+    options: "One native SQLite store shared by the app and the notification extension through a native plugin; two stores"
+    default: "One native SQLite store shared through a native plugin; the mobile web view does not run the WASM crypto build."
+  - id: D-LICENCE
+    question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
+    why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
+    options: "Keep AGPL and take counsel before S10; relicense packages/pqolm"
+    default: "Change no licence; build and test locally; record the question for counsel in the S10 dossier."
+
 owner_rulings:
   - on: "2026-12-09"
     decision: "D-FEATURE, D-FEDERATION, D-PQ"
@@ -321,7 +332,7 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration): read-only patch sizing in progress for the GC-1 containment gate. S1 and S2 landed on local main, awaiting push + CI."
+  slice: "S3 (matrix-sdk-crypto integration), work packages S3.0 (patch scaffolding against pinned upstream) and S3.1 (pqolm prekey-store persistence) in parallel Opus 5.5 lanes. S1 and S2 landed on local main, awaiting push + CI."
   source_ref: "main e6a897ce (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
@@ -342,6 +353,7 @@ now:
     status: active
     evidence_refs:
       - docs/reports/group-chat-handoff-2026-12-10.md
+      - docs/reports/mission-21-s3-sizing-2026-12-11.md
       - "~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/browser-result.txt"
   decision:
     what: "Stock Matrix homeservers + x.olm-mlkem768.v3 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
@@ -351,10 +363,10 @@ now:
     owner_ratification_ref: "owner_rulings 2026-12-09 and 2026-12-10"
   belief:
     believed_state: "S1 (connector fence, d14047c4) and S2 (packages/pqolm at spec revision 3, e6a897ce) are on local main, each reviewed by one independent seat and re-verified by the orchestrator; neither is pushed, so no CI or deploy receipt exists. The crate keeps prekey seeds, replay sets and the fallback-key record in memory only; persistence is S3 work."
-    main_uncertainty: "Containment and maintenance surface of patching matrix-sdk-crypto in S3 for durable hybrid sessions, atomic replay storage, and write-only agent Megolm exclusion across WASM and native mobile FFI."
-    next_observation: "S3 patch sizing against a pinned upstream matrix-rust-sdk commit: containment verdict, integration shape, and whether PrekeyStore persistence and the fallback-key record can share the SDK's atomic store transaction."
+    main_uncertainty: "Sizing (read and a dependency build, not an implementation) says contained with conditions: a feature-gated patch set of an estimated 1,150-1,850 lines inside upstream. Unproved: that account, session, seed erasure and replay record commit in one transaction on IndexedDB with no store schema change, and that two tabs cannot undo each other's writes."
+    next_observation: "S3.0 applies an empty patch set to the pinned upstream and builds native, WASM and FFI targets; S3.1 round-trips the prekey store. Then S3.5's single-transaction probe on IndexedDB, the first of the escalation triggers."
   blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
-  next_action: "Read the S3 sizing verdict. If contained: delegate S3 work packages to Opus 5.5 builders with two independent review seats. If not contained: stop and escalate per GC-1. Push of main (CI + staging app deploy) awaits the owner's word."
+  next_action: "Review and land S3.0 and S3.1, then S3.2-S3.9 in order with two independent review seats on the S3 whole. Escalate per GC-1 if: more than about 2,000 lines inside upstream files, any upstream store schema change, a rebase onto one release taking more than about a day, or no atomic transaction on IndexedDB. Push of main (CI + staging app deploy) awaits the owner's word."
 
 receipts:
   - id: S1
