@@ -11,7 +11,7 @@ matrix-sdk-indexeddb. No code changes.
  1 file changed, 3 insertions(+)
 
 diff --git a/Cargo.toml b/Cargo.toml
-index cda3254..19e6e4e 100644
+index cda3254..e1697b1 100644
 --- a/Cargo.toml
 +++ b/Cargo.toml
 @@ -57,6 +57,9 @@ crate-type = ["cdylib"]
@@ -19,7 +19,7 @@ index cda3254..19e6e4e 100644
  default = ["qrcode"]
  qrcode = ["matrix-sdk-crypto/qrcode", "dep:matrix-sdk-qrcode"]
 +# Experimental hybrid Olm session set-up in matrix-sdk-crypto and its
-+# IndexedDB store. Off by default; it changes no behaviour yet.
++# IndexedDB store. Off by default; on, the build is hybrid-only.
 +x-hybrid-olm = ["matrix-sdk-crypto/x-hybrid-olm", "matrix-sdk-indexeddb/x-hybrid-olm"]
  
  [dependencies]

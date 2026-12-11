@@ -35,7 +35,7 @@ use ruma::{
 use serde_json::{Value, json};
 
 use crate::{
-    responder::{Dev, alice_ids},
+    responder::{Dev, alice_ids, claim, send, sync},
     trust,
 };
 
@@ -125,6 +125,29 @@ async fn test_the_backup_key_is_never_asked_of_our_other_devices() {
     }
     assert!(!names.is_empty(), "the cross-signing keys are asked for");
     assert!(!names.iter().any(|n| n == "m.megolm_backup.v1"), "{names:?}");
+}
+
+/// A backup key pushed (MSC4385, which both bindings build) by our own
+/// verified device over a hybrid session is dropped; another pushed secret
+/// still arrives, as an `m.secret.send` would.
+#[async_test]
+async fn test_a_pushed_backup_key_is_dropped() {
+    let first = Dev::new(alice_ids()).await;
+    let second =
+        first.own((alice_ids().0, device_id!("ALICE2")), matrix_sdk_crypto::store::MemoryStore::new()).await;
+    claim(&first, &second, (false, false), 0).await;
+    let push = "io.element.msc4385.secret.push";
+    for name in [SecretName::RecoveryKey, SecretName::CrossSigningSelfSigningKey] {
+        let content = json!({ "name": name, "secret": "c2VjcmV0" });
+        let event = send(&first, &second, push, content).await;
+        assert_eq!(event["content"]["algorithm"], pqolm::ALGORITHM);
+        assert_eq!(sync(&second.machine, &[event]).await, [push]);
+    }
+    let inbox = |name| second.machine.store().get_secrets_from_inbox(name);
+    assert!(inbox(&SecretName::RecoveryKey).await.unwrap().is_empty(), "dropped");
+    assert_eq!(inbox(&SecretName::CrossSigningSelfSigningKey).await.unwrap().len(), 1);
+    let keys = second.machine.backup_machine().get_backup_keys().await.unwrap();
+    assert!(keys.decryption_key.is_none());
 }
 
 #[async_test]

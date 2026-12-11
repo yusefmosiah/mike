@@ -13,22 +13,48 @@ identity verified.
 
 - initiator: no claim and no session for a device that fails it, and no
   session is chosen for one, so nothing is sent to it on any path;
-- responder: a message from a stored device that fails it is refused
-  (undecryptable, nothing sent back, nothing spent, no session), taken at
-  the time of decryption; an unknown device's first message is still held
-  until its devices are known, and then checked;
+- responder: a message from a device that fails it is not taken: it is
+  held, nothing spent, as an unknown device's first message is, and the
+  sender's devices are asked for; it is taken if the device passes within
+  the hold's 60 seconds (its signature learnt, the change acknowledged),
+  else it comes out undecryptable;
 - room keys: the share strategy is always identity-based, whatever the
   application asks for, and an unacknowledged identity change of a member
-  fails the share (`VerifiedUserChangedIdentity`) until acknowledged.
+  fails the share (`VerifiedUserChangedIdentity`) until acknowledged; the
+  local blacklist still excludes a device;
+- tests: the shared test helper that introduces two machines of different
+  users cross-signs both, so upstream's tests built on it meet the gate as
+  trusted peers.
 ---
+ crates/matrix-sdk-crypto/src/error.rs         |  6 +-
  .../src/identities/device.rs                  |  5 ++
+ crates/matrix-sdk-crypto/src/machine/mod.rs   |  4 +-
+ .../src/machine/test_helpers.rs               | 22 +++++++
  crates/matrix-sdk-crypto/src/olm/account.rs   |  7 +++
- .../group_sessions/share_strategy.rs          | 13 ++++
+ .../group_sessions/share_strategy.rs          | 17 +++++
  .../src/session_manager/hybrid.rs             | 63 ++++++++++++++++++-
  .../src/session_manager/sessions.rs           | 14 +++++
  .../src/store/crypto_store_wrapper.rs         |  2 +-
- 6 files changed, 100 insertions(+), 4 deletions(-)
+ 9 files changed, 131 insertions(+), 9 deletions(-)
 
+diff --git a/crates/matrix-sdk-crypto/src/error.rs b/crates/matrix-sdk-crypto/src/error.rs
+index 91a99b9..11dbd96 100644
+--- a/crates/matrix-sdk-crypto/src/error.rs
++++ b/crates/matrix-sdk-crypto/src/error.rs
+@@ -71,10 +71,10 @@ pub enum OlmError {
+     #[error("the hybrid Olm session set-up refused: {0}")]
+     Hybrid(pqolm::Error),
+ 
+-    /// A hybrid first message to hold, not accepted yet: from a device of
+-    /// this user the store does not know yet, or while the kept events are full.
++    /// A hybrid message to hold, not accepted yet: from a device of this user
++    /// that is unknown or not trusted, or while the kept events are full.
+     #[cfg(feature = "x-hybrid-olm")]
+-    #[error("a hybrid first message from {0} held")]
++    #[error("a hybrid message from {0} held")]
+     HybridNotYet(OwnedUserId, Curve25519PublicKey),
+ 
+     /// Encryption failed because the device does not have a valid Olm session
 diff --git a/crates/matrix-sdk-crypto/src/identities/device.rs b/crates/matrix-sdk-crypto/src/identities/device.rs
 index da0417d..ce1b11a 100644
 --- a/crates/matrix-sdk-crypto/src/identities/device.rs
@@ -45,26 +71,81 @@ index da0417d..ce1b11a 100644
          if let Some(sender_key) = self.curve25519_key() {
              if let Some(sessions) = store.get_sessions(&sender_key.to_base64()).await? {
                  let mut sessions = sessions.lock().await;
+diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
+index 14eb2af..53027ac 100644
+--- a/crates/matrix-sdk-crypto/src/machine/mod.rs
++++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
+@@ -3635,7 +3635,7 @@ impl OlmMachine {
+         Ok(tr)
+     }
+ 
+-    /// Holds a first message not accepted yet; asks for its sender's devices once.
++    /// Holds a message not accepted yet; asks for its sender's devices once.
+     async fn hybrid_hold(
+         &self,
+         tr: &mut StoreTransaction,
+@@ -3643,7 +3643,7 @@ impl OlmMachine {
+         key: Curve25519PublicKey,
+         raw: Raw<AnyToDeviceEvent>,
+     ) {
+-        debug!(%user, "Holding a hybrid first message until the sender's device is known");
++        debug!(%user, "Holding a hybrid message until the sender's device is known and trusted");
+         let sender_key = key.to_base64();
+         let asked =
+             self.inner.hybrid_held.lock().unwrap().holds_for(&user) || tr.hybrid.holds_for(&user);
+diff --git a/crates/matrix-sdk-crypto/src/machine/test_helpers.rs b/crates/matrix-sdk-crypto/src/machine/test_helpers.rs
+index 2809654..be697b2 100644
+--- a/crates/matrix-sdk-crypto/src/machine/test_helpers.rs
++++ b/crates/matrix-sdk-crypto/src/machine/test_helpers.rs
+@@ -157,6 +157,28 @@ async fn store_each_others_device_data(alice: &OlmMachine, bob: &OlmMachine) {
+     let bob_device = DeviceData::from_machine_test_helper(bob).await.unwrap();
+     alice.store().save_device_data(&[bob_device]).await.unwrap();
+     bob.store().save_device_data(&[alice_device]).await.unwrap();
++    // With `x-hybrid-olm` only cross-signed devices are sent to and heard.
++    #[cfg(feature = "x-hybrid-olm")]
++    if alice.user_id() != bob.user_id() {
++        let (a, b) = (cross_signed(alice).await, cross_signed(bob).await);
++        for (m, r) in [(alice, &a), (bob, &b), (alice, &b), (bob, &a)] {
++            let r = ruma_response_from_json(r);
++            m.receive_keys_query_response(&TransactionId::new(), &r).await.unwrap();
++        }
++    }
++}
++
++/// `machine`'s new identity and its device signed by it: a key query answer.
++#[cfg(feature = "x-hybrid-olm")]
++async fn cross_signed(machine: &OlmMachine) -> Value {
++    let r = machine.bootstrap_cross_signing(true).await.unwrap();
++    let (u, d) = (machine.user_id().as_str(), machine.device_id().as_str());
++    let mut keys = json!(machine.store().get_own_device().await.unwrap().as_device_keys());
++    let added = json!(r.upload_signatures_req.signed_keys)[u][d]["signatures"][u].clone();
++    keys["signatures"][u].as_object_mut().unwrap().extend(added.as_object().unwrap().clone());
++    let k = r.upload_signing_keys_req;
++    json!({ "device_keys": {u: {d: keys}}, "master_keys": {u: k.master_key},
++        "self_signing_keys": {u: k.self_signing_key}, "user_signing_keys": {u: k.user_signing_key} })
+ }
+ 
+ /// Return a pair of [`OlmMachine`]s, with an olm session created on Alice's
 diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
-index 356d807..b5c0c61 100644
+index 356d807..a713cc9 100644
 --- a/crates/matrix-sdk-crypto/src/olm/account.rs
 +++ b/crates/matrix-sdk-crypto/src/olm/account.rs
 @@ -2063,6 +2063,13 @@ impl Account {
              return Err(EventError::MissingCiphertext.into());
          }
          let (sender_key, message) = (content.sender_key, &content.message);
-+        // Section 1: nothing is accepted from a device that is not trusted; an
-+        // unknown one's first message is held until its devices are known.
++        // Section 1: nothing is accepted from a device that is not trusted; it
++        // is held until it is, spending nothing (unknown: in `hybrid_accept`).
 +        let device = store.get_device_from_curve_key(sender, sender_key).await?;
 +        let first = matches!(message, OlmMessage::PreKey(_));
 +        if !device.map_or(first, |d| crate::session_manager::hybrid::trusted_device(&d)) {
-+            return Err(OlmError::UnverifiedSenderDevice);
++            return Err(OlmError::HybridNotYet(sender.to_owned(), sender_key));
 +        }
          let message_hash = OlmMessageHash::new(sender_key, message);
          let (mut existing, mut wedged) = (None, false);
          if let Some(sessions) = store.get_sessions(&sender_key.to_base64()).await? {
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs b/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs
-index 84ab071..8e6ff3d 100644
+index 84ab071..d0cbc0f 100644
 --- a/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs
 +++ b/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs
 @@ -234,6 +234,10 @@ pub(crate) async fn collect_recipients_for_share_strategy(
@@ -94,6 +175,17 @@ index 84ab071..8e6ff3d 100644
  
                  if has_identity_verification_violation(
                      own_identity.as_ref(),
+@@ -1033,6 +1046,10 @@ fn withheld_code_for_device_with_owner_for_identity_based_strategy(
+     device_data: &DeviceData,
+     device_owner_identity: &UserIdentityData,
+ ) -> Option<WithheldCode> {
++    // With the hybrid set-up the local blacklist still excludes.
++    if cfg!(feature = "x-hybrid-olm") && device_data.is_blacklisted() {
++        return Some(WithheldCode::Blacklisted);
++    }
+     if device_data.is_cross_signed_by_owner(device_owner_identity) {
+         None
+     } else {
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
 index bba4384..9c29d30 100644
 --- a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs

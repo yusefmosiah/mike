@@ -9,27 +9,45 @@ session:
 
 - key backup: `enable_backup_v1` activates nothing (as for a key without
   a version), so nothing is backed up; `save_decryption_key` stores no
-  decryption key; a gossiped one is dropped instead of going to the
-  secret inbox, none is asked for, and none is ever exported as a secret;
+  decryption key; a gossiped or pushed (MSC4385) one is dropped instead
+  of going to the secret inbox, none is asked for, none is ever exported
+  as a secret, and the FFI binding's libolm migration drops a migrated one;
 - imports (`import_room_keys`, so file exports and backups) import
   nothing and report the keys as not imported; exports
   (`export_room_keys`, `export_room_keys_stream`) export nothing;
 - history (MSC4268): a built bundle carries no key, only "history not
   shared" notices; a received bundle is not imported;
 - forwarded room keys are refused: a forwarded key cannot show that its
-  key travelled only on hybrid Olm sessions;
+  key travelled only on hybrid Olm sessions; so are key requests, both
+  ways: none is sent for any room event, and none is answered;
 - secrets bundles (`export_secrets_bundle`, `import_secrets_bundle`) are
   refused with a store error.
 
 Each refusal is the outcome upstream gives when the facility has nothing
 to work with, or a typed error.
 ---
+ bindings/matrix-sdk-crypto-ffi/src/lib.rs     |  4 ++-
  crates/matrix-sdk-crypto/src/backups/mod.rs   |  8 ++++-
- .../src/gossiping/machine.rs                  |  8 +++++
+ .../src/gossiping/machine.rs                  | 20 ++++++++++++
  crates/matrix-sdk-crypto/src/machine/mod.rs   |  5 ++-
  crates/matrix-sdk-crypto/src/store/mod.rs     | 31 ++++++++++++++++++-
- 4 files changed, 49 insertions(+), 3 deletions(-)
+ 5 files changed, 64 insertions(+), 4 deletions(-)
 
+diff --git a/bindings/matrix-sdk-crypto-ffi/src/lib.rs b/bindings/matrix-sdk-crypto-ffi/src/lib.rs
+index 85f2e62..023ae0c 100644
+--- a/bindings/matrix-sdk-crypto-ffi/src/lib.rs
++++ b/bindings/matrix-sdk-crypto-ffi/src/lib.rs
+@@ -286,7 +286,9 @@ async fn migrate_data(
+     let backup_decryption_key = data
+         .backup_recovery_key
+         .map(|k| BackupDecryptionKey::from_base58(k.as_str()))
+-        .transpose()?;
++        .transpose()?
++        // No key backup with the hybrid set-up: its key is not kept.
++        .filter(|_| !cfg!(feature = "x-hybrid-olm"));
+ 
+     let cross_signing = PrivateCrossSigningIdentity::empty((*user_id).into());
+     cross_signing
 diff --git a/crates/matrix-sdk-crypto/src/backups/mod.rs b/crates/matrix-sdk-crypto/src/backups/mod.rs
 index d3b602e..9232fc0 100644
 --- a/crates/matrix-sdk-crypto/src/backups/mod.rs
@@ -57,10 +75,43 @@ index d3b602e..9232fc0 100644
              Changes { backup_decryption_key, backup_version: version, ..Default::default() };
          self.store.save_changes(changes).await
 diff --git a/crates/matrix-sdk-crypto/src/gossiping/machine.rs b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
-index 940e0da..a219cf1 100644
+index 940e0da..60cb390 100644
 --- a/crates/matrix-sdk-crypto/src/gossiping/machine.rs
 +++ b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
-@@ -1010,6 +1010,8 @@ impl GossipMachine {
+@@ -387,6 +387,10 @@ impl GossipMachine {
+             warn!(?sender, device_id = ?device.device_id(), "Received secret push from unverified device");
+             return Ok(());
+         }
++        // No key backup with the hybrid set-up: its key is not taken.
++        if cfg!(feature = "x-hybrid-olm") && event.content.name == SecretName::RecoveryKey {
++            return Ok(());
++        }
+         changes.secrets.push(event.content.clone().into());
+         Ok(())
+     }
+@@ -604,6 +608,10 @@ impl GossipMachine {
+     ) -> OlmResult<Option<Session>> {
+         use crate::types::events::room_key_request::{Action, RequestedKeyInfo};
+ 
++        // Never served with the hybrid set-up: no room key is forwarded.
++        if cfg!(feature = "x-hybrid-olm") {
++            return Ok(None);
++        }
+         if self.inner.room_key_forwarding_enabled.load(Ordering::SeqCst) {
+             match &event.content.action {
+                 Action::Request(info) => match info {
+@@ -840,6 +848,10 @@ impl GossipMachine {
+         room_id: &RoomId,
+         event: &EncryptedEvent,
+     ) -> Result<(Option<OutgoingRequest>, OutgoingRequest), MegolmError> {
++        // No room key is asked for with the hybrid set-up, in any room.
++        if cfg!(feature = "x-hybrid-olm") {
++            return Err(EventError::UnsupportedAlgorithm.into());
++        }
+         let secret_info =
+             event.room_key_info(room_id).ok_or(EventError::UnsupportedAlgorithm)?.into();
+ 
+@@ -1010,6 +1022,8 @@ impl GossipMachine {
                      );
                  }
              }
@@ -69,7 +120,7 @@ index 940e0da..a219cf1 100644
          } else {
              // We would need to fire out a request to figure out if this backup
              // decryption key is the one that is used for the current backup and
-@@ -1190,6 +1192,12 @@ impl GossipMachine {
+@@ -1190,6 +1204,12 @@ impl GossipMachine {
          sender_key: Curve25519PublicKey,
          event: &DecryptedForwardedRoomKeyEvent,
      ) -> Result<Option<InboundGroupSession>, CryptoStoreError> {
@@ -83,10 +134,10 @@ index 940e0da..a219cf1 100644
              ForwardedRoomKeyContent::MegolmV1AesSha2(_) => {
                  self.receive_supported_keys(sender_key, event).await
 diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
-index 9af270a..32bd957 100644
+index 7900d2d..14eb2af 100644
 --- a/crates/matrix-sdk-crypto/src/machine/mod.rs
 +++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
-@@ -2309,7 +2309,10 @@ impl OlmMachine {
+@@ -2318,7 +2318,10 @@ impl OlmMachine {
          let identity = self.inner.user_identity.lock().await;
          let mut secrets = identity.get_missing_secrets().await;
  

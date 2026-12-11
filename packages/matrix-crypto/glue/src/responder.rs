@@ -501,8 +501,8 @@ impl<T, F> Pass<T, F> {
     }
 }
 
-/// How long a first message waits for its sender's device (step 9.1), by
-/// the wall clock: a clock set back lengthens the wait (within the bounds),
+/// How long a held message waits for its sender's device (step 9.1) or for
+/// that device to be trusted (section 1), by the wall clock: a clock set back lengthens the wait (within the bounds),
 /// one set forward ends it at once.
 pub const HOLD_SECS: u64 = 60;
 /// The most first messages held for one user, and their most bytes. The
@@ -544,8 +544,11 @@ struct Entry<T> {
 }
 
 /// A machine's hybrid state in memory. First messages whose sender's
-/// device the store does not hold yet (step 9.1), until a device of the
-/// sender with the message's key is stored or [`HOLD_SECS`] passed: bounded
+/// device the store does not hold yet (step 9.1), and messages from a
+/// device the trust rule (section 1) refuses for now, until a device of the
+/// sender with the message's key is stored or [`HOLD_SECS`] passed (a
+/// message processed again and refused for trust again is held again from
+/// its first hold time, [`Held::settle`]): bounded
 /// by [`HOLD_PER_USER`], [`HOLD_PER_SERVER`] and [`HOLD_IN_ALL`], past which
 /// a message goes (reported undecryptable); changed only when a sync's
 /// write committed ([`Held::settle`]), so a pass that is processed again

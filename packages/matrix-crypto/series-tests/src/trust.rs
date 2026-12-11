@@ -109,8 +109,10 @@ async fn signed(machine: &OlmMachine, upload: Value, user: &UserId, device: &Dev
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use matrix_sdk_crypto::{
-        CollectStrategy, OlmError, SessionRecipientCollectionError, store::MemoryStore,
+        CollectStrategy, LocalTrust, OlmError, SessionRecipientCollectionError, store::MemoryStore,
     };
     use matrix_sdk_test::async_test;
     use ruma::{device_id, events::secret::request::SecretName};
@@ -118,9 +120,23 @@ mod tests {
 
     use super::*;
     use crate::{
-        hybrid_room::share_with,
-        responder::{Dev, alice_ids, claim, pair, reads, room_message, send, sync},
+        hybrid_room::{session_of, share_with},
+        responder::{
+            Dev, alice_ids, answer, bob_ids, claim, introduce, pair, reads, room_message, send,
+            sessions, sync,
+        },
     };
+
+    /// Bob's second device, signed by his identity, which Alice knows only
+    /// unsigned (her key query ran before the signature).
+    async fn second_device_unsigned_for(alice: &Dev, bob: &Dev) -> Dev {
+        let bob2 = bob.own((bob_ids().0, device_id!("BOB2")), MemoryStore::new()).await;
+        crate::responder::learn(&bob2.machine, alice).await;
+        let keys = &bob2.upload["device_keys"];
+        let unsigned = json!({ "device_keys": { bob_ids().0: { "BOB2": keys } } });
+        learn(&alice.machine, &merge(&[&bob.answer, &unsigned])).await;
+        bob2
+    }
 
     /// Whether `from` can send `to` a to-device event.
     async fn sends(from: &Dev, to: &Dev) -> bool {
@@ -177,9 +193,11 @@ mod tests {
         changed_identity(refused, bob.ids.0);
         assert!(!sends(&alice, &bob).await, "no to-device either");
         let from_bob = send(&bob, &alice, "org.example.ping", json!({})).await;
-        assert_eq!(sync(&alice.machine, &[from_bob]).await, ["utd"]);
+        assert!(sync(&alice.machine, &[from_bob]).await.is_empty(), "held");
+        assert!(sync(&alice.machine, &[]).await.is_empty(), "while unacknowledged");
 
         other.pin_current_master_key().await.unwrap();
+        assert_eq!(sync(&alice.machine, &[]).await, ["org.example.ping"], "then taken");
         assert!(sends(&alice, &bob).await);
         assert!(hears(&alice, &bob, "acknowledged").await);
         let from_bob = send(&bob, &alice, "org.example.ping", json!({})).await;
@@ -213,6 +231,14 @@ mod tests {
             alice.machine.share_room_key(crate::responder::room(), [bob.ids.0].into_iter(), settings).await;
         changed_identity(refused, bob.ids.0);
         assert!(!sends(&alice, &bob).await);
+        // Pinning the new identity is not enough while the verification
+        // stands (`was_previously_verified`).
+        other.pin_current_master_key().await.unwrap();
+        assert!(!other.identity_needs_user_approval() && other.has_verification_violation());
+        assert!(!sends(&alice, &bob).await, "not after a pin alone");
+        claim(&bob, &alice, (false, false), 0).await;
+        let from_bob = send(&bob, &alice, "org.example.ping", json!({})).await;
+        assert!(sync(&alice.machine, &[from_bob]).await.is_empty(), "nor heard");
 
         other.withdraw_verification().await.unwrap();
         assert!(sends(&alice, &bob).await);
@@ -237,14 +263,15 @@ mod tests {
         assert!(missing.unwrap().is_none(), "no claim before it verified our identity");
         assert!(!sends(&second, &first).await, "nothing sent either");
         let from_first = send(&first, &second, "org.example.ping", json!({})).await;
-        assert_eq!(sync(&second.machine, &[from_first]).await, ["utd"]);
+        assert!(sync(&second.machine, &[from_first]).await.is_empty(), "held");
 
         let identity = second.machine.get_identity(alice_ids().0, None).await.unwrap().unwrap();
         identity.own().unwrap().verify().await.unwrap();
         claim(&second, &first, (false, false), 0).await;
         assert!(sends(&second, &first).await);
         let from_first = send(&first, &second, "org.example.pong", json!({})).await;
-        assert_eq!(sync(&second.machine, &[from_first]).await, ["org.example.pong"]);
+        let got = sync(&second.machine, &[from_first]).await;
+        assert_eq!(got, ["org.example.ping", "org.example.pong"], "the held one first");
     }
 
     /// An own device our identity does not sign: no claim, no room key
@@ -287,5 +314,126 @@ mod tests {
             _ => false,
         });
         assert!(!to_stray, "no secret, and no claim to send one");
+    }
+
+    /// P1: Bob's identity changes and, before Alice acknowledges it, Bob (who
+    /// sees nothing wrong) sends her a room key and a message. The key is
+    /// held, not lost: taken once she acknowledges, so the message and Bob's
+    /// later ones on that session are readable.
+    #[async_test]
+    async fn test_a_room_key_sent_during_an_unacknowledged_change_is_taken_once_acknowledged() {
+        let (alice, bob) = pair(MemoryStore::new(), (false, false), 0).await;
+        claim(&bob, &alice, (false, false), 0).await;
+        learn(&alice.machine, &cross_sign(&bob.machine).await).await;
+        let shared = share_with(&bob, &[alice.ids.0]).await;
+        let key = shared.keys[alice.ids.1].clone();
+        assert!(sync(&alice.machine, &[key]).await.is_empty(), "held");
+        let m1 = room_message(&bob, "m1").await;
+        assert!(!reads(&alice.machine, &m1, "m1").await);
+        assert!(sync(&alice.machine, &[]).await.is_empty(), "while unacknowledged");
+
+        let identity = alice.machine.get_identity(bob.ids.0, None).await.unwrap().unwrap();
+        identity.other().unwrap().pin_current_master_key().await.unwrap();
+        assert_eq!(sync(&alice.machine, &[]).await, ["m.room_key"]);
+        assert!(reads(&alice.machine, &m1, "m1").await);
+        assert!(reads(&alice.machine, &room_message(&bob, "m2").await, "m2").await);
+    }
+
+    /// P7: Bob's new device is signed by his identity, but Alice still holds
+    /// it unsigned when its room key arrives. Held, her store asked for
+    /// Bob's devices, and taken once the signature is known.
+    #[async_test]
+    async fn test_a_new_devices_room_key_waits_for_its_signature() {
+        let alice = Dev::new(alice_ids()).await;
+        let bob = Dev::new(bob_ids()).await;
+        introduce(&alice, &bob).await;
+        let bob2 = second_device_unsigned_for(&alice, &bob).await;
+        claim(&bob2, &alice, (false, false), 0).await;
+        let shared = share_with(&bob2, &[alice.ids.0]).await;
+        let key = shared.keys[alice.ids.1].clone();
+        assert!(sync(&alice.machine, &[key]).await.is_empty(), "held");
+        let queries = alice.machine.outgoing_requests().await.unwrap();
+        let asked = queries.iter().any(|r| match r.request() {
+            matrix_sdk_crypto::types::requests::AnyOutgoingRequest::KeysQuery(q) => {
+                q.device_keys.contains_key(bob.ids.0)
+            }
+            _ => false,
+        });
+        assert!(asked, "Bob's devices are asked for");
+
+        learn(&alice.machine, &bob2.answer).await;
+        assert_eq!(sync(&alice.machine, &[]).await, ["m.room_key"]);
+        assert!(reads(&alice.machine, &room_message(&bob2, "hi").await, "hi").await);
+        assert!(reads(&alice.machine, &room_message(&bob2, "later").await, "later").await);
+    }
+
+    /// The sending side: a device withheld from for want of trust gets the
+    /// room key once it is trusted, from where the session stands (upstream's
+    /// sharing), so the room is readable from then on.
+    #[async_test]
+    async fn test_a_device_trusted_later_gets_the_room_key_from_where_it_stands() {
+        let (alice, bob) = pair(MemoryStore::new(), (false, false), 0).await;
+        let bob2 = second_device_unsigned_for(&alice, &bob).await;
+        let shared = share_with(&alice, &[bob.ids.0]).await;
+        assert_eq!(shared.keys.keys().collect::<Vec<_>>(), [bob.ids.1]);
+        assert_eq!(shared.withheld[bob2.ids.1]["code"], "m.unverified");
+        sync(&bob.machine, &[shared.keys[bob.ids.1].clone()]).await;
+        let before = room_message(&alice, "before").await;
+
+        learn(&alice.machine, &bob2.answer).await;
+        claim(&alice, &bob2, (false, false), 0).await;
+        let shared = share_with(&alice, &[bob.ids.0]).await;
+        assert_eq!(shared.keys.keys().collect::<Vec<_>>(), [bob2.ids.1]);
+        let key = shared.keys[bob2.ids.1].clone();
+        assert_eq!(sync(&bob2.machine, &[key]).await, ["m.room_key"]);
+        let after = room_message(&alice, "after").await;
+        assert_eq!(session_of(&after), session_of(&before), "no rotation needed");
+        assert!(reads(&bob2.machine, &after, "after").await);
+        assert!(!reads(&bob2.machine, &before, "before").await);
+        assert!(reads(&bob.machine, &after, "after").await);
+    }
+
+    /// A claim answered after its device stopped being trusted makes no
+    /// session: the check at session creation, behind the claim's own.
+    #[async_test]
+    async fn test_a_claim_answered_after_trust_is_lost_makes_no_session() {
+        let store = Arc::new(MemoryStore::new());
+        let alice = Dev::on(alice_ids(), store.clone()).await;
+        let bob = Dev::new(bob_ids()).await;
+        introduce(&alice, &bob).await;
+        let missing = || alice.machine.get_missing_sessions([bob.ids.0].into_iter());
+        answer(&alice, &bob, missing().await.unwrap().unwrap(), (false, false), 0).await;
+        let second_claim = missing().await.unwrap().unwrap();
+        // Bob's identity changes before the second claim's answer.
+        learn(&alice.machine, &cross_sign(&bob.machine).await).await;
+        answer(&alice, &bob, second_claim, (false, false), 0).await;
+        assert_eq!(sessions(&*store, &bob).await, 0, "no session");
+        assert!(missing().await.unwrap().is_none(), "nor a claim while unacknowledged");
+
+        let identity = alice.machine.get_identity(bob.ids.0, None).await.unwrap().unwrap();
+        identity.other().unwrap().pin_current_master_key().await.unwrap();
+        claim(&alice, &bob, (false, false), 1).await;
+        assert_eq!(sessions(&*store, &bob).await, 1);
+    }
+
+    /// The local blacklist is still honoured with sharing forced to the
+    /// identity-based strategy: a blacklisted device gets no room key, though
+    /// its owner's identity signs it, and the session rotates away from it.
+    #[async_test]
+    async fn test_a_blacklisted_device_gets_no_room_key() {
+        let (alice, bob) = pair(MemoryStore::new(), (false, false), 0).await;
+        let shared = share_with(&alice, &[bob.ids.0]).await;
+        sync(&bob.machine, &[shared.keys[bob.ids.1].clone()]).await;
+        let before = room_message(&alice, "before").await;
+        assert!(reads(&bob.machine, &before, "before").await);
+
+        let device = alice.machine.get_device(bob.ids.0, bob.ids.1, None).await.unwrap().unwrap();
+        device.set_local_trust(LocalTrust::BlackListed).await.unwrap();
+        let shared = share_with(&alice, &[bob.ids.0]).await;
+        assert!(shared.keys.is_empty());
+        assert_eq!(shared.withheld[bob.ids.1]["code"], "m.blacklisted");
+        let after = room_message(&alice, "after").await;
+        assert_ne!(session_of(&after), session_of(&before), "rotated");
+        assert!(!reads(&bob.machine, &after, "after").await);
     }
 }

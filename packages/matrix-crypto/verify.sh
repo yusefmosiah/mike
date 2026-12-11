@@ -211,82 +211,47 @@ ignored_with_feature=(
 # ("name | cause": after whitespace is collapsed, the test's output must
 # contain the cause), grouped by the refusal or rule that makes them fail, and
 # each group names the series tests that check the rule itself. Upstream's
-# test helpers set up hybrid sessions with the feature on, but do not
-# cross-sign the devices they create, so every test that sends to-device
-# messages or shares a room key between two helper machines meets the trust
-# gate first. Each must fail, and for its pinned cause: one that passes, or
-# fails for another reason, fails the check.
+# test helpers set up hybrid sessions with the feature on, and the one that
+# stores two users' devices in each other's machine cross-signs them; tests
+# that make their machines otherwise meet the trust gate first. Each must
+# fail, and for its pinned cause: one that passes, or fails for another
+# reason, fails the check.
 failing_with_feature=(
-	# trust (48): SPEC 1: the tests' devices are not cross-signed by a verified (own) or unviolated (other) identity, so no session is used or made with them, nothing is sent to them, and an own-identity room share stops at CrossSigningNotSetup. Series tests trust::tests::*, hybrid_room::test_a_device_not_signed_by_its_owner_gets_nothing_and_is_not_heard.
+	# trust (13): SPEC 1: these tests make their machines without the shared helper that cross-signs two users (two devices of one user, other helpers, fixtures), so their devices are not signed by a verified (own) or unviolated (other) identity: no session is used or made with them, nothing is sent to them, and an own-identity room share stops at CrossSigningNotSetup. Series tests trust::*.
 	'gossiping::machine::tests::test_secret_broadcasting | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_backup_imported_session_stays_legacy_after_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_decryption_trust_requirement | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_decryption_trust_with_identity_change | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_decryption_verification_state | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_cross_signed | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::interactive_verification::test_interactive_verification | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::interactive_verification::test_interactive_verification_started_from_request | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_receive_megolm_session_from_known_device | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_receive_megolm_session_from_unknown_device | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_receive_megolm_session_with_bad_device_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_update_device_info_senderdata_on_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_update_unknown_device_senderdata_on_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::olm_encryption::test_decrypt_to_device_message_with_unsigned_sender_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::olm_encryption::test_getting_most_recent_session | called `Option::unwrap()` on a `None` value'
-	'machine::tests::olm_encryption::test_olm_encryption | We should be able to encrypt a dummy event.: MissingSession'
-	'machine::tests::olm_encryption::test_olm_encryption_with_fallback_key | We should be able to encrypt a dummy event.: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device | Should have encrypted the content: MissingSession'
 	'machine::tests::send_encrypted_to_device::test_excluding_insecure_does_not_prevent_key_events_being_processed | Should have encrypted the content: MissingSession'
 	'machine::tests::send_encrypted_to_device::test_excluding_insecure_means_custom_to_device_events_from_unverified_devices_are_utd | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_processed_to_device_variants | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_encrypted_to_device | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_unverified_identity | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verification_violation | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_identity | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_locally | Should have encrypted the content: MissingSession'
-	'machine::tests::test_importing_private_cross_signing_keys_verifies_the_public_identity | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_megolm_decryption_keeps_the_sticky_marker | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_megolm_encryption | called `Result::unwrap()` on an `Err` value: MissingSession'
 	'machine::tests::test_missing_sessions_calculation | called `Option::unwrap()` on a `None` value'
-	'machine::tests::test_room_key_over_megolm | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_room_key_sharing | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(CrossSigningNotSetup)'
-	'machine::tests::test_room_key_with_fake_identity_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_session_encryption_info_can_be_fetched | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(CrossSigningNotSetup)'
-	'machine::tests::test_to_device_messages_from_dehydrated_devices_are_ignored | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(CrossSigningNotSetup)'
-	'machine::tests::test_unsigned_decryption | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_withheld_unverified | called `Result::unwrap()` on an `Err` value: MissingSession'
 	'session_manager::group_sessions::tests::test_changing_encryption_settings | called `Option::unwrap()` on a `None` value'
 	'session_manager::group_sessions::tests::test_key_recipient_collecting | called `Option::unwrap()` on a `None` value'
 	'session_manager::group_sessions::tests::test_no_olm_sent_once | called `Option::unwrap()` on a `None` value'
 	'session_manager::group_sessions::tests::test_no_olm_withheld_only_sent_once | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(CrossSigningNotSetup)'
 	'session_manager::group_sessions::tests::test_ratcheted_sharing | called `Option::unwrap()` on a `None` value'
-	'session_manager::group_sessions::tests::test_resend_session_after_unwedging | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(CrossSigningNotSetup)'
-	'session_manager::group_sessions::tests::test_room_key_bundle_sharing | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'session_manager::group_sessions::tests::test_resend_session_after_unwedging | assertion `left == right` failed left: 1 right: 0'
 	'session_manager::group_sessions::tests::test_sharing | called `Option::unwrap()` on a `None` value'
 	'session_manager::group_sessions::tests::test_sharing_withheld_only_trusted | called `Option::unwrap()` on a `None` value'
 	'store::crypto_store_wrapper::test::test_cache_cleared_after_device_update | called `Result::unwrap()` on an `Err` value: MissingSession'
-	# strategy (12): SPEC 1: identity-based sharing is forced whatever strategy the test asks for, and a pin violation stops the share (VerifiedUserChangedIdentity) until acknowledged. Series tests trust::tests::*, hybrid_room::test_a_device_not_signed_by_its_owner_gets_nothing_and_is_not_heard.
+	# strategy (11): SPEC 1: identity-based sharing is forced whatever strategy the test asks for, and a pin violation stops the share (VerifiedUserChangedIdentity) until acknowledged. Series tests trust::*.
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_all_devices_strategy_should_not_share_with_dehydrated_device_of_verification_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_all_devices_strategy_should_share_with_verified_device_of_pin_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_error_on_verification_problem_strategy_should_share_with_verified_device_of_pin_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_identity_based_strategy_should_share_with_verified_device_of_pin_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
 	'session_manager::group_sessions::share_strategy::tests::test_error_on_unsigned_of_verified_owner_is_us | value: `Ok(CollectRecipientsResult { should_rotate: false, devices: {"@alice:localhost": [DeviceData {'
-	'session_manager::group_sessions::share_strategy::tests::test_error_on_unsigned_of_verified_resolve_by_blacklisting | assertion `left == right` failed left: [("XCYNVRMTER", "m.unverified")] right: [("XCYNVRMTER",'
 	'session_manager::group_sessions::share_strategy::tests::test_error_on_unsigned_of_verified_resolve_by_whitelisting | assertion `left == right` failed left: 2 right: 1'
 	'session_manager::group_sessions::share_strategy::tests::test_error_on_unsigned_of_verified_users | value: `Ok(CollectRecipientsResult { should_rotate: false, devices: {"@bob:localhost": [DeviceData { user_id:'
 	'session_manager::group_sessions::share_strategy::tests::test_own_verified_identity_changed | value: `Err(SessionRecipientCollectionError(SendingFromUnverifiedDevice))`'
 	'session_manager::group_sessions::share_strategy::tests::test_share_with_only_trusted_strategy | assertion failed: good_devices_shared.unwrap().is_empty()'
 	'session_manager::group_sessions::share_strategy::tests::test_share_with_per_device_strategy_to_all | assertion `left == right` failed left: 1 right: 2'
 	'session_manager::group_sessions::share_strategy::tests::test_should_not_error_on_unsigned_of_signed_but_unverified | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(SendingFromUnverifiedDevice)'
-	# backup (6): SPEC 12: no key backup; its key is neither kept, gossiped nor requested. Series tests refusals::test_a_backup_is_never_enabled_and_its_key_never_kept, refusals::test_the_backup_key_is_never_asked_of_our_other_devices.
+	# backup (7): SPEC 12: no key backup; its key is neither kept, gossiped nor requested. Series tests refusals::*backup*.
 	'backups::tests::test_import_backed_up_room_keys | assertion failed pattern: `Some(session)` value: `None`'
 	'backups::tests::test_memory_store_backups | Created a backup request successfully'
 	'gossiping::machine::tests::test_secret_share_cycle | assertion failed: !alice_machine.inner.outgoing_requests.read().is_empty()'
+	'machine::tests::decryption_verification_state::test_backup_imported_session_stays_legacy_after_keys_query | Decryption did not succeed with CrossSignedOrLegacy'
 	'machine::tests::test_fix_incorrect_usage_of_backup_key_causing_decryption_errors | called `Option::unwrap()` on a `None` value'
-	'machine::tests::test_request_missing_secrets | assertion `left == right` failed left: 3 right: 4'
+	'machine::tests::test_request_missing_secrets | assertion failed: should_query_secrets'
 	'machine::tests::test_request_missing_secrets_cross_signed | assertion failed: should_query_secrets'
-	# export (8): SPEC 12 (decision): room keys and secrets bundles are neither exported nor imported; an export of a hybrid session has no classical form. Series tests refusals::test_room_keys_are_neither_exported_nor_imported, refusals::test_no_secrets_bundle_is_exported_or_imported.
+	# export (8): SPEC 12 (decision): room keys and secrets bundles are neither exported nor imported; an export of a hybrid session has no classical form. Series tests refusals::*export*/*import*.
 	'file_encryption::key_export::tests::test_importing_better_session | assertion `left == right` failed left: RoomKeyImportResult { imported_count: 0, total_count: 1, keys: {} }'
 	'file_encryption::key_export::tests::test_session_encrypt | assertion failed: !export.is_empty()'
 	'olm::tests::test_group_session_export | called `Result::unwrap()` on an `Err` value: Algorithm("x.megolm.v1.aes-sha2.olm-mlkem768")'
@@ -295,30 +260,43 @@ failing_with_feature=(
 	'store::tests::test_export_room_keys_stream_can_provide_all_keys | assertion `left == right` failed left: 0 right: 2'
 	'store::tests::test_export_secrets_bundle | We should be able to export the secrets bundle, now that we have the cross-signing keys: Store(Backend(Custom'
 	'store::tests::test_import_room_keys_notifies_stream | We should have received an update of room key infos'
-	# history (1): SPEC 12: no history bundles (MSC4268); every session is withheld as history not shared. Series test refusals::test_no_history_bundle_is_built_or_taken.
+	# history (1): SPEC 12: no history bundles (MSC4268); every session is withheld as history not shared. Series tests refusals::*history*.
 	'store::tests::test_receive_room_key_bundle | assertion `left == right` failed left: 0 right: 1'
-	# requests (1): SPEC 12 (decision): no room key requests and no forwarded room keys. Series test responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices.
+	# requests (1): SPEC 12 (decision): no room key requests, sent or answered, and no forwarded room keys. Series test responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices.
 	'gossiping::machine::tests::test_re_request_keys | called `Result::unwrap()` on an `Err` value: EventError(UnsupportedAlgorithm)'
-	# stock (1): SPEC 12: classical Olm sessions and stock Megolm rooms are refused. Series tests classical::*, room::hybrid::*, hybrid_room::*.
+	# stock (1): SPEC 12: classical Olm sessions and stock Megolm rooms are refused. Series tests classical::*, room::*.
 	'olm::session::tests::test_encryption_and_decryption | called `Result::unwrap()` on an `Err` value: EventError(UnsupportedAlgorithm)'
+	# signed (5): SPEC 1: the shared helper cross-signs its two users, so a test that expects their devices unsigned, or signs them itself later, finds them signed already. Series tests trust::*.
+	'machine::tests::decryption_verification_state::test_decryption_trust_requirement | Decryption succeeded with CrossSignedOrLegacy'
+	'machine::tests::decryption_verification_state::test_decryption_verification_state | assertion `left == right` failed left: Unverified(UnsignedDevice) right: Unverified(UnverifiedIdentity)'
+	'machine::tests::megolm_sender_data::test_update_device_info_senderdata_on_keys_query | We should have received an update of room key infos'
+	'machine::tests::send_encrypted_to_device::test_send_encrypted_to_device | assertion `left matches right` failed left: Unverified(UnverifiedIdentity) right:'
+	'machine::tests::test_session_encryption_info_can_be_fetched | assertion `left == right` failed left: Unverified(UnverifiedIdentity) right: Unverified(UnsignedDevice)'
+	# write (1): SPEC 9.1: a hybrid first message's room key is saved in the write that accepts it, so a test that saves it again sees a second update. Series tests responder::*.
+	'machine::tests::test_megolm_encryption | Session stream unexpectedly returned update: Some(Ok([RoomKeyInfo { algorithm:'
+	# name (2): Ruma's own event types do not know the hybrid room algorithm's name, so a test that reads a room event or withheld notice as stock content fails.
+	'machine::tests::test_unsigned_decryption | assertion `left matches right` failed left: Err(Error("unknown variant `x.megolm.v1.aes-sha2.olm-mlkem768`,'
+	'machine::tests::test_withheld_unverified | Deserialize should work: Error("missing field `code`", line: 1, column: 3507)'
 	# snapshot (3): The hybrid room algorithm is the default and is recorded on inbound sessions, which changes these snapshots.
 	$'olm::group_sessions::inbound::tests::test_pickle_snapshot | snapshot assertion for \'InboundGroupSession__test_pickle_snapshot__regression\' failed in line 993'
-	$'session_manager::group_sessions::share_strategy::tests::test_serialize_device_based_strategy | snapshot assertion for \'serialize_device_based_strategy\' failed in line 1287'
+	$'session_manager::group_sessions::share_strategy::tests::test_serialize_device_based_strategy | snapshot assertion for \'serialize_device_based_strategy\' failed in line 1291'
 	$'store::tests::test_build_room_key_bundle | snapshot assertion for \'build_room_key_bundle\' failed in line 2498'
-	# held (1): SPEC 9.1: a first message from a device the store does not know is held, not decrypted. Series test responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys.
-	$'machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown | Holding a hybrid first message until the sender\'s device is known'
+	# held (3): SPEC 9.1 and 1: a message from a device the store does not know, or does not trust, is held, not decrypted. Series tests responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys, trust::tests::test_a_new_devices_room_key_waits_for_its_signature.
+	$'machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device | Holding a hybrid message until the sender\'s device is known and trusted'
+	$'machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown | Holding a hybrid message until the sender\'s device is known and trusted'
+	$'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verification_violation | Holding a hybrid message until the sender\'s device is known and trusted'
 )
 # The same with the bindings' feature set: these as well.
 failing_with_feature_bindings=(
-	# trust (4): SPEC 1: the tests' devices are not cross-signed by a verified (own) or unviolated (other) identity, so no session is used or made with them, nothing is sent to them, and an own-identity room share stops at CrossSigningNotSetup. Series tests trust::tests::*, hybrid_room::test_a_device_not_signed_by_its_owner_gets_nothing_and_is_not_heard.
+	# trust (3): SPEC 1: these tests make their machines without the shared helper that cross-signs two users (two devices of one user, other helpers, fixtures), so their devices are not signed by a verified (own) or unviolated (other) identity: no session is used or made with them, nothing is sent to them, and an own-identity room share stops at CrossSigningNotSetup. Series tests trust::*.
 	'gossiping::machine::tests::test_secret_push_receive | called `Result::unwrap()` on an `Err` value: MissingSession'
 	'gossiping::machine::tests::test_secret_push_receive_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
 	'gossiping::machine::tests::test_secret_pushing | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_query_ratcheted_key | called `Result::unwrap()` on an `Err` value: MissingSession'
-	# requests (2): SPEC 12 (decision): no room key requests and no forwarded room keys. Series test responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices.
+	# requests (3): SPEC 12 (decision): no room key requests, sent or answered, and no forwarded room keys. Series test responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices.
 	'gossiping::machine::tests::test_create_key_request | assertion failed: !machine.outgoing_to_device_requests().await.unwrap().is_empty()'
 	'gossiping::machine::tests::test_receive_forwarded_key | index out of bounds: the len is 0 but the index is 0'
-	# stock (3): SPEC 12: classical Olm sessions and stock Megolm rooms are refused. Series tests classical::*, room::hybrid::*, hybrid_room::*.
+	'machine::tests::test_query_ratcheted_key | assertion `left == right` failed left: 1 right: 0'
+	# stock (3): SPEC 12: classical Olm sessions and stock Megolm rooms are refused. Series tests classical::*, room::*.
 	'gossiping::machine::tests::test_key_share_cycle_megolm_v1 | called `Result::unwrap()` on an `Err` value: Algorithm("m.megolm.v1.aes-sha2")'
 	'gossiping::machine::tests::test_key_share_cycle_without_session | called `Result::unwrap()` on an `Err` value: Algorithm("m.megolm.v1.aes-sha2")'
 	'gossiping::machine::tests::test_reject_forward_from_another_user | called `Result::unwrap()` on an `Err` value: Algorithm("m.megolm.v1.aes-sha2")'
@@ -351,6 +329,7 @@ series_tests_on=(
 	dehydration::test_rehydrating_is_refused_before_the_data_is_read
 	hybrid_room::test_a_device_joining_later_gets_the_key_and_one_leaving_rotates_it
 	hybrid_room::test_a_device_not_signed_by_its_owner_gets_nothing_and_is_not_heard
+	hybrid_room::test_a_new_device_of_a_member_gets_the_key_from_where_it_stands
 	hybrid_room::test_a_stock_labelled_event_never_decrypts_even_with_its_hybrid_room_key
 	hybrid_room::test_two_machines_talk_in_a_hybrid_room_in_all_four_flag_combinations
 	initiator::test_a_classical_only_device_gets_no_claim_of_either_kind
@@ -399,6 +378,7 @@ series_tests_on=(
 	prekeys::test_the_prekeys_survive_save_and_load_on_the_memory_store
 	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
 	refusals::test_a_backup_is_never_enabled_and_its_key_never_kept
+	refusals::test_a_pushed_backup_key_is_dropped
 	refusals::test_no_history_bundle_is_built_or_taken
 	refusals::test_no_secrets_bundle_is_exported_or_imported
 	refusals::test_room_keys_are_neither_exported_nor_imported
@@ -443,7 +423,12 @@ series_tests_on=(
 	to_device::hybrid::test_content_with_a_malformed_x_kem_is_refused
 	to_device::hybrid::test_normal_content_round_trips_against_the_session_crate
 	to_device::hybrid::test_pre_key_content_round_trips_against_the_session_crate
+	trust::tests::test_a_blacklisted_device_gets_no_room_key
 	trust::tests::test_a_changed_identity_blocks_both_ways_until_it_is_pinned
+	trust::tests::test_a_claim_answered_after_trust_is_lost_makes_no_session
+	trust::tests::test_a_device_trusted_later_gets_the_room_key_from_where_it_stands
+	trust::tests::test_a_new_devices_room_key_waits_for_its_signature
+	trust::tests::test_a_room_key_sent_during_an_unacknowledged_change_is_taken_once_acknowledged
 	trust::tests::test_a_verified_identity_that_changes_blocks_until_withdrawn
 	trust::tests::test_an_own_device_our_identity_does_not_sign_gets_nothing
 	trust::tests::test_own_devices_need_our_verified_identity

@@ -5,6 +5,7 @@
 
 use std::{collections::BTreeMap, iter};
 
+use matrix_sdk_common::deserialized_responses::{UnableToDecryptReason, WithheldCode};
 use matrix_sdk_crypto::{
     EncryptionSettings, RoomEventDecryptionResult, store::MemoryStore,
     types::events::room::encrypted::EncryptedEvent, types::requests::ToDeviceRequest,
@@ -63,7 +64,7 @@ pub(crate) async fn share_with(from: &Dev, users: &[&UserId]) -> Shared {
 }
 
 /// The session id a room event names.
-fn session_of(message: &Raw<EncryptedEvent>) -> String {
+pub(crate) fn session_of(message: &Raw<EncryptedEvent>) -> String {
     let event: Value = message.deserialize_as_unchecked().unwrap();
     event["content"]["session_id"].as_str().unwrap().to_owned()
 }
@@ -185,12 +186,51 @@ async fn test_a_device_not_signed_by_its_owner_gets_nothing_and_is_not_heard() {
     let notice = &shared.withheld[dave.ids.1];
     assert_eq!(notice["code"], "m.unverified");
     assert_eq!(notice["algorithm"], pqolm::ROOM_ALGORITHM);
-    assert!(!reads(&dave.machine, &room_message(&alice, "x").await, "x").await);
+    // Dave reads the notice: his undecryptable event says why.
+    let notice = json!({ "sender": alice.ids.0, "type": "m.room_key.withheld", "content": notice });
+    sync(&dave.machine, &[notice]).await;
+    let message = room_message(&alice, "x").await;
+    assert!(!reads(&dave.machine, &message, "x").await);
+    let result = dave.machine.try_decrypt_room_event(&message, room(), &untrusted()).await;
+    let RoomEventDecryptionResult::UnableToDecrypt(info) = result.unwrap() else {
+        panic!("decrypted")
+    };
+    let unverified = Some(WithheldCode::Unverified);
+    assert!(
+        matches!(info.reason, UnableToDecryptReason::MissingMegolmSession { ref withheld_code } if *withheld_code == unverified),
+        "{info:?}"
+    );
 
-    // What Dave sends is refused: he trusts Alice, she does not trust him.
+    // What Dave sends is held, not taken: he trusts Alice, she does not
+    // trust him (it goes, undecryptable, after the hold's 60 seconds).
     claim(&dave, &alice, (false, false), 1).await;
     let shared = share_with(&dave, &[alice.ids.0]).await;
     let key = shared.keys[alice.ids.1].clone();
-    assert!(sync(&alice.machine, &[key]).await.contains(&"utd".to_owned()));
+    assert!(sync(&alice.machine, &[key]).await.is_empty(), "held");
+    assert!(sync(&alice.machine, &[]).await.is_empty(), "while untrusted");
     assert!(!reads(&alice.machine, &room_message(&dave, "y").await, "y").await);
+}
+
+#[async_test]
+async fn test_a_new_device_of_a_member_gets_the_key_from_where_it_stands() {
+    let (alice, bob) = pair(MemoryStore::new(), (false, false), 0).await;
+    let shared = share_with(&alice, &[bob.ids.0]).await;
+    sync(&bob.machine, &[shared.keys[bob.ids.1].clone()]).await;
+    let before = room_message(&alice, "before").await;
+
+    // Bob's second device, signed by his identity: the same session reaches
+    // it, from where it stands.
+    let bob2 = bob.own((bob.ids.0, ruma::device_id!("BOB2")), MemoryStore::new()).await;
+    learn(&bob2.machine, &alice).await;
+    crate::trust::learn(&alice.machine, &bob2.answer).await;
+    claim(&alice, &bob2, (true, true), 0).await;
+    let shared = share_with(&alice, &[bob.ids.0]).await;
+    assert_eq!(shared.keys.keys().collect::<Vec<_>>(), [bob2.ids.1], "Bob's first has it");
+    let key = shared.keys[bob2.ids.1].clone();
+    assert_eq!(sync(&bob2.machine, &[key]).await, ["m.room_key"]);
+    let during = room_message(&alice, "during").await;
+    assert_eq!(session_of(&during), session_of(&before), "a new device does not rotate");
+    assert!(reads(&bob2.machine, &during, "during").await);
+    assert!(reads(&bob.machine, &during, "during").await);
+    assert!(!reads(&bob2.machine, &before, "before").await, "nothing from before it came");
 }

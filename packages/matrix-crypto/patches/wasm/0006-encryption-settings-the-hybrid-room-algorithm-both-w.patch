@@ -1,0 +1,51 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] encryption settings: the hybrid room algorithm both ways
+
+With x-hybrid-olm the crypto crate's default room algorithm is the hybrid
+one, which this binding's `EncryptionAlgorithm` has no variant for: the
+default `EncryptionSettings` read it as `Unknown`, and passing them to
+`shareRoomKey` reached `unreachable!` and aborted.
+
+In a feature-on build, where Megolm v1 is only ever the hybrid room
+algorithm's inside, `MegolmV1AesSha2` stands for the hybrid room algorithm
+both ways, and `Unknown` maps to the stock algorithm, which sharing
+refuses with an error. No algorithm value reaches `unreachable!`. Without
+the feature nothing changes.
+---
+ src/encryption.rs | 13 +++++++++++++
+ 1 file changed, 13 insertions(+)
+
+diff --git a/src/encryption.rs b/src/encryption.rs
+index 625f24e..4486446 100644
+--- a/src/encryption.rs
++++ b/src/encryption.rs
+@@ -103,6 +103,13 @@ impl From<EncryptionAlgorithm> for matrix_sdk_crypto::types::EventEncryptionAlgo
+     fn from(value: EncryptionAlgorithm) -> Self {
+         use EncryptionAlgorithm::*;
+ 
++        // A hybrid-only build: Megolm v1 is the hybrid room algorithm (`Unknown`, a stock one).
++        #[cfg(feature = "x-hybrid-olm")]
++        match value {
++            MegolmV1AesSha2 => return matrix_sdk_crypto::hybrid_olm_glue::ROOM_ALGORITHM.into(),
++            Unknown => return Self::MegolmV1AesSha2,
++            OlmV1Curve25519AesSha2 => (),
++        }
+         match value {
+             OlmV1Curve25519AesSha2 => Self::OlmV1Curve25519AesSha2,
+             MegolmV1AesSha2 => Self::MegolmV1AesSha2,
+@@ -117,7 +124,13 @@ impl From<matrix_sdk_crypto::types::EventEncryptionAlgorithm> for EncryptionAlgo
+ 
+         match value {
+             OlmV1Curve25519AesSha2 => Self::OlmV1Curve25519AesSha2,
++            #[cfg(not(feature = "x-hybrid-olm"))]
+             MegolmV1AesSha2 => Self::MegolmV1AesSha2,
++            // A hybrid-only build: only the hybrid room algorithm is Megolm v1.
++            #[cfg(feature = "x-hybrid-olm")]
++            ref a if a.as_str() == matrix_sdk_crypto::hybrid_olm_glue::ROOM_ALGORITHM => {
++                Self::MegolmV1AesSha2
++            }
+             _ => Self::Unknown,
+         }
+     }

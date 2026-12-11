@@ -211,10 +211,10 @@ pub(crate) async fn introduce(a: &Dev, b: &Dev) {
 /// `alice`'s session with `bob`, from `bob`'s uploaded keys of the
 /// combination (`n` picks the one-time keys), claimed by calling
 /// `get_missing_sessions` until it returns nothing.
-pub(crate) async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usize) {
-    let (user, device) = bob.ids;
+pub(crate) async fn claim(alice: &Dev, bob: &Dev, combination: (bool, bool), n: usize) {
+    let user = bob.ids.0;
     for _ in 0..2 {
-        let Some((id, request)) = alice
+        let Some(claim) = alice
             .machine
             .get_missing_sessions(iter::once(user))
             .await
@@ -222,22 +222,7 @@ pub(crate) async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usi
         else {
             break;
         };
-        let (key_id, key) = match request.one_time_keys[user][device].as_str() {
-            KEM => bob.key(KEM, lr, if lr { 0 } else { n }),
-            _ => bob.key(CURVE, fb, if fb { 0 } else { n }),
-        };
-        let key_id = OwnedOneTimeKeyId::try_from(key_id.as_str()).unwrap();
-        let key = Raw::from_json(serde_json::value::to_raw_value(&key).unwrap());
-        let keys = BTreeMap::from([(key_id, key)]);
-        let answer = ClaimResponse::new(BTreeMap::from([(
-            user.to_owned(),
-            BTreeMap::from([(device.to_owned(), keys)]),
-        )]));
-        alice
-            .machine
-            .mark_request_as_sent(&id, &answer)
-            .await
-            .unwrap();
+        answer(alice, bob, claim, combination, n).await;
     }
     assert!(
         alice
@@ -247,6 +232,33 @@ pub(crate) async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usi
             .unwrap()
             .is_none()
     );
+}
+
+/// The homeserver's answer to `alice`'s `claim` for `bob`'s keys.
+pub(crate) async fn answer(
+    alice: &Dev,
+    bob: &Dev,
+    (id, request): (ruma::OwnedTransactionId, ruma::api::client::keys::claim_keys::v3::Request),
+    (lr, fb): (bool, bool),
+    n: usize,
+) {
+    let (user, device) = bob.ids;
+    let (key_id, key) = match request.one_time_keys[user][device].as_str() {
+        KEM => bob.key(KEM, lr, if lr { 0 } else { n }),
+        _ => bob.key(CURVE, fb, if fb { 0 } else { n }),
+    };
+    let key_id = OwnedOneTimeKeyId::try_from(key_id.as_str()).unwrap();
+    let key = Raw::from_json(serde_json::value::to_raw_value(&key).unwrap());
+    let keys = BTreeMap::from([(key_id, key)]);
+    let answer = ClaimResponse::new(BTreeMap::from([(
+        user.to_owned(),
+        BTreeMap::from([(device.to_owned(), keys)]),
+    )]));
+    alice
+        .machine
+        .mark_request_as_sent(&id, &answer)
+        .await
+        .unwrap();
 }
 
 /// The to-device event `from` sends `to`: `event_type` with `content`.
@@ -379,7 +391,7 @@ where
     stored(store).await.hybrid_prekeys().generation()
 }
 
-async fn sessions<S: CryptoStore>(store: &S, with: &Dev) -> usize
+pub(crate) async fn sessions<S: CryptoStore>(store: &S, with: &Dev) -> usize
 where
     S::Error: std::fmt::Debug,
 {
@@ -564,6 +576,8 @@ async fn test_the_stored_prekeys_refuse_a_repeat_where_the_session_is_gone() {
         }
         let copy = without_sessions(&store, &[&alice]).await;
         let fresh = open(bob_ids(), copy.clone()).await;
+        // Alice trusted (SPEC 1), so that the prekeys are what refuse it.
+        trust::learn(&fresh, &alice.answer).await;
         assert_eq!(sync(&fresh, &[key]).await, ["utd"], "{combination:?}");
         assert_eq!(sessions(&*copy, &alice).await, 0);
     }
@@ -726,9 +740,14 @@ async fn test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices
     assert!(reads(&first.machine, &message, "forwarded").await);
     assert!(!reads(&second.machine, &message, "forwarded").await);
 
-    // No request for it.
+    // No request for it, nor for the same event under the stock name.
     let asked = second.machine.request_room_key(&message, room()).await;
     assert!(asked.is_err(), "no room key request for a hybrid room event");
+    let mut stock = message.deserialize_as_unchecked::<Value>().unwrap();
+    stock["content"]["algorithm"] = "m.megolm.v1.aes-sha2".into();
+    let stock: Raw<EncryptedEvent> = serde_json::from_value(stock).unwrap();
+    let asked = second.machine.request_room_key(&stock, room()).await;
+    assert!(asked.is_err(), "nor for a stock-labelled one");
 
     // A forward over a hybrid session from our own verified device: the
     // event is decrypted, and its key is not taken.
@@ -757,6 +776,58 @@ async fn test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices
         assert!(event["content"]["algorithm"] == pqolm::ALGORITHM);
         assert_eq!(sync(&second.machine, &[event]).await, ["m.forwarded_room_key"]);
         assert!(!reads(&second.machine, &message, "forwarded").await, "{algorithm}");
+    }
+
+    // Nor served: our own verified device's request, with a hybrid session
+    // to it, gets nothing, for the hybrid room session or for a stock one
+    // (as an older store or a libolm migration leaves).
+    let group = vodozemac::megolm::GroupSession::new(Default::default());
+    let keys = bob.machine.identity_keys();
+    let stock = matrix_sdk_crypto::olm::InboundGroupSession::new(
+        keys.curve25519,
+        keys.ed25519,
+        room(),
+        &group.session_key(),
+        matrix_sdk_crypto::olm::SenderData::unknown(),
+        None,
+        matrix_sdk_crypto::types::EventEncryptionAlgorithm::MegolmV1AesSha2,
+        None,
+        false,
+    )
+    .unwrap();
+    let changes = Changes {
+        inbound_group_sessions: vec![stock],
+        ..Default::default()
+    };
+    first.machine.store().save_changes(changes).await.unwrap();
+    for request in first.machine.outgoing_requests().await.unwrap() {
+        if let AnyOutgoingRequest::ToDeviceRequest(_) = request.request() {
+            let sent = ToDeviceResponse::new();
+            first.machine.mark_request_as_sent(request.request_id(), &sent).await.unwrap();
+        }
+    }
+    for (n, wanted) in [session_id.to_owned(), group.session_id()].into_iter().enumerate() {
+        let request = json!({
+            "sender": alice_ids().0,
+            "type": "m.room_key_request",
+            "content": {
+                "action": "request",
+                "requesting_device_id": second.ids.1,
+                "request_id": format!("request-{n}"),
+                "body": {
+                    "algorithm": "m.megolm.v1.aes-sha2",
+                    "room_id": room(),
+                    "sender_key": bob.curve25519(),
+                    "session_id": wanted,
+                },
+            },
+        });
+        sync(&first.machine, &[request]).await;
+        let requests = first.machine.outgoing_requests().await.unwrap();
+        let answered = requests
+            .iter()
+            .any(|r| matches!(r.request(), AnyOutgoingRequest::ToDeviceRequest(_)));
+        assert!(!answered, "nothing sent for request {n}");
     }
 }
 
