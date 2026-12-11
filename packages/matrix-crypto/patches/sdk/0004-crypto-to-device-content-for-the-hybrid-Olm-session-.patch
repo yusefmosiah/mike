@@ -6,18 +6,20 @@ Subject: [PATCH] crypto: to-device content for the hybrid Olm session
 
 With x-hybrid-olm, `m.room.encrypted` to-device content under the hybrid
 session algorithm deserializes to its own variant,
-`ToDeviceEncryptedEventContent::XOlmMlkem768V3`: the Olm v1 content shape
-(sender key, one ciphertext keyed by the recipient's key) plus the
-`x.kem` member (`key_id` and the base64 KEM ciphertext) on pre-key
-messages. The algorithm name comes from the session set-up crate.
+`ToDeviceEncryptedEventContent::XOlmMlkem768V3`, holding the session
+set-up crate's own serde type for it (`pqolm::event::ToDeviceContent`):
+the sender key, the one Olm message keyed by the recipient's key, and the
+`x.kem` member (`key_id` and the KEM ciphertext) on pre-key messages. The
+algorithm name comes from the same crate.
 
-Malformed content is a deserialization error and never another variant:
-`x.kem` on a normal message, `x.kem` that is null, not an object, missing
-or mistyping a member, carrying an unknown member, or holding a
-ciphertext that is not base64 or not the KEM ciphertext length. A
-pre-key message without `x.kem` is read as one, as the session set-up
-crate reads it; which session may open it is decided when it is
-decrypted.
+Malformed content is a deserialization error and never another variant;
+the crate decides what is malformed, with the same checks as its own
+content parser: a `ciphertext` map without exactly one message, `x.kem`
+on a normal message, `x.kem` that is null, not an object, missing or
+mistyping a member, carrying an unknown member, or holding a ciphertext
+that is not base64 or not the KEM ciphertext length. A pre-key message
+without `x.kem` is read as one; which session may open it is decided
+when it is decrypted.
 
 The serialization macro gains an optional variant matched by name, so
 the crate's own algorithm enum needs no new variant (its names must be
@@ -29,9 +31,9 @@ Tests live outside this tree, against the public API: the session
 set-up crate's own content builder and parser are the oracle, and its
 pre-key and normal contents round-trip byte for byte.
 ---
- crates/matrix-sdk-crypto/src/olm/account.rs   |   5 +
- .../src/types/events/room/encrypted.rs        | 100 +++++++++++++++++-
- 2 files changed, 102 insertions(+), 3 deletions(-)
+ crates/matrix-sdk-crypto/src/olm/account.rs   |  5 ++++
+ .../src/types/events/room/encrypted.rs        | 29 +++++++++++++++++--
+ 2 files changed, 31 insertions(+), 3 deletions(-)
 
 diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
 index f65bf9e..3abc3a8 100644
@@ -50,7 +52,7 @@ index f65bf9e..3abc3a8 100644
                  warn!(
                      "Error decrypting an to-device event, unsupported \
 diff --git a/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs b/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
-index c882611..3dbb48d 100644
+index c882611..d8aaf6a 100644
 --- a/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
 +++ b/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
 @@ -97,6 +97,10 @@ pub enum ToDeviceEncryptedEventContent {
@@ -60,7 +62,7 @@ index c882611..3dbb48d 100644
 +    /// The event content for events encrypted with the hybrid Olm session
 +    /// algorithm of the `x-hybrid-olm` feature.
 +    #[cfg(feature = "x-hybrid-olm")]
-+    XOlmMlkem768V3(Box<XOlmMlkem768V3Content>),
++    XOlmMlkem768V3(Box<pqolm::event::ToDeviceContent>),
      /// An event content that was encrypted with an unknown encryption
      /// algorithm.
      Unknown(UnknownEncryptedContent),
@@ -73,96 +75,18 @@ index c882611..3dbb48d 100644
              ToDeviceEncryptedEventContent::Unknown(c) => c.algorithm.to_owned(),
          }
      }
-@@ -207,6 +213,77 @@ impl TryFrom<OlmHelper> for OlmV1Curve25519AesSha2Content {
-     }
- }
- 
-+/// The event content for events encrypted with the hybrid Olm session
-+/// algorithm: the Olm content, plus the `x.kem` member on pre-key messages.
-+#[cfg(feature = "x-hybrid-olm")]
-+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-+#[serde(try_from = "XOlmMlkem768V3Unchecked")]
-+pub struct XOlmMlkem768V3Content {
-+    /// The Olm ciphertext, recipient and sender keys, as for Olm v1.
-+    #[serde(flatten)]
-+    pub olm: OlmV1Curve25519AesSha2Content,
-+    /// The `x.kem` member: present with pre-key messages, never with normal
-+    /// ones.
-+    #[serde(rename = "x.kem", skip_serializing_if = "Option::is_none")]
-+    pub kem: Option<XKemContent>,
-+}
-+
-+/// The `x.kem` member: the prekey id and the KEM ciphertext.
-+#[cfg(feature = "x-hybrid-olm")]
-+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-+#[serde(deny_unknown_fields)]
-+pub struct XKemContent {
-+    /// The id of the claimed prekey.
-+    pub key_id: String,
-+    /// The KEM ciphertext, unpadded base64 on the wire.
-+    #[serde(with = "x_base64")]
-+    pub ciphertext: Vec<u8>,
-+}
-+
-+#[cfg(feature = "x-hybrid-olm")]
-+mod x_base64 {
-+    use serde::{Deserialize, Deserializer, Serializer, de::Error};
-+
-+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
-+        s.serialize_str(&vodozemac::base64_encode(bytes))
-+    }
-+
-+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
-+        vodozemac::base64_decode(String::deserialize(d)?).map_err(D::Error::custom)
-+    }
-+}
-+
-+#[cfg(feature = "x-hybrid-olm")]
-+#[derive(Deserialize)]
-+struct XOlmMlkem768V3Unchecked {
-+    #[serde(flatten)]
-+    olm: OlmV1Curve25519AesSha2Content,
-+    // Present means an object of exactly the right shape (`null` is refused).
-+    #[serde(rename = "x.kem", default, deserialize_with = "x_kem_present")]
-+    kem: Option<XKemContent>,
-+}
-+
-+#[cfg(feature = "x-hybrid-olm")]
-+fn x_kem_present<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<XKemContent>, D::Error> {
-+    XKemContent::deserialize(d).map(Some)
-+}
-+
-+#[cfg(feature = "x-hybrid-olm")]
-+impl TryFrom<XOlmMlkem768V3Unchecked> for XOlmMlkem768V3Content {
-+    type Error = serde_json::Error;
-+
-+    fn try_from(value: XOlmMlkem768V3Unchecked) -> Result<Self, Self::Error> {
-+        use serde::de::Error;
-+        match (&value.olm.ciphertext, &value.kem) {
-+            (OlmMessage::Normal(_), Some(_)) => Err(Error::custom("x.kem on a normal message")),
-+            (_, Some(kem)) if kem.ciphertext.len() != pqolm::KEM_CIPHERTEXT_LEN => {
-+                Err(Error::custom("x.kem ciphertext of the wrong length"))
-+            }
-+            _ => Ok(Self { olm: value.olm, kem: value.kem }),
-+        }
-+    }
-+}
-+
- /// The content for `m.room.encrypted` room events.
- #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
- pub struct RoomEncryptedEventContent {
-@@ -359,7 +436,9 @@ struct Helper {
+@@ -359,7 +365,9 @@ struct Helper {
  }
  
  macro_rules! scheme_serialization {
 -    ($something:ident, $($algorithm:ident => $content:ident),+ $(,)?) => {
 +    // `$custom` is an `x-hybrid-olm` variant, named by the string `$name`.
 +    ($something:ident, $($algorithm:ident => $content:ident),+ $(,)?
-+        $(; $custom:ident($name:expr) => $ccontent:ident)?) => {
++        $(; $custom:ident($name:expr) => $ccontent:ty)?) => {
          $(
              impl From<$content> for $something {
                  fn from(c: $content) -> Self {
-@@ -379,6 +458,12 @@ macro_rules! scheme_serialization {
+@@ -379,6 +387,12 @@ macro_rules! scheme_serialization {
                              content.into()
                          }
                      )+
@@ -175,7 +99,7 @@ index c882611..3dbb48d 100644
                      _ => Self::Unknown(UnknownEncryptedContent {
                          algorithm: value.algorithm,
                          other: serde_json::from_value(value.other)?,
-@@ -399,6 +484,13 @@ macro_rules! scheme_serialization {
+@@ -399,6 +413,13 @@ macro_rules! scheme_serialization {
                              other: serde_json::to_value(r).map_err(serde::ser::Error::custom)?,
                          },
                      )+
@@ -189,13 +113,13 @@ index c882611..3dbb48d 100644
                      Self::Unknown(r) => Helper {
                          algorithm: r.algorithm.clone(),
                          other: serde_json::to_value(r.other.clone()).map_err(serde::ser::Error::custom)?,
-@@ -428,13 +520,15 @@ scheme_serialization!(
+@@ -428,13 +449,15 @@ scheme_serialization!(
  scheme_serialization!(
      ToDeviceEncryptedEventContent,
      OlmV1Curve25519AesSha2 => OlmV1Curve25519AesSha2Content,
 -    OlmV2Curve25519AesSha2 => OlmV2Curve25519AesSha2Content,
 +    OlmV2Curve25519AesSha2 => OlmV2Curve25519AesSha2Content;
-+    XOlmMlkem768V3(pqolm::ALGORITHM) => XOlmMlkem768V3Content
++    XOlmMlkem768V3(pqolm::ALGORITHM) => pqolm::event::ToDeviceContent
  );
  
  #[cfg(not(feature = "experimental-algorithms"))]
@@ -203,7 +127,7 @@ index c882611..3dbb48d 100644
      ToDeviceEncryptedEventContent,
 -    OlmV1Curve25519AesSha2 => OlmV1Curve25519AesSha2Content,
 +    OlmV1Curve25519AesSha2 => OlmV1Curve25519AesSha2Content;
-+    XOlmMlkem768V3(pqolm::ALGORITHM) => XOlmMlkem768V3Content
++    XOlmMlkem768V3(pqolm::ALGORITHM) => pqolm::event::ToDeviceContent
  );
  
  #[cfg(test)]

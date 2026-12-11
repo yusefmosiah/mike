@@ -1,0 +1,437 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: hybrid prekeys: upload, counts and rotation through
+ the prekey store
+
+With x-hybrid-olm, an `Account` owns the session set-up crate's
+`PrekeyStore` beside its vodozemac account, and the crate does the work:
+
+- A new account makes 50 ML-KEM one-time prekeys and the first reusable
+  pair (the Curve25519 fallback key with its last-resort ML-KEM prekey),
+  so its first key upload carries them all.
+- `keys_for_upload` adds the store's unpublished signed prekey objects,
+  exactly as the crate signs them, to `one_time_keys` and (the
+  last-resort prekey) to `fallback_keys`, under `x.mlkem768:<id>`.
+  `mark_keys_as_published` marks them published with the Curve25519
+  keys, so only a successful upload response does.
+- `update_key_counts` also reads the `x.mlkem768` count (a missing count
+  is zero where it is for Curve25519) and the unused fallback key kinds,
+  tops the ML-KEM supply up to 50 below 25, and marks the reusable pair
+  used when the server no longer lists either kind as unused.
+- The fallback key is made and retired only through the store, together
+  with the last-resort prekey: replaced after use and after 7 days, the
+  previous pair erased after 14 days, at the time of the existing
+  millisecond clock. Upstream's own timer rotation is off with the
+  feature, and its test is ignored. Nothing new is made while keys wait
+  for upload, as for the Curve25519 keys.
+- `Account::hybrid_retire_after_restore` and
+  `OlmMachine::hybrid_retire_after_restore` retire both reusable keys at
+  once for a device restored from a copy; `hybrid_prekeys_need_retirement`
+  reports a store whose fallback keys moved behind its back, in which
+  state nothing rotates until then.
+
+The store is pickled inside `PickledAccount`, as an optional
+serde-defaulted `hybrid_prekeys` member with its replay records inline,
+so the account and its prekeys are one value in one store write and no
+store or schema changes. Every pickle of the account comes from the
+crate's prepared write: `StoreTransaction::commit` prepares it once, so
+the cache's copy and the stored pickle are the same write, and
+`Account::hybrid_pending_write` gives the generation the save must find
+and the one it stores. An upstream-format pickle with no store loads with
+an empty one, which needs the retirement first if the account already
+holds a fallback key. The bindings' libolm migrations set no store.
+---
+ bindings/matrix-sdk-crypto-ffi/src/lib.rs   |   3 +
+ crates/matrix-sdk-crypto/src/machine/mod.rs |  27 +++
+ crates/matrix-sdk-crypto/src/olm/account.rs | 196 ++++++++++++++++++++
+ crates/matrix-sdk-crypto/src/store/mod.rs   |  10 +-
+ 4 files changed, 235 insertions(+), 1 deletion(-)
+
+diff --git a/bindings/matrix-sdk-crypto-ffi/src/lib.rs b/bindings/matrix-sdk-crypto-ffi/src/lib.rs
+index cf94cb6..ddd8259 100644
+--- a/bindings/matrix-sdk-crypto-ffi/src/lib.rs
++++ b/bindings/matrix-sdk-crypto-ffi/src/lib.rs
+@@ -260,6 +260,9 @@ async fn migrate_data(
+         uploaded_signed_key_count: data.account.uploaded_signed_key_count as u64,
+         creation_local_time: MilliSecondsSinceUnixEpoch::now(),
+         fallback_key_creation_timestamp: Some(MilliSecondsSinceUnixEpoch::now()),
++        // A migrated account has no hybrid prekeys yet (see `for_existing_account`).
++        #[cfg(feature = "x-hybrid-olm")]
++        hybrid_prekeys: None,
+     };
+     let account = matrix_sdk_crypto::olm::Account::from_pickle(pickled_account)?;
+ 
+diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
+index 85c9656..cd7a318 100644
+--- a/crates/matrix-sdk-crypto/src/machine/mod.rs
++++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
+@@ -909,6 +909,33 @@ impl OlmMachine {
+             .await
+     }
+ 
++    /// Retires the hybrid set-up's reusable keys (the fallback key and the
++    /// last-resort prekey) at once, with no grace, and makes a new pair for
++    /// the next upload: call it after restoring this device from a copy of its
++    /// store, when that cannot be ruled out, or when
++    /// [`OlmMachine::hybrid_prekeys_need_retirement`] says so.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub async fn hybrid_retire_after_restore(&self) -> OlmResult<()> {
++        self.inner
++            .store
++            .with_transaction(async |tr| {
++                let account = tr.account().await?;
++                account
++                    .hybrid_retire_after_restore(MilliSecondsSinceUnixEpoch::now())
++                    .map_err(|e| CryptoStoreError::Backend(Box::new(e)))?;
++                Ok(())
++            })
++            .await
++    }
++
++    /// Whether the hybrid prekeys need
++    /// [`OlmMachine::hybrid_retire_after_restore`]: until then the reusable
++    /// pair is neither made nor replaced.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub async fn hybrid_prekeys_need_retirement(&self) -> StoreResult<bool> {
++        Ok(self.inner.store.cache().await?.account().await?.hybrid_prekeys_need_retirement())
++    }
++
+     /// Get a key claiming request for the user/device pairs that we are missing
+     /// Olm sessions for.
+     ///
+diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
+index 895c02e..9cc8a57 100644
+--- a/crates/matrix-sdk-crypto/src/olm/account.rs
++++ b/crates/matrix-sdk-crypto/src/olm/account.rs
+@@ -374,6 +374,13 @@ pub struct Account {
+     /// Will be `None` if we never created a fallback key, or if we're migrating
+     /// from a `AccountPickle` that didn't use time-based fallback key rotation.
+     fallback_creation_timestamp: Option<MilliSecondsSinceUnixEpoch>,
++    /// The ML-KEM prekeys of the hybrid Olm session set-up. They also make
++    /// and retire the Curve25519 fallback key, with the last-resort prekey.
++    #[cfg(feature = "x-hybrid-olm")]
++    hybrid_prekeys: pqolm::PrekeyStore,
++    /// The write of the account and its prekeys prepared for the next save.
++    #[cfg(feature = "x-hybrid-olm")]
++    hybrid_write: Option<pqolm::PreparedBatch>,
+ }
+ 
+ impl Deref for Account {
+@@ -411,6 +418,11 @@ pub struct PickledAccount {
+     /// The timestamp of the last time we generated a fallback key.
+     #[serde(default)]
+     pub fallback_key_creation_timestamp: Option<MilliSecondsSinceUnixEpoch>,
++    /// The hybrid prekey store, replay records inline. Absent from the pickle
++    /// of an account that has none (an upstream-format pickle).
++    #[cfg(feature = "x-hybrid-olm")]
++    #[serde(default, skip_serializing_if = "Option::is_none")]
++    pub hybrid_prekeys: Option<pqolm::PrekeyStorePickle>,
+ }
+ 
+ fn default_account_creation_time() -> MilliSecondsSinceUnixEpoch {
+@@ -450,6 +462,12 @@ impl Account {
+         // assume that the server supports fallback keys. Maybe one of these
+         // days we will be able to do so.
+         account.generate_one_time_keys(account.max_number_of_one_time_keys());
++        // With the hybrid set-up, the first upload also carries the ML-KEM
++        // one-time prekeys and the reusable pair (fallback and last-resort).
++        #[cfg(feature = "x-hybrid-olm")]
++        let hybrid_prekeys =
++            pqolm::maintenance::new_device(&mut account, hybrid_now().as_secs().into())
++                .expect("new prekeys need only the system's randomness");
+ 
+         Self {
+             static_data: StaticAccountData {
+@@ -463,6 +481,10 @@ impl Account {
+             shared: false,
+             uploaded_signed_key_count: 0,
+             fallback_creation_timestamp: None,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_prekeys,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_write: None,
+         }
+     }
+ 
+@@ -596,9 +618,19 @@ impl Account {
+             self.generate_one_time_keys_if_needed();
+         }
+ 
++        // With the hybrid set-up the prekey store replaces the fallback key
++        // (with the last-resort prekey) instead of the timer below.
++        #[cfg(feature = "x-hybrid-olm")]
++        self.hybrid_receive_key_counts(
++            one_time_key_counts,
++            unused_fallback_keys,
++            is_missing_count_zero,
++            hybrid_now(),
++        );
+         // If the server supports fallback keys or if it did so in the past,
+         // shown by the existence of a fallback creation timestamp, generate a
+         // new one if we don't have one, or if the current fallback key expired.
++        #[cfg(not(feature = "x-hybrid-olm"))]
+         if unused_fallback_keys.is_some() || self.fallback_creation_timestamp.is_some() {
+             self.generate_fallback_key_if_needed();
+         }
+@@ -649,7 +681,11 @@ impl Account {
+     /// The former is checked using [`Account::fallback_key().is_empty()`],
+     /// which is a hashmap that gets cleared by the
+     /// [`Account::mark_keys_as_published()`] call.
++    #[cfg_attr(feature = "x-hybrid-olm", allow(dead_code))]
+     pub(crate) fn generate_fallback_key_if_needed(&mut self) {
++        #[cfg(feature = "x-hybrid-olm")]
++        self.hybrid_receive_key_counts(&BTreeMap::new(), None, false, hybrid_now());
++        #[cfg(not(feature = "x-hybrid-olm"))]
+         if self.inner.fallback_key().is_empty() && self.fallback_key_expired() {
+             let removed_fallback_key = self.inner.generate_fallback_key();
+             self.fallback_creation_timestamp = Some(MilliSecondsSinceUnixEpoch::now());
+@@ -668,6 +704,7 @@ impl Account {
+     /// rotation interval in the X3DH spec[1].
+     ///
+     /// [1]: https://signal.org/docs/specifications/x3dh/#publishing-keys
++    #[cfg_attr(feature = "x-hybrid-olm", allow(dead_code))]
+     fn fallback_key_expired(&self) -> bool {
+         const FALLBACK_KEY_MAX_AGE: Duration = Duration::from_secs(3600 * 24 * 7);
+ 
+@@ -714,6 +751,9 @@ impl Account {
+ 
+         let one_time_keys = self.signed_one_time_keys();
+         let fallback_keys = self.signed_fallback_keys();
++        #[cfg(feature = "x-hybrid-olm")]
++        let (one_time_keys, fallback_keys) =
++            self.hybrid_keys_for_upload(one_time_keys, fallback_keys);
+ 
+         (device_keys, one_time_keys, fallback_keys)
+     }
+@@ -721,6 +761,8 @@ impl Account {
+     /// Mark the current set of one-time keys as being published.
+     pub fn mark_keys_as_published(&mut self) {
+         self.inner.mark_keys_as_published();
++        #[cfg(feature = "x-hybrid-olm")]
++        self.hybrid_prekeys.mark_published().expect("marking prekeys published cannot fail");
+     }
+ 
+     /// Sign the given string using the accounts signing key.
+@@ -732,7 +774,10 @@ impl Account {
+ 
+     /// Get a serializable version of the `Account` so it can be persisted.
+     pub fn pickle(&self) -> PickledAccount {
++        #[cfg(not(feature = "x-hybrid-olm"))]
+         let pickle = self.inner.pickle();
++        #[cfg(feature = "x-hybrid-olm")]
++        let (pickle, hybrid_prekeys) = self.hybrid_pickles();
+ 
+         PickledAccount {
+             user_id: self.user_id().to_owned(),
+@@ -743,6 +788,8 @@ impl Account {
+             uploaded_signed_key_count: self.uploaded_key_count(),
+             creation_local_time: self.static_data.creation_local_time,
+             fallback_key_creation_timestamp: self.fallback_creation_timestamp,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_prekeys: Some(hybrid_prekeys),
+         }
+     }
+ 
+@@ -814,6 +861,8 @@ impl Account {
+     pub fn from_pickle(pickle: PickledAccount) -> Result<Self, PickleError> {
+         let account: vodozemac::olm::Account = pickle.pickle.into();
+         let identity_keys = account.identity_keys();
++        #[cfg(feature = "x-hybrid-olm")]
++        let hybrid_prekeys = hybrid_load(&account, pickle.hybrid_prekeys)?;
+ 
+         Ok(Self {
+             static_data: StaticAccountData {
+@@ -827,6 +876,10 @@ impl Account {
+             shared: pickle.shared,
+             uploaded_signed_key_count: pickle.uploaded_signed_key_count,
+             fallback_creation_timestamp: pickle.fallback_key_creation_timestamp,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_prekeys,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_write: None,
+         })
+     }
+ 
+@@ -1878,6 +1931,148 @@ impl Account {
+     }
+ }
+ 
++/// The hybrid set-up's clock: the one the fallback key's timestamps use.
++#[cfg(feature = "x-hybrid-olm")]
++fn hybrid_now() -> MilliSecondsSinceUnixEpoch {
++    MilliSecondsSinceUnixEpoch::now()
++}
++
++/// The prekey store saved with `account`, checked against it. An account
++/// saved without one (an upstream-format pickle) gets an empty store, which
++/// needs `Account::hybrid_retire_after_restore` before its first reusable
++/// pair if the account already holds a fallback key.
++#[cfg(feature = "x-hybrid-olm")]
++fn hybrid_load(
++    account: &InnerAccount,
++    pickle: Option<pqolm::PrekeyStorePickle>,
++) -> Result<pqolm::PrekeyStore, PickleError> {
++    let store = match pickle {
++        Some(pickle) => pqolm::PrekeyStore::from_pickle(pickle, account),
++        None => pqolm::PrekeyStore::for_existing_account(account),
++    }
++    .map_err(|e| PickleError::Serialization(serde::de::Error::custom(e)))?;
++    if store.needs_retirement() {
++        warn!("The hybrid prekeys need retiring: call `retire_after_restore`");
++    }
++    Ok(store)
++}
++
++#[cfg(feature = "x-hybrid-olm")]
++impl Account {
++    /// The ML-KEM prekeys of the hybrid Olm session set-up.
++    pub fn hybrid_prekeys(&self) -> &pqolm::PrekeyStore {
++        &self.hybrid_prekeys
++    }
++
++    /// Takes the key counts a homeserver reported, as
++    /// `Account::update_key_counts` does, for the hybrid prekeys at `now`:
++    /// tops up the ML-KEM one-time prekeys (a count the homeserver omits is
++    /// zero if `is_missing_count_zero`), marks the reusable pair used when
++    /// either of its kinds is no longer unused, and rotates or erases it as it
++    /// falls due. Nothing rotates while the store needs retiring.
++    pub fn hybrid_receive_key_counts(
++        &mut self,
++        one_time_key_counts: &BTreeMap<OneTimeKeyAlgorithm, UInt>,
++        unused_fallback_keys: Option<&[OneTimeKeyAlgorithm]>,
++        is_missing_count_zero: bool,
++        now: MilliSecondsSinceUnixEpoch,
++    ) {
++        let count = one_time_key_counts.get(&pqolm::KEM_KEY_ALGORITHM.into()).copied();
++        let count = count.or(is_missing_count_zero.then_some(uint!(0))).map(u64::from);
++        let unused: Option<Vec<&str>> =
++            unused_fallback_keys.map(|keys| keys.iter().map(|k| k.as_str()).collect());
++        let (store, account) = (&mut self.hybrid_prekeys, &mut self.inner);
++        match pqolm::maintenance::on_report(
++            store,
++            account,
++            count,
++            unused.as_deref(),
++            now.as_secs().into(),
++        ) {
++            Ok(done) => debug!(?done, "Hybrid prekeys maintained"),
++            Err(error) => warn!(%error, "Hybrid prekeys not maintained"),
++        }
++    }
++
++    /// Whether the prekey store needs `Account::hybrid_retire_after_restore`.
++    pub fn hybrid_prekeys_need_retirement(&self) -> bool {
++        self.hybrid_prekeys.needs_retirement()
++    }
++
++    /// Retires both reusable keys at once, with no grace, and makes a new pair
++    /// to upload: for a device restored from a copy of its store, or one that
++    /// cannot rule that out.
++    pub fn hybrid_retire_after_restore(
++        &mut self,
++        now: MilliSecondsSinceUnixEpoch,
++    ) -> Result<(), pqolm::Error> {
++        let (store, account) = (&mut self.hybrid_prekeys, &mut self.inner);
++        store.retire_after_restore(account, now.as_secs().into()).map(drop)
++    }
++
++    /// The generations of the write prepared for the next save: the stored
++    /// generation the save must find, and the one it stores.
++    pub fn hybrid_pending_write(&self) -> Option<(u64, u64)> {
++        self.hybrid_write.as_ref().map(|w| (w.base_generation(), w.generation()))
++    }
++
++    /// Prepares the write of the account and its prekeys for the next save;
++    /// every pickle of this account comes from it until the account changes.
++    pub(crate) fn hybrid_prepare_write(&mut self) -> Result<(), pqolm::Error> {
++        self.hybrid_write = Some(pqolm::PreparedBatch::new(&self.inner, &self.hybrid_prekeys)?);
++        Ok(())
++    }
++
++    fn hybrid_pickles(&self) -> (AccountPickle, pqolm::PrekeyStorePickle) {
++        let (account, store) = (&self.inner, &self.hybrid_prekeys);
++        let fresh;
++        let write = match &self.hybrid_write {
++            Some(write) if write.is_current(account, store) => write,
++            _ => {
++                fresh = pqolm::PreparedBatch::new(account, store).expect("a write can be prepared");
++                &fresh
++            }
++        };
++        let error = "a current write gives its pickles";
++        (
++            write.account_pickle(account).expect(error),
++            write.prekey_store_pickle(store).expect(error),
++        )
++    }
++
++    fn hybrid_keys_for_upload(
++        &self,
++        mut one_time_keys: OneTimeKeys,
++        mut fallback_keys: FallbackKeys,
++    ) -> (OneTimeKeys, FallbackKeys) {
++        let (store, account) = (&self.hybrid_prekeys, &self.inner);
++        let objects = pqolm::maintenance::upload_objects(
++            store,
++            account,
++            self.user_id.as_str(),
++            self.device_id.as_str(),
++        );
++        let objects = match objects {
++            Ok(objects) => objects,
++            Err(error) => {
++                warn!(%error, "Hybrid prekeys not uploaded");
++                return (one_time_keys, fallback_keys);
++            }
++        };
++        for (objects, keys) in [
++            (objects.one_time_keys, &mut one_time_keys),
++            (objects.fallback_keys, &mut fallback_keys),
++        ] {
++            for (name, object) in objects {
++                let id = OwnedOneTimeKeyId::try_from(name).expect("the prekey's name is a key id");
++                let raw = serde_json::value::to_raw_value(&object).expect("JSON serializes");
++                keys.insert(id, Raw::from_json(raw));
++            }
++        }
++        (one_time_keys, fallback_keys)
++    }
++}
++
+ impl PartialEq for Account {
+     fn eq(&self, other: &Self) -> bool {
+         self.identity_keys() == other.identity_keys() && self.shared() == other.shared()
+@@ -2048,6 +2243,7 @@ mod tests {
+     }
+ 
+     #[test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "the prekey store replaces this timer")]
+     fn test_fallback_key_creation() -> Result<()> {
+         let mut account = Account::with_device_id(user_id(), device_id());
+ 
+diff --git a/crates/matrix-sdk-crypto/src/store/mod.rs b/crates/matrix-sdk-crypto/src/store/mod.rs
+index e4201ad..8f39824 100644
+--- a/crates/matrix-sdk-crypto/src/store/mod.rs
++++ b/crates/matrix-sdk-crypto/src/store/mod.rs
+@@ -469,11 +469,19 @@ impl StoreTransaction {
+ 
+     /// Commits all dirty fields to the store, and maintains the cache so it
+     /// reflects the current state of the database.
+-    pub async fn commit(self) -> Result<()> {
++    #[cfg_attr(not(feature = "x-hybrid-olm"), allow(unused_mut))]
++    pub async fn commit(mut self) -> Result<()> {
+         if self.changes.is_empty() {
+             return Ok(());
+         }
+ 
++        // One prepared write of the account and its hybrid prekeys: the
++        // cache's copy below and the stored pickle both come from it.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some(account) = self.changes.account.as_mut() {
++            account.hybrid_prepare_write().map_err(|e| CryptoStoreError::Backend(Box::new(e)))?;
++        }
++
+         // Save changes in the database.
+         let account = self.changes.account.as_ref().map(|acc| acc.deep_clone());
+ 

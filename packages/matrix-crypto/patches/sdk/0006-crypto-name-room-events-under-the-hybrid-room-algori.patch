@@ -108,7 +108,7 @@ index e8f4629..6cc5381 100644
                  return Err(EventError::UnsupportedAlgorithm.into());
              }
 diff --git a/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs b/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
-index 3dbb48d..59d738b 100644
+index d8aaf6a..46d4124 100644
 --- a/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
 +++ b/crates/matrix-sdk-crypto/src/types/events/room/encrypted.rs
 @@ -60,6 +60,9 @@ impl EncryptedEvent {
@@ -121,7 +121,7 @@ index 3dbb48d..59d738b 100644
              RoomEventEncryptionScheme::Unknown(_) => None,
          }
      }
-@@ -327,6 +330,10 @@ pub enum RoomEventEncryptionScheme {
+@@ -256,6 +259,10 @@ pub enum RoomEventEncryptionScheme {
      /// algorithm.
      #[cfg(feature = "experimental-algorithms")]
      MegolmV2AesSha2(MegolmV2AesSha2Content),
@@ -132,7 +132,7 @@ index 3dbb48d..59d738b 100644
      /// An event content that was encrypted with an unknown encryption
      /// algorithm.
      Unknown(UnknownEncryptedContent),
-@@ -343,6 +350,10 @@ impl RoomEventEncryptionScheme {
+@@ -272,6 +279,10 @@ impl RoomEventEncryptionScheme {
              RoomEventEncryptionScheme::MegolmV2AesSha2(_) => {
                  EventEncryptionAlgorithm::MegolmV2AesSha2
              }
@@ -143,7 +143,7 @@ index 3dbb48d..59d738b 100644
              RoomEventEncryptionScheme::Unknown(c) => c.algorithm.to_owned(),
          }
      }
-@@ -507,13 +518,15 @@ macro_rules! scheme_serialization {
+@@ -436,13 +447,15 @@ macro_rules! scheme_serialization {
  scheme_serialization!(
      RoomEventEncryptionScheme,
      MegolmV1AesSha2 => MegolmV1AesSha2Content,

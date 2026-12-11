@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] libolm migration: migrated accounts carry no hybrid prekeys
+
+With the x-hybrid-olm feature, compile against the new
+`PickledAccount::hybrid_prekeys` member: an account migrated from
+libolm has no prekey store yet and loads with an empty one.
+---
+ src/libolm_migration.rs | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/src/libolm_migration.rs b/src/libolm_migration.rs
+index 4b70348..988fa9e 100644
+--- a/src/libolm_migration.rs
++++ b/src/libolm_migration.rs
+@@ -172,6 +172,9 @@ async fn migrate_base_data_to_store(
+             creation_local_time: MilliSecondsSinceUnixEpoch(UInt::MIN),
+ 
+             fallback_key_creation_timestamp: None,
++            // A migrated account has no hybrid prekeys yet.
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_prekeys: None,
+         })?;
+ 
+     let backup_decryption_key = data

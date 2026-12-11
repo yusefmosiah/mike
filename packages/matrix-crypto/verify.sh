@@ -181,13 +181,16 @@ run "pqolm's wasm exports stay out of the binding (feature graph)" pqolm_wasm_ex
 # 474 passed, 0 failed, and this one test ignored by upstream itself.
 baseline_passed=474
 baseline_ignored=store::memorystore::integration_tests::cryptostore_integration_tests::test_save_inbound_group_session_from_old_backup
-# Upstream tests ignored with the feature on: they build a classical Olm
-# session with a device that lists only the hybrid algorithm.
+# Upstream tests ignored with the feature on: the first four build a
+# classical Olm session with a device that lists only the hybrid algorithm;
+# the last tests upstream's own timer rotation of the fallback key, which the
+# prekey store replaces.
 ignored_with_feature=(
 	session_manager::sessions::tests::test_session_creation
 	session_manager::sessions::tests::test_session_creation_waits_for_keys_query
 	session_manager::sessions::tests::test_failure_handling
 	session_manager::sessions::tests::test_failed_devices_handling
+	olm::account::tests::test_fallback_key_creation
 )
 # The series' own tests, in series-tests/, by the feature they run with.
 series_tests_off=(
@@ -198,6 +201,20 @@ series_tests_off=(
 )
 series_tests_on=(
 	algorithms::test_device_keys_list_only_the_hybrid_algorithms
+	classical::test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim
+	classical::test_pins_current_behaviour_a_hybrid_only_peer_is_classed_as_non_olm
+	prekeys::test_the_first_upload_carries_the_signed_prekeys
+	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
+	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
+	prekeys::test_a_count_the_homeserver_omits_is_zero
+	prekeys::test_a_failed_upload_marks_nothing_and_the_next_request_resends_the_same_objects
+	prekeys::test_the_pair_rotates_after_use
+	prekeys::test_the_pair_rotates_after_7_days_and_the_previous_pair_is_erased_after_14
+	prekeys::test_retire_after_restore_replaces_both_reusable_keys_at_once
+	prekeys::test_the_prekeys_survive_save_and_load_on_the_memory_store
+	prekeys::test_every_pickle_is_a_prepared_write
+	prekeys::test_the_pickle_round_trips_through_json_and_named_messagepack
+	prekeys::test_a_classical_account_loads_with_an_empty_store_needing_retirement
 	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
 	room::hybrid::test_a_hybrid_room_event_keeps_its_own_name
 	room::hybrid::test_a_hybrid_room_event_does_not_decrypt_with_its_megolm_session

@@ -13,9 +13,9 @@ conversations yet.
 
 ## Status: incomplete, tests only
 
-The series carries work packages S3.0 (the scaffold) and S3.2 (names and
-records) of `docs/reports/mission-21-s3-sizing-2026-12-11.md`, and nothing
-after them. **A build with `x-hybrid-olm` on is not a working client and not
+The series carries work packages S3.0 (the scaffold), S3.2 (names and
+records) and S3.3 (prekeys) of
+`docs/reports/mission-21-s3-sizing-2026-12-11.md`, and nothing after them. **A build with `x-hybrid-olm` on is not a working client and not
 a safe one. Use it in tests only.** With the feature on it can neither set up
 nor accept a hybrid session, and it encrypts and decrypts nothing in a room
 under the hybrid room algorithm. **It is still a classical client in every
@@ -23,6 +23,9 @@ other respect, and nothing classical is refused yet:**
 
 - It lists only the hybrid algorithms in its device keys. That stops only
   peers that check the list; it does not stop this build.
+- It uploads and replenishes ML-KEM one-time prekeys and a last-resort
+  prekey, and makes and retires the Curve25519 fallback key only together
+  with it, but nothing claims or uses them yet.
 - It still uploads Curve25519 one-time keys and accepts a new classical Olm
   pre-key message from anyone who claims one, storing the stock room keys
   that arrive in it.
@@ -37,9 +40,6 @@ With the feature off, nothing changes.
 
 What must land before a feature-on build is a client at all:
 
-- **S3.3 prekeys:** upload and replenish ML-KEM one-time and last-resort
-  prekeys beside the Curve25519 keys; the fallback key through the prekey
-  store; rotation and retirement.
 - **S3.4 initiator:** the two key claims and their pairing; hybrid session
   creation; sending on hybrid sessions only (with `x.kem` on every pre-key
   message); hybrid-only session choice and missing-session detection.
@@ -57,6 +57,13 @@ What must land before a feature-on build is a client at all:
 - **Never open a store written by a feature-on build with a feature-off (or
   older) build.** That build ignores the session record, re-saves the session
   without it, and from then on the hybrid session is reported as classical.
+- **Call `OlmMachine::hybrid_retire_after_restore` after restoring a
+  device from a copy of its store**, or whenever a restore cannot be ruled
+  out, and whenever `OlmMachine::hybrid_prekeys_need_retirement` is true
+  (an account that was classical, or whose fallback keys moved behind the
+  prekey store's back). Until then the device publishes no last-resort
+  prekey and does not rotate its fallback key. The bindings do not expose
+  either yet (S3.7, S3.8).
 - **Turn on each binding's `x-hybrid-olm` whenever matrix-sdk-crypto's is on**
   (matrix-sdk-crypto-ffi, matrix-sdk-crypto-wasm, and the stores forward it).
   The bindings build `PickledSession` values behind their own feature, so a
@@ -70,18 +77,56 @@ What must land before a feature-on build is a client at all:
 | sdk 0001 crypto: add the off-by-default x-hybrid-olm feature | 13 | Links `pqolm` as an optional dependency |
 | sdk 0002 stores, crypto-ffi: forward the x-hybrid-olm feature | 7 | `matrix-sdk-indexeddb`, `matrix-sdk-sqlite`, `matrix-sdk-crypto-ffi` |
 | sdk 0003 crypto: list only the hybrid algorithms in the device keys | 18 | The signed `algorithms` list is exactly `x.olm-mlkem768.v3` and `x.megolm.v1.aes-sha2.olm-mlkem768`. Four upstream session-manager tests that build a classical Olm session are ignored with the feature on |
-| sdk 0004 crypto: to-device content for the hybrid Olm session algorithm | 105 | `ToDeviceEncryptedEventContent::XOlmMlkem768V3`: Olm content plus `x.kem` on pre-key messages; malformed `x.kem` is an error. Decrypting it fails as an unsupported algorithm until S3.5 |
+| sdk 0004 crypto: to-device content for the hybrid Olm session algorithm | 34 | `ToDeviceEncryptedEventContent::XOlmMlkem768V3`, holding `pqolm::event::ToDeviceContent` (the crate's serde type: one Olm message plus `x.kem` on pre-key messages, with the crate's own checks); malformed content is an error. Decrypting it fails as an unsupported algorithm until S3.5 |
 | sdk 0005 crypto: keep the hybrid session record with an Olm session | 63 | `Session::hybrid_record()` and `PickledSession::hybrid_record` (optional, serde-defaulted, skipped when absent); `Session::algorithm()` comes from the record; a record that does not match its session refuses to load; sending on a session with a record is refused before the ratchet moves |
 | sdk 0006 crypto: name room events under the hybrid room algorithm, fail closed | 48 | `RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768` (Megolm v1 content under its own name). No group session is created for the hybrid room algorithm (as upstream) and room settings refuse it; its events never decrypt, their key is reported unavailable and is never requested |
+| sdk 0007 crypto: hybrid prekeys: upload, counts and rotation through the prekey store | 241 | `Account` owns a `pqolm::PrekeyStore`, pickled inside `PickledAccount` (`hybrid_prekeys`, optional). New accounts make 50 ML-KEM one-time prekeys and the first reusable pair; `keys_for_upload` adds the crate's signed objects; `mark_keys_as_published` marks them; `update_key_counts` reads the `x.mlkem768` count and the unused fallback kinds; the fallback key is made and retired only with the last-resort prekey (upstream's timer is off and its test ignored). `hybrid_retire_after_restore` and `hybrid_prekeys_need_retirement` on `Account` and `OlmMachine`; `StoreTransaction::commit` prepares the crate's write once per save |
 | wasm 0001 build against the sibling patched matrix-rust-sdk checkout | 8 | `[patch]` to `../matrix-rust-sdk` |
 | wasm 0002 forward the x-hybrid-olm feature | 3 | |
 | wasm 0003 libolm migration: migrated sessions carry no hybrid record | 3 | Compiles against the new `PickledSession` field |
+| wasm 0004 libolm migration: migrated accounts carry no hybrid prekeys | 3 | Compiles against the new `PickledAccount` field |
 
 Lines are added plus removed inside upstream files. Every name comes from the
 `pqolm` constants (`ALGORITHM`, `ROOM_ALGORITHM`, `KEM_CONTENT_FIELD`,
 `KEM_CIPHERTEXT_LEN`); the crate's own `EventEncryptionAlgorithm` keeps no
 new variant, because its names must be string literals, so the hybrid names
 are matched as custom values.
+
+### The prekey store, and why no store changes
+
+The account's prekey store (seeds, publication and rotation state, the
+replay records of the last-resort prekeys inline, its generation and write
+ids) is pickled as the optional `hybrid_prekeys` member of `PickledAccount`.
+Every store serializes `PickledAccount` whole and writes it as one value:
+the memory store as JSON, IndexedDB under `CORE/account` in one
+`readwrite_durable` transaction, SQLite as named MessagePack under the
+`account` key-value row in one immediate transaction. So the account and
+its prekeys are always one store write, there is no new row, key or table,
+and no migration. A pickle without the member (written by an upstream or
+older build) loads with an empty store, `PrekeyStore::for_existing_account`:
+if the account holds a Curve25519 fallback key, which upstream makes
+wherever the homeserver supports fallback keys, that store needs the
+retirement above before it makes its first pair; otherwise its first upkeep
+makes it. Replay records stay inline for now because a separate row would
+need a store change; S3.5 decides their final shape (sizing Q6 risk 4: the
+account is rewritten on every sync).
+
+Every pickle of the account comes from the crate's `PreparedBatch` (with no
+accepted exchange in this package): `StoreTransaction::commit` prepares one
+write per save (`Account::hybrid_pending_write` gives its base generation
+and the generation it stores), the cache's copy is loaded from the same
+pickles, so memory then equals the stored state, and a pickle taken outside
+a transaction prepares its own. What S3.5 adds is the comparison inside
+each backend's transaction: the stored generation must equal the base.
+
+**Rotation and the clock.** The prekey store's rules run on
+`update_key_counts`, so after every key upload response and every sync,
+with the time from `MilliSecondsSinceUnixEpoch::now()`, the clock upstream
+already uses for the fallback key's timestamp (`hybrid_receive_key_counts`
+takes the time explicitly, for tests). The crate itself reads no clock.
+Nothing new is made while keys wait for upload, as upstream does for
+Curve25519 keys, because a successful upload marks every key held as
+published.
 
 The session record needs no store change: every store serializes
 `PickledSession` whole as a named structure (JSON in the memory and IndexedDB
@@ -96,13 +141,24 @@ files: tests inside upstream test modules count against the containment
 limit and are the part of a rebase most likely to conflict. It tests
 matrix-sdk-crypto through its public API and `testing` helpers, with the
 feature off (4 tests: upstream's device algorithms; hybrid content and room
-events are unknown; a relabelled room event does not decrypt) and on (15
+events are unknown; a relabelled room event does not decrypt) and on (29
 tests: the device algorithms, checked by the session set-up crate's own
 device check; to-device content byte for byte against `pqolm::event`; the
 session record through JSON, named MessagePack and the memory store, old
 pickles, mismatches and a refused send leaving the ratchet unchanged; room
 events under the hybrid room algorithm keeping their name and failing closed
-in both directions).
+in both directions; the prekeys: the first upload's signed objects verified
+by the crate against the device keys of the same upload and its JSON shape,
+the 50/25 supply from sync counts, an omitted count, a failed upload
+re-sending the same objects, rotation after use and after 7 days with the
+previous pair erased after 14, retirement after a restore, save and load
+through the memory store and a second machine, JSON and named MessagePack,
+every pickle a prepared write, and a classical account's load).
+
+Two of the feature-on tests, in `classical.rs`, **pin today's classical
+behaviour and are to be inverted by S3.4/S3.6**: a stock peer still gets a
+classical one-time key claim, and a peer listing only the hybrid algorithm
+is classed as a device without Olm.
 
 - It is its own cargo workspace (an empty `[workspace]` table) with path
   dependencies on the patched checkout in `.upstream/`, so it builds only
@@ -115,9 +171,9 @@ in both directions).
   After a lockfile change in the series, re-seed it: copy
   `locks/sdk.Cargo.lock` to `series-tests/Cargo.lock` and run
   `cargo metadata` there to prune it.
-- The only series lines left in upstream test code are the four attributes
-  that ignore upstream's classical-session tests with the feature on, and
-  one match arm in an upstream test helper (`load_session` in
+- The only series lines left in upstream test code are the five attributes
+  that ignore upstream tests with the feature on (four classical-session
+  tests, and upstream's test of its own fallback timer), and one match arm in an upstream test helper (`load_session` in
   `machine/tests/decryption_verification_state.rs`) that must cover the new
   room-event variant to compile.
 
@@ -156,10 +212,36 @@ in both directions).
    hybrid room algorithm, so the crate does not know such a room is hybrid
    and still decrypts stock-labelled events sent into it; S3.6 must refuse
    stock-labelled events in a room whose state names the hybrid algorithm.
-8. **Content type in `pqolm`.** The to-device content type, its base64 helper
-   and the `x.kem` checks (about 70 lines in 0004) could move into `pqolm`
-   with a serde form, leaving the patch a variant and one arm. Worth doing
-   when `pqolm` is next changed; it would cut the series by about 70 lines.
+8. ~~Content type in `pqolm`.~~ Done in S3.3: 0004 went from 105 to 34
+   lines. `pqolm::event::parse_content` now runs the same checks, and also
+   requires exactly one message in the `ciphertext` map; the serde type
+   still does not compare the recipient with the device's own key (item 3).
+9. **Compare-and-swap on the stored generation** (S3.5). Each backend's
+   `save_pending_changes` writes the account pickle without comparing the
+   stored generation with `Account::hybrid_pending_write`'s base. Two
+   processes or tabs with their own cached account still overwrite each
+   other.
+10. **The bindings' surface** (S3.7, S3.8): `hybrid_retire_after_restore`,
+    `hybrid_prekeys_need_retirement` and the prekey counts are not exposed
+    by the wasm or ffi bindings, so an application cannot yet retire a
+    classical or restored device's keys.
+11. **Rotation runs only when key counts arrive.** With no sync, no tick
+    runs; section 11's hour after use and the 14-day erasure are met at the
+    next upload response or sync. A client timer at
+    `PrekeyStore::next_deadline` is S3.7's, if wanted.
+12. **Failures are logged, not returned.** `update_key_counts` and
+    `keys_for_upload` are infallible upstream; a refusal from the prekey
+    store there is a `warn!` and the keys are not made or uploaded (fail
+    closed). Pickling the account panics only if a write cannot be
+    prepared, which needs the system's randomness to fail or 2^53 writes.
+13. **SQLite and IndexedDB** are checked by compiling, and the pickle by a
+    JSON and named-MessagePack round trip; neither store was run with a
+    prekey store in it. S3.5 adds the store integration tests.
+14. **Not yet run against a homeserver.** The upload body's shape is
+    checked against the one `infra/matrix-local/proof.mjs` shows Synapse
+    accepting, but the body itself was not posted to one. The prekey ids
+    are 16 random bytes in unpadded standard base64, so they can contain
+    `+` and `/`.
 
 ## Pins
 
@@ -262,13 +344,13 @@ exits non-zero. Re-running is safe:
    (`cargo test --lib`) with the feature off and on, as the regression gate.
    Feature off must be exactly upstream's result at the pin: 474 passed, 0
    failed, and upstream's own ignored test (named in `verify.sh`). Feature on
-   must report every one of those tests with the same outcome, except the four
+   must report every one of those tests with the same outcome, except the five
    in `ignored_with_feature`, which are ignored: a test that vanishes,
    appears, fails or is ignored without being listed fails the check. At this
-   revision feature on is 470 passed, 0 failed, 5 ignored.
+   revision feature on is 469 passed, 0 failed, 6 ignored.
 8. **The series' tests.** It runs `series-tests/` with the feature off and
    on and requires exactly the tests named in `series_tests_off` and
-   `series_tests_on` to run and pass (4 and 15 at this revision).
+   `series_tests_on` to run and pass (4 and 29 at this revision).
 
 The containment step prints the counter split into production and test
 lines: test lines are those in upstream files under `tests/` directories or
@@ -323,9 +405,9 @@ tripwires means the series is **not contained**, and the work must escalate
 - The account, session and replay state cannot be committed in one atomic
   transaction on IndexedDB.
 
-The current series changes 254 lines inside upstream files: 240 in
-matrix-rust-sdk and 14 in matrix-sdk-crypto-wasm; 248 production lines and 6
-test lines. (Before the series' tests moved to `series-tests/` it was 749,
+The current series changes 422 lines inside upstream files: 405 in
+matrix-rust-sdk and 17 in matrix-sdk-crypto-wasm; 415 production lines and 7
+test lines. (Before S3.3 it was 254: 248 production, 6 test.) (Before the series' tests moved to `series-tests/` it was 749,
 about 480 of them tests.)
 
 ## CI

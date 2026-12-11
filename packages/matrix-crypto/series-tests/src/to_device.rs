@@ -78,8 +78,8 @@ mod hybrid {
         let ToDeviceEncryptedEventContent::XOlmMlkem768V3(c) = &parsed else {
             panic!("not the hybrid variant: {parsed:?}")
         };
-        assert_eq!((c.olm.sender_key, c.olm.recipient_key), (alice, bob));
-        assert_eq!(c.olm.ciphertext, pre_key);
+        assert_eq!((c.sender_key, c.recipient_key), (alice, bob));
+        assert_eq!(c.message, pre_key);
         let kem = c.kem.as_ref().unwrap();
         assert_eq!((kem.key_id.as_str(), &kem.ciphertext), ("kid1", &ct));
 
@@ -116,7 +116,7 @@ mod hybrid {
         let ToDeviceEncryptedEventContent::XOlmMlkem768V3(c) = &parsed else {
             panic!("not the hybrid variant: {parsed:?}")
         };
-        assert_eq!(c.olm.ciphertext, normal);
+        assert_eq!(c.message, normal);
         assert!(c.kem.is_none());
 
         let ours = serde_json::to_string(&parsed).unwrap();
