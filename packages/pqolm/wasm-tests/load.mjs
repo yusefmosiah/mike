@@ -1,4 +1,5 @@
-// Loads the two WebAssembly builds that verify.sh makes with wasm-pack:
+// Loads the two WebAssembly builds that verify.sh makes with wasm-pack (both
+// with `--features wasm`, which compiles the exports):
 // the shipped surface (target/wasm/node) and the known-answer build
 // (target/wasm/kat-node, `--features kat`).
 import { createRequire } from 'node:module';

@@ -50,7 +50,8 @@ run cargo fmt --check
 run cargo clippy --locked --all-targets --all-features -- -D warnings
 run cargo clippy --locked --lib -- -D warnings
 run cargo clippy --locked --lib --target wasm32-unknown-unknown -- -D warnings
-run cargo clippy --locked --lib --target wasm32-unknown-unknown --features kat -- -D warnings
+run cargo clippy --locked --lib --target wasm32-unknown-unknown --features wasm -- -D warnings
+run cargo clippy --locked --lib --target wasm32-unknown-unknown --features wasm,kat -- -D warnings
 run cargo test --locked
 
 # ---- The vector files: regenerated from their fixed inputs, byte for byte,
@@ -70,13 +71,20 @@ run "$vectors" check vectors/handshake/go.json
 run "$vectors" check vectors/handshake/wrappers.json
 run "$vectors" check-negative vectors/handshake/negative.json
 
-# ---- WebAssembly: the shipped build and the known-answer build, then the
-# Node tests against both (handshake, section 10 refusals, the export list,
-# NIST ACVP and Wycheproof inside the wasm build, the handshake vectors).
-run wasm-pack build --mode no-install --target nodejs --no-pack --out-name pqolm --out-dir target/wasm/node . -- --locked
-run wasm-pack build --mode no-install --target nodejs --no-pack --out-name pqolm --out-dir target/wasm/kat-node . -- --locked --features kat
-run wasm-pack build --mode no-install --target web --no-pack --out-name pqolm --out-dir target/wasm/web . -- --locked
+# ---- WebAssembly: the shipped build and the known-answer build (both with
+# the `wasm` feature, which compiles the wasm-bindgen exports), then the Node
+# tests against both (handshake, section 10 refusals, the export list, NIST
+# ACVP and Wycheproof inside the wasm build, the handshake vectors).
+run wasm-pack build --mode no-install --target nodejs --no-pack --out-name pqolm --out-dir target/wasm/node . -- --locked --features wasm
+run wasm-pack build --mode no-install --target nodejs --no-pack --out-name pqolm --out-dir target/wasm/kat-node . -- --locked --features wasm,kat
+run wasm-pack build --mode no-install --target web --no-pack --out-name pqolm --out-dir target/wasm/web . -- --locked --features wasm
 run node --test wasm-tests/*.test.mjs
+# Without the feature (how another crate links this one) the module carries
+# none of those exports; with it, it does (the check's positive control).
+run cargo build --locked --lib --target wasm32-unknown-unknown --target-dir target/exports
+run node wasm-tests/exports.mjs target/exports/wasm32-unknown-unknown/debug/pqolm.wasm none
+run cargo build --locked --lib --target wasm32-unknown-unknown --target-dir target/exports --features wasm
+run node wasm-tests/exports.mjs target/exports/wasm32-unknown-unknown/debug/pqolm.wasm some
 
 # ---- Go: a second implementation of the derivation, on the standard library.
 cd "$root/gocross"
