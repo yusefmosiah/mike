@@ -1,9 +1,18 @@
 // Authorising an identity reset: what must hold before the backend
 // completes the password stage, the order of audit, notice and release, the
-// durable limit, and that nothing secret is written anywhere.
+// durable rolling limit, closing the session afterwards (on finish, at the
+// deadline, before the next reset), and that nothing secret is written
+// anywhere.
 import { describe, expect, it, vi } from "vitest";
 import type { Db } from "../../../lib/db";
-import { authorizeIdentityReset, IDENTITY_RESET_WINDOW_MS } from "../matrixIdentity.reset";
+import {
+  authorizeIdentityReset,
+  closeDueIdentityReset,
+  finishIdentityReset,
+  IDENTITY_RESET_CLOSE_AFTER_SECONDS,
+  IDENTITY_RESET_WINDOW_SECONDS,
+} from "../matrixIdentity.reset";
+import { DbJobDeferredError } from "../../../lib/dbq/types";
 import type { ResetNoticeSender } from "../matrixIdentity.notice";
 import { resetNoticeSender, resetNoticeText } from "../matrixIdentity.notice";
 import { testBridge, userIdOf } from "./bridge";
@@ -29,10 +38,23 @@ async function setup(options: { accept?: boolean } = {}) {
   const alice = await t.provision(ALICE);
   const { sender, sent } = notices(options.accept ?? true);
   t.hs.openSession("S1");
+  const scheduled: Array<{ accountId: string; runAt: Date }> = [];
+  const scheduleClose = async (accountId: string, runAt: Date) => {
+    scheduled.push({ accountId, runAt });
+  };
   const reset = (session: unknown = "S1", userId = ALICE) =>
-    authorizeIdentityReset(db, { userId, session, network: "203.0.113.0/24" }, { ...t.overrides, notice: sender });
-  return { t, alice, sender, sent, reset };
+    authorizeIdentityReset(db, { userId, session, network: "203.0.113.0/24" }, { ...t.overrides, notice: sender, scheduleClose });
+  const finish = (session: unknown = "S1", userId = ALICE) => finishIdentityReset(db, { userId, session }, t.overrides);
+  const sinkId = () => {
+    const sink = t.memory.rows().find((r) => r.kind === "reset_sink");
+    return sink ? userIdOf(sink) : null;
+  };
+  return { t, alice, sender, sent, reset, finish, scheduled, sinkId };
 }
+
+/** What the person's own client gets when it repeats its upload with the session. */
+const personRetry = (t: ReturnType<typeof testBridge>, session: string, row: Parameters<typeof userIdOf>[0]) =>
+  t.hs.sessions.get(session)?.completedFor === userIdOf(row);
 
 describe("authorizeIdentityReset", () => {
   it("completes the password stage of the caller's session for the caller's own account", async () => {
@@ -51,7 +73,12 @@ describe("authorizeIdentityReset", () => {
     // Read without a password, submitted once, confirmed without a password.
     const stages = t.hs.calls.filter((c) => c.op === "uiaPasswordStage").map((c) => (c.args as { withPassword: boolean }).withPassword);
     expect(stages).toEqual([false, true, false]);
-    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_window_count).toBe(1);
+    const row = t.memory.rows().find((r) => r.id === alice.id)!;
+    expect(row.identity_reset_times).toHaveLength(1);
+    // The session is recorded, sealed, to be closed two minutes later at the latest.
+    expect(row.identity_reset_session_ciphertext).toEqual(expect.any(String));
+    expect(row.identity_reset_session_ciphertext).not.toContain("S1");
+    expect(Date.parse(row.identity_reset_session_close_after!) - Date.parse("2026-12-11T10:00:00.000Z")).toBe(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
   });
 
   it("audits, then sends the notice, then releases: nothing is released without both", async () => {
@@ -76,17 +103,28 @@ describe("authorizeIdentityReset", () => {
     expect(order).toEqual(["audit", "notice", "release"]);
   });
 
-  it("releases nothing when the audit cannot be written", async () => {
-    const { t, reset } = await setup();
+  it("releases nothing when the audit cannot be written, and closes the session", async () => {
+    const { t, alice, reset, sinkId } = await setup();
     t.failAudit();
     expect(await reset()).toMatchObject({ ok: false, kind: "error" });
-    expect(t.hs.sessions.get("S1")!.completedFor).toBeNull();
+    expect(personRetry(t, "S1", alice)).toBe(false);
+    expect(t.hs.sessions.get("S1")!.completedFor).toBe(sinkId());
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_session_ciphertext).toBeNull();
   });
 
-  it("releases nothing when the notice is not accepted", async () => {
-    const { t, reset } = await setup({ accept: false });
+  it("releases nothing when the notice is not accepted, or the close cannot be scheduled", async () => {
+    const { t, alice, reset } = await setup({ accept: false });
     expect(await reset()).toMatchObject({ ok: false, kind: "error" });
-    expect(t.hs.sessions.get("S1")!.completedFor).toBeNull();
+    expect(personRetry(t, "S1", alice)).toBe(false);
+    const other = await setup();
+    t.hs.openSession("S2");
+    const unscheduled = await authorizeIdentityReset(
+      db,
+      { userId: ALICE, session: "S1", network: null },
+      { ...other.t.overrides, notice: other.sender, scheduleClose: async () => { throw new Error("queue down"); } },
+    );
+    expect(unscheduled).toMatchObject({ ok: false, kind: "error" });
+    expect(personRetry(other.t, "S1", other.alice)).toBe(false);
   });
 
   it("is refused, typed, while no notice sender is configured (as in this repository today)", async () => {
@@ -155,7 +193,7 @@ describe("authorizeIdentityReset", () => {
     expect(t.hs.sessions.get("S1")!.completedFor).not.toBe(userIdOf(alice));
   });
 
-  it("does not submit again for a session that is already complete", async () => {
+  it("does not submit again when the same request is repeated (a lost answer)", async () => {
     const { t, reset } = await setup();
     await reset();
     const before = t.hs.calls.length;
@@ -164,17 +202,43 @@ describe("authorizeIdentityReset", () => {
     expect(t.audits).toHaveLength(1);
   });
 
-  it("allows three a day, durably, then answers rate limited until the window has passed", async () => {
-    const { t, reset } = await setup();
-    for (const id of ["S1", "S2", "S3"]) {
+  it("refuses, and records, a session already completed that is not this account's recorded reset", async () => {
+    const { t, alice, reset } = await setup();
+    const bob = await t.provision(BOB);
+    t.hs.sessions.get("S1")!.completedFor = userIdOf(bob);
+    expect(await reset()).toMatchObject({ ok: false, kind: "conflict", code: "identity_reset_session_used" });
+    expect(t.audits).toEqual([
+      {
+        userId: ALICE,
+        action: "chat.identity_reset.refused",
+        status: "failed",
+        surface: "chat",
+        detail: { matrix_account_id: alice.id, reason: "session_already_completed", network: "203.0.113.0/24" },
+      },
+    ]);
+    expect(t.hs.calls.filter((c) => c.op === "uiaPasswordStage" && (c.args as { withPassword: boolean }).withPassword)).toEqual([]);
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_times).toEqual([]);
+  });
+
+  it("allows three in any rolling 24 hours, in the row's own time, then answers rate limited", async () => {
+    const { t, reset, finish } = await setup();
+    for (const [i, id] of ["S1", "S2", "S3"].entries()) {
       t.hs.openSession(id);
       expect(await reset(id)).toEqual({ ok: true, data: { status: "authorized" } });
+      expect(await finish(id)).toEqual({ ok: true, data: { status: "closed" } });
+      if (i < 2) t.advance(60 * 60 * 1000);
     }
     t.hs.openSession("S4");
+    // Just before the first reset leaves the 24 hours: still three inside.
+    t.advance(IDENTITY_RESET_WINDOW_SECONDS * 1000 - 2 * 60 * 60 * 1000 - 1);
     expect(await reset("S4")).toMatchObject({ ok: false, code: "identity_reset_rate_limited" });
     expect(t.hs.sessions.get("S4")!.completedFor).toBeNull();
-    t.advance(IDENTITY_RESET_WINDOW_MS);
+    // A fixed window from the first reset would now allow three more; a rolling one allows one.
+    t.advance(2);
     expect(await reset("S4")).toEqual({ ok: true, data: { status: "authorized" } });
+    await finish("S4");
+    t.hs.openSession("S5");
+    expect(await reset("S5")).toMatchObject({ ok: false, code: "identity_reset_rate_limited" });
   });
 
   it("raises an alert and releases nothing more when the homeserver refuses the stored password", async () => {
@@ -182,7 +246,82 @@ describe("authorizeIdentityReset", () => {
     t.hs.accounts.get(userIdOf(alice))!.password = "changed-behind-our-back";
     expect(await reset()).toMatchObject({ ok: false, kind: "error" });
     expect(t.logs.some((l) => l.message.startsWith("ALERT stored re-authentication password was refused"))).toBe(true);
-    expect(t.audits.map((a) => a.action)).toEqual(["chat.identity_reset.authorized", "chat.identity_reset.failed"]);
+    expect(t.audits.map((a) => a.action)).toEqual(["chat.identity_reset.authorized", "chat.identity_reset.failed", "chat.identity_reset.closed"]);
+    expect(personRetry(t, "S1", alice)).toBe(false);
+  });
+
+  it("closes the session when the client reports it finished: the person's own retry no longer works", async () => {
+    const { t, alice, reset, finish, scheduled, sinkId } = await setup();
+    await reset();
+    expect(personRetry(t, "S1", alice)).toBe(true);
+    expect(scheduled).toEqual([{ accountId: alice.id, runAt: new Date(Date.parse("2026-12-11T10:00:00.000Z") + IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000) }]);
+    expect(await finish()).toEqual({ ok: true, data: { status: "closed" } });
+    expect(personRetry(t, "S1", alice)).toBe(false);
+    expect(t.hs.sessions.get("S1")!.completedFor).toBe(sinkId());
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_session_ciphertext).toBeNull();
+    expect(t.audits.map((a) => a.action)).toEqual(["chat.identity_reset.authorized", "chat.identity_reset.closed"]);
+    // Idempotent.
+    expect(await finish()).toEqual({ ok: true, data: { status: "closed" } });
+    expect(t.memory.rows().filter((r) => r.kind === "reset_sink")).toHaveLength(1);
+  });
+
+  it("finishes only the caller's own recorded session", async () => {
+    const { t, alice, reset, finish } = await setup();
+    await t.provision(BOB);
+    await reset();
+    expect(await finish("S1", BOB)).toEqual({ ok: true, data: { status: "closed" } });
+    expect(personRetry(t, "S1", alice)).toBe(true);
+    expect(await finish("OTHER")).toMatchObject({ ok: false, code: "identity_reset_session_invalid" });
+    expect(personRetry(t, "S1", alice)).toBe(true);
+  });
+
+  it("closes the session at the deadline even when the client never reports back", async () => {
+    const { t, alice, reset, sinkId } = await setup();
+    await reset();
+    const job = { payload: { matrix_account_id: alice.id } };
+    await expect(closeDueIdentityReset(db, job, t.overrides)).rejects.toBeInstanceOf(DbJobDeferredError);
+    expect(personRetry(t, "S1", alice)).toBe(true);
+    t.advance(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
+    await closeDueIdentityReset(db, job, t.overrides);
+    expect(t.hs.sessions.get("S1")!.completedFor).toBe(sinkId());
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_session_ciphertext).toBeNull();
+    // Nothing left to do: a second run is a no-op.
+    const before = t.hs.calls.length;
+    await closeDueIdentityReset(db, job, t.overrides);
+    expect(t.hs.calls.length).toBe(before);
+  });
+
+  it("retries the deadline job when the homeserver fails, and defers while the bridge is off", async () => {
+    const { t, alice, reset } = await setup();
+    await reset();
+    t.advance(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
+    t.hs.failNext("uiaSubmit", { kind: "server_error", status: 502 });
+    const job = { payload: { matrix_account_id: alice.id } };
+    await expect(closeDueIdentityReset(db, job, t.overrides)).rejects.toThrow("identity-reset session not closed");
+    expect(personRetry(t, "S1", alice)).toBe(true);
+    await expect(closeDueIdentityReset(db, job, { ...t.overrides, config: null })).rejects.toBeInstanceOf(DbJobDeferredError);
+    await closeDueIdentityReset(db, job, t.overrides);
+    expect(personRetry(t, "S1", alice)).toBe(false);
+  });
+
+  it("closes an earlier reset's session before authorising the next one", async () => {
+    const { t, alice, reset } = await setup();
+    await reset();
+    t.hs.openSession("S2");
+    expect(await reset("S2")).toEqual({ ok: true, data: { status: "authorized" } });
+    expect(personRetry(t, "S1", alice)).toBe(false);
+    expect(personRetry(t, "S2", alice)).toBe(true);
+  });
+
+  it("creates one sink per home, owned by no one, with its password sealed and no device", async () => {
+    const { t, reset, finish } = await setup();
+    await reset();
+    await finish();
+    const sinks = t.memory.rows().filter((r) => r.kind === "reset_sink");
+    expect(sinks).toHaveLength(1);
+    expect(sinks[0]).toMatchObject({ owner_user_id: null, state: "active", reauth_secret_ciphertext: expect.any(String) });
+    expect(t.hs.accounts.get(userIdOf(sinks[0]))!.devices).toEqual([]);
+    expect(t.hs.accounts.get(userIdOf(sinks[0]))!.admin).toBe(false);
   });
 
   it("answers inert while the bridge is off, and typed refusals for a missing or closed account", async () => {
@@ -210,7 +349,7 @@ describe("authorizeIdentityReset", () => {
     await reset("S2");
     const text = JSON.stringify([t.audits, t.logs, sent, t.hs.calls]);
     expect(text).not.toContain(password);
-    expect(JSON.stringify([t.audits, t.logs, sent])).not.toContain("S1");
+    expect(JSON.stringify([t.audits, t.logs, sent, t.memory.rows()])).not.toContain("S1");
   });
 });
 

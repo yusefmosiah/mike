@@ -8,6 +8,7 @@
 //   POST   /matrix/devices/remove-all  remove every device: "sign out of chat everywhere" (recent sign-in)
 //   POST   /matrix/identity-reset      complete the password stage of the caller's own
 //                                      reset challenge { session }                         (recent sign-in)
+//   POST   /matrix/identity-reset/finish  the replacement is done: close that session now { session }
 //   POST   /matrix/contacts/resolve    chat ids of colleagues in one organisation the caller belongs to
 //
 // All are for the signed-in caller only (requireAuth; cookie requests from an
@@ -31,6 +32,7 @@ import { sendServiceFailure } from "../../lib/serviceResult";
 import {
   authorizeIdentityReset,
   coarseNetwork,
+  finishIdentityReset,
   createMatrixSession,
   getMatrixAccount,
   IDENTITY_RESET_RATE_LIMITED,
@@ -89,6 +91,7 @@ const devicesWriteLimiter = perAccount("devices-write", HOUR, 20);
 // The durable limit is three a day per account (matrixIdentity.reset.ts);
 // this one keeps a flood of refused attempts off the homeserver.
 const resetLimiter = perAccount("identity-reset", HOUR, 10);
+const resetFinishLimiter = perAccount("identity-reset-finish", HOUR, 30);
 const contactsLimiter = perAccount("contacts", 60_000, 30);
 
 matrixIdentityRouter.get(
@@ -200,6 +203,25 @@ matrixIdentityRouter.post(
       }
       return void sendServiceFailure(res, result);
     }
+    res.json(result.data);
+  }),
+);
+
+// Closing a session only takes a capability away, so it asks for no fresh
+// sign-in: a client must always be able to report its reset finished.
+matrixIdentityRouter.post(
+  "/identity-reset/finish",
+  noStore,
+  requireAuth,
+  requireEnabled,
+  resetFinishLimiter,
+  requireMfaIfEnrolled,
+  asyncRoute(async (req, res) => {
+    const result = await finishIdentityReset(createDb(), {
+      userId: res.locals.userId as string,
+      session: (req.body as { session?: unknown } | undefined)?.session,
+    });
+    if (!result.ok) return void sendServiceFailure(res, result);
     res.json(result.data);
   }),
 );

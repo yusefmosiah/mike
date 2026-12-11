@@ -1060,14 +1060,17 @@ export interface MatrixDevicesRemovedResponse {
  * 401 answer to the client's own upload of its new cross-signing keys
  * (`POST /_matrix/client/v3/keys/device_signing/upload`). The backend
  * completes that session's password stage server-to-server; the client then
- * repeats the same upload with `auth: { session }`. Needs a sign-in in the
- * last five minutes and MFA when enrolled; at most three a day.
+ * repeats the same upload with `auth: { session }` at once: the backend
+ * closes the session two minutes after authorising it at the latest, then
+ * call POST /matrix/identity-reset/finish. Needs a sign-in in the last five
+ * minutes (both factors when MFA is enrolled); at most three in any 24 hours.
  *
  * Typed refusals: `409 identity_reset_unavailable` (this account has no
  * reset: a new chat account is the only way), `409
  * identity_reset_not_configured` (the server cannot send the notice email,
- * so it allows no reset), `400 identity_reset_session_invalid`, `429
- * identity_reset_rate_limited`.
+ * so it allows no reset), `400 identity_reset_session_invalid`, `409
+ * identity_reset_session_used` (the session was already completed; start
+ * again), `429 identity_reset_rate_limited`.
  */
 export interface MatrixIdentityResetRequest {
   session: string;
@@ -1075,6 +1078,17 @@ export interface MatrixIdentityResetRequest {
 
 export interface MatrixIdentityResetResponse {
   status: "authorized";
+}
+
+/**
+ * POST /matrix/identity-reset/finish, body `MatrixIdentityResetRequest`
+ * with the same session: the replacement is done (or given up), so the
+ * backend closes the session now. Idempotent; `400
+ * identity_reset_session_invalid` when it is not the caller's recorded
+ * session.
+ */
+export interface MatrixIdentityResetFinishResponse {
+  status: "closed";
 }
 
 /**

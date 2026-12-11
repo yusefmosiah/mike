@@ -9,7 +9,7 @@ import type {
   UiaSessionState,
 } from "../matrixIdentity.homeserver";
 import type { MatrixAccountRow } from "../matrixIdentity.shared";
-import { resetWindow, type AccountStore, type NewAccount, type StoreResult } from "../matrixIdentity.store";
+import type { AccountStore, NewAccount, StoreResult } from "../matrixIdentity.store";
 
 export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => Date = () => new Date()) {
   const rows: MatrixAccountRow[] = seed.map((row) => ({ ...row }));
@@ -62,8 +62,11 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
         conflict_detected_at: null,
         deactivation_requested_at: null,
         deactivated_at: null,
-        identity_reset_window_started_at: null,
-        identity_reset_window_count: 0,
+        identity_reset_times: [],
+        identity_reset_session_ciphertext: null,
+        identity_reset_session_iv: null,
+        identity_reset_session_tag: null,
+        identity_reset_session_close_after: null,
       };
       rows.push(row);
       return { ok: true, data: copy(row) };
@@ -165,28 +168,88 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
         reauth_secret_ciphertext: null,
         reauth_secret_iv: null,
         reauth_secret_tag: null,
+        identity_reset_times: [],
+        identity_reset_session_ciphertext: null,
+        identity_reset_session_iv: null,
+        identity_reset_session_tag: null,
+        identity_reset_session_close_after: null,
       });
       return { ok: true, data: copy(row) };
     },
-    async takeResetSlot(read, now, max, windowMs) {
+    // As public.matrix_take_identity_reset_slot does, with the fake clock for database time.
+    async takeResetSlot(id, sealed, limits) {
       const injected = fail("takeResetSlot");
       if (injected) return injected;
-      const window = resetWindow(read, now, windowMs);
-      if (window.count >= max) return { ok: true, data: "limited" as const };
-      const row = rows.find(
-        (r) =>
-          r.id === read.id &&
-          r.state === "active" &&
-          r.identity_reset_window_count === read.identity_reset_window_count &&
-          r.identity_reset_window_started_at === read.identity_reset_window_started_at,
-      );
-      if (!row) return { ok: true, data: null };
-      if (window.fresh) {
-        row.identity_reset_window_started_at = now.toISOString();
-        row.identity_reset_window_count = 1;
-      } else {
-        row.identity_reset_window_count = window.count + 1;
+      const row = rows.find((r) => r.id === id && r.kind === "person" && r.state === "active");
+      if (!row) return { ok: true, data: "not_active" as const };
+      if (row.identity_reset_session_ciphertext !== null) return { ok: true, data: "pending" as const };
+      const now = clock().getTime();
+      const recent = (row.identity_reset_times as string[]).filter((t) => Date.parse(t) > now - limits.windowSeconds * 1000);
+      if (recent.length >= limits.max) return { ok: true, data: "limited" as const };
+      Object.assign(row, {
+        identity_reset_times: [...recent, new Date(now).toISOString()],
+        ...sealed,
+        identity_reset_session_close_after: new Date(now + limits.closeAfterSeconds * 1000).toISOString(),
+      });
+      return { ok: true, data: "taken" as const };
+    },
+    async clearResetSession(id, ciphertext) {
+      const injected = fail("clearResetSession");
+      if (injected) return injected;
+      const row = rows.find((r) => r.id === id && r.identity_reset_session_ciphertext === ciphertext);
+      if (!row) return { ok: true, data: false };
+      Object.assign(row, {
+        identity_reset_session_ciphertext: null,
+        identity_reset_session_iv: null,
+        identity_reset_session_tag: null,
+        identity_reset_session_close_after: null,
+      });
+      return { ok: true, data: true };
+    },
+    async findById(id) {
+      const row = rows.find((r) => r.id === id);
+      return { ok: true, data: row ? copy(row) : null };
+    },
+    async findSink(serverName) {
+      const injected = fail("findSink");
+      if (injected) return injected;
+      const row = rows.find((r) => r.kind === "reset_sink" && r.server_name === serverName);
+      return { ok: true, data: row ? copy(row) : null };
+    },
+    async insertSink(sink) {
+      if (rows.some((r) => (r.kind === "reset_sink" && r.server_name === sink.serverName) || (r.server_name === sink.serverName && r.localpart === sink.localpart))) {
+        return { ok: true, data: "duplicate" as const };
       }
+      const now = clock().toISOString();
+      const row: MatrixAccountRow = {
+        id: sink.id,
+        kind: "reset_sink",
+        owner_user_id: null,
+        server_name: sink.serverName,
+        localpart: sink.localpart,
+        state: "provisioning",
+        ...sink.sealed,
+        provisioning_attempts: 0,
+        provisioning_lease_until: null,
+        created_at: now,
+        updated_at: now,
+        provisioned_at: null,
+        conflict_detected_at: null,
+        deactivation_requested_at: null,
+        deactivated_at: null,
+        identity_reset_times: [],
+        identity_reset_session_ciphertext: null,
+        identity_reset_session_iv: null,
+        identity_reset_session_tag: null,
+        identity_reset_session_close_after: null,
+      };
+      rows.push(row);
+      return { ok: true, data: copy(row) };
+    },
+    async markSinkActive(id, now) {
+      const row = rows.find((r) => r.id === id && r.kind === "reset_sink" && r.state === "provisioning");
+      if (!row) return { ok: true, data: null };
+      Object.assign(row, { state: "active", provisioned_at: now.toISOString(), updated_at: now.toISOString() });
       return { ok: true, data: copy(row) };
     },
   };
@@ -203,7 +266,9 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
         | "findAllForOwner"
         | "beginDeactivation"
         | "markDeactivated"
-        | "takeResetSlot",
+        | "takeResetSlot"
+        | "clearResetSession"
+        | "findSink",
     ) {
       failNext = op;
     },

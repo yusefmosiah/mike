@@ -10,7 +10,7 @@ import {
   MATRIX_ACCOUNT_COLUMNS,
   type MatrixAccountRow,
 } from "./matrixIdentity.shared";
-import type { SealedSecret } from "./matrixIdentity.secrets";
+import type { SealedResetSession, SealedSecret } from "./matrixIdentity.secrets";
 
 export type StoreResult<T> = { ok: true; data: T } | { ok: false; error: unknown };
 
@@ -52,28 +52,27 @@ export interface AccountStore {
   /** deactivating -> deactivated, dropping any stored re-authentication secret. */
   markDeactivated(id: string, now: Date): Promise<StoreResult<MatrixAccountRow | null>>;
   /**
-   * Take one identity reset from the row's 24-hour window: a new window when
-   * the last one ran out, otherwise one more in it while under `max`.
-   * `limited` when the window is full; null when the row moved meanwhile
-   * (compare-and-set on the window the caller read).
+   * Take one identity reset for an active person row and record its session
+   * to close, in one locked step in database time
+   * (public.matrix_take_identity_reset_slot): `taken`; `limited` when `max`
+   * resets fall within the last `windowSeconds`; `pending` while a previous
+   * reset's session is not closed yet; `not_active` when the row is not an
+   * active person row.
    */
   takeResetSlot(
-    row: MatrixAccountRow,
-    now: Date,
-    max: number,
-    windowMs: number,
-  ): Promise<StoreResult<MatrixAccountRow | "limited" | null>>;
-}
-
-/** Whether the row's reset window still runs at `now`, and how many it holds. */
-export function resetWindow(
-  row: Pick<MatrixAccountRow, "identity_reset_window_started_at" | "identity_reset_window_count">,
-  now: Date,
-  windowMs: number,
-): { fresh: boolean; count: number } {
-  const started = row.identity_reset_window_started_at ? Date.parse(row.identity_reset_window_started_at) : Number.NaN;
-  const fresh = !Number.isFinite(started) || now.getTime() - started >= windowMs;
-  return { fresh, count: fresh ? 0 : row.identity_reset_window_count };
+    id: string,
+    sealed: SealedResetSession,
+    limits: { max: number; windowSeconds: number; closeAfterSeconds: number },
+  ): Promise<StoreResult<"taken" | "limited" | "pending" | "not_active">>;
+  /** Forget a reset session once it is closed: compare-and-set on the sealed value the caller read. */
+  clearResetSession(id: string, ciphertext: string): Promise<StoreResult<boolean>>;
+  findById(id: string): Promise<StoreResult<MatrixAccountRow | null>>;
+  /** The home's reset sink, if it has one. */
+  findSink(serverName: string): Promise<StoreResult<MatrixAccountRow | null>>;
+  /** Insert the home's reset sink as `provisioning` with its sealed password; `duplicate` when it exists. */
+  insertSink(sink: { id: string; serverName: string; localpart: string; sealed: SealedSecret }): Promise<StoreResult<MatrixAccountRow | "duplicate">>;
+  /** The sink is registered: provisioning -> active. */
+  markSinkActive(id: string, now: Date): Promise<StoreResult<MatrixAccountRow | null>>;
 }
 
 const UNIQUE_VIOLATION = "23505";
@@ -234,6 +233,12 @@ export function dbAccountStore(db: Db): AccountStore {
           reauth_secret_ciphertext: null,
           reauth_secret_iv: null,
           reauth_secret_tag: null,
+          // A tombstone keeps no reset history and no session.
+          identity_reset_times: [],
+          identity_reset_session_ciphertext: null,
+          identity_reset_session_iv: null,
+          identity_reset_session_tag: null,
+          identity_reset_session_close_after: null,
         })
         .eq("id", id)
         .eq("state", "deactivating")
@@ -243,23 +248,81 @@ export function dbAccountStore(db: Db): AccountStore {
       return { ok: true, data: (data as MatrixAccountRow | null) ?? null };
     },
 
-    async takeResetSlot(row, now, max, windowMs) {
-      const window = resetWindow(row, now, windowMs);
-      if (window.count >= max) return { ok: true, data: "limited" };
-      let query = table()
-        .update(
-          window.fresh
-            ? { identity_reset_window_started_at: now.toISOString(), identity_reset_window_count: 1, updated_at: now.toISOString() }
-            : { identity_reset_window_count: window.count + 1, updated_at: now.toISOString() },
-        )
-        .eq("id", row.id)
-        .eq("state", "active")
-        .eq("identity_reset_window_count", row.identity_reset_window_count);
-      query =
-        row.identity_reset_window_started_at === null
-          ? query.is("identity_reset_window_started_at", null)
-          : query.eq("identity_reset_window_started_at", row.identity_reset_window_started_at);
-      const { data, error } = await query.select(MATRIX_ACCOUNT_COLUMNS).maybeSingle();
+    async takeResetSlot(id, sealed, limits) {
+      const { data, error } = await db.rpc("matrix_take_identity_reset_slot", {
+        p_account_id: id,
+        p_max: limits.max,
+        p_window: `${limits.windowSeconds} seconds`,
+        p_close_after: `${limits.closeAfterSeconds} seconds`,
+        p_session_ciphertext: sealed.identity_reset_session_ciphertext,
+        p_session_iv: sealed.identity_reset_session_iv,
+        p_session_tag: sealed.identity_reset_session_tag,
+      });
+      if (error) return { ok: false, error };
+      if (data === "taken" || data === "limited" || data === "pending" || data === "not_active") return { ok: true, data };
+      return { ok: false, error: new Error("unexpected answer from matrix_take_identity_reset_slot") };
+    },
+
+    async clearResetSession(id, ciphertext) {
+      const { data, error } = await table()
+        .update({
+          identity_reset_session_ciphertext: null,
+          identity_reset_session_iv: null,
+          identity_reset_session_tag: null,
+          identity_reset_session_close_after: null,
+        })
+        .eq("id", id)
+        .eq("identity_reset_session_ciphertext", ciphertext)
+        .select("id")
+        .maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, data: data !== null };
+    },
+
+    async findById(id) {
+      const { data, error } = await table().select(MATRIX_ACCOUNT_COLUMNS).eq("id", id).maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data as MatrixAccountRow | null) ?? null };
+    },
+
+    async findSink(serverName) {
+      const { data, error } = await table()
+        .select(MATRIX_ACCOUNT_COLUMNS)
+        .eq("server_name", serverName)
+        .eq("kind", "reset_sink")
+        .maybeSingle();
+      if (error) return { ok: false, error };
+      return { ok: true, data: (data as MatrixAccountRow | null) ?? null };
+    },
+
+    async insertSink(sink) {
+      const { data, error } = await table()
+        .insert({
+          id: sink.id,
+          kind: "reset_sink",
+          owner_user_id: null,
+          server_name: sink.serverName,
+          localpart: sink.localpart,
+          state: "provisioning",
+          ...sink.sealed,
+        })
+        .select(MATRIX_ACCOUNT_COLUMNS)
+        .single();
+      if (error) {
+        if ((error as { code?: unknown }).code === UNIQUE_VIOLATION) return { ok: true, data: "duplicate" };
+        return { ok: false, error };
+      }
+      return { ok: true, data: data as MatrixAccountRow };
+    },
+
+    async markSinkActive(id, now) {
+      const { data, error } = await table()
+        .update({ state: "active", provisioned_at: now.toISOString(), updated_at: now.toISOString() })
+        .eq("id", id)
+        .eq("kind", "reset_sink")
+        .eq("state", "provisioning")
+        .select(MATRIX_ACCOUNT_COLUMNS)
+        .maybeSingle();
       if (error) return { ok: false, error };
       return { ok: true, data: (data as MatrixAccountRow | null) ?? null };
     },

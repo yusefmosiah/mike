@@ -24,13 +24,67 @@
 -- * A row in `active`, `deactivating` or `deactivated` cannot be deleted,
 --   and a closing or closed row cannot be reopened.
 --
--- identity_reset_window_*: identity resets taken in the current 24-hour
--- window, compare-and-set by the backend, so the limit holds across
--- processes and restarts.
+-- Identity resets (docs/matrix-identity.md, "Identity reset"):
+--
+-- * identity_reset_times: when this account's recent identity resets were
+--   authorised, in database time. At most three in any rolling 24 hours,
+--   taken by public.matrix_take_identity_reset_slot under a row lock, so the
+--   limit holds across processes and restarts.
+-- * identity_reset_session_*: the homeserver's interactive-auth session id of
+--   the reset just authorised, sealed like the re-authentication password,
+--   and when it must be closed. Synapse keeps a completed session usable for
+--   48 hours; the backend closes it (overwrites its completed stage with the
+--   sink account's, below) when the client reports it finished, or at
+--   identity_reset_session_close_after at the latest, then clears these.
+-- * kind 'reset_sink': one account per home, created by the backend, owned by
+--   no one, whose only use is closing those sessions. It is never a person's:
+--   it has no owner, no token is ever minted for it (minting looks rows up by
+--   owner), and its kind can never change.
 
 alter table public.matrix_accounts
-  add column if not exists identity_reset_window_started_at timestamptz,
-  add column if not exists identity_reset_window_count integer not null default 0;
+  drop column if exists identity_reset_window_started_at,
+  drop column if exists identity_reset_window_count;
+
+alter table public.matrix_accounts
+  add column if not exists identity_reset_times timestamptz[] not null default '{}',
+  add column if not exists identity_reset_session_ciphertext text,
+  add column if not exists identity_reset_session_iv text,
+  add column if not exists identity_reset_session_tag text,
+  add column if not exists identity_reset_session_close_after timestamptz;
+
+alter table public.matrix_accounts
+  drop constraint if exists matrix_accounts_kind_check;
+alter table public.matrix_accounts
+  add constraint matrix_accounts_kind_check check (kind in ('person', 'reset_sink'));
+
+alter table public.matrix_accounts
+  drop constraint if exists matrix_accounts_reset_session_complete;
+alter table public.matrix_accounts
+  add constraint matrix_accounts_reset_session_complete check (
+    (identity_reset_session_ciphertext is null and identity_reset_session_iv is null
+      and identity_reset_session_tag is null and identity_reset_session_close_after is null)
+    or (identity_reset_session_ciphertext is not null and identity_reset_session_iv is not null
+      and identity_reset_session_tag is not null and identity_reset_session_close_after is not null)
+  );
+
+alter table public.matrix_accounts
+  drop constraint if exists matrix_accounts_reset_times_check;
+alter table public.matrix_accounts
+  add constraint matrix_accounts_reset_times_check check (cardinality(identity_reset_times) <= 16);
+
+-- The sink belongs to no one and takes no part in resets itself.
+alter table public.matrix_accounts
+  drop constraint if exists matrix_accounts_sink_check;
+alter table public.matrix_accounts
+  add constraint matrix_accounts_sink_check check (
+    kind <> 'reset_sink'
+    or (owner_user_id is null and identity_reset_session_ciphertext is null
+        and cardinality(identity_reset_times) = 0)
+  );
+
+create unique index if not exists matrix_accounts_one_sink_per_home
+  on public.matrix_accounts(server_name)
+  where kind = 'reset_sink';
 
 alter table public.matrix_accounts alter column owner_user_id drop not null;
 
@@ -40,13 +94,17 @@ alter table public.matrix_accounts
   add constraint matrix_accounts_owner_user_id_fkey
   foreign key (owner_user_id) references auth.users(id) on delete set null;
 
--- Only a closed row may lose its owner, and then it keeps no secret.
+-- Only a closed row may lose its owner, and then it keeps no secret and no
+-- reset history. (The sink never had an owner.)
 alter table public.matrix_accounts
   drop constraint if exists matrix_accounts_tombstone_check;
 alter table public.matrix_accounts
   add constraint matrix_accounts_tombstone_check check (
     owner_user_id is not null
-    or (state = 'deactivated' and reauth_secret_ciphertext is null)
+    or kind = 'reset_sink'
+    or (state = 'deactivated' and reauth_secret_ciphertext is null
+        and identity_reset_session_ciphertext is null
+        and cardinality(identity_reset_times) = 0)
   );
 
 alter table public.matrix_accounts
@@ -58,8 +116,6 @@ alter table public.matrix_accounts
 
 alter table public.matrix_accounts
   drop constraint if exists matrix_accounts_reset_window_check;
-alter table public.matrix_accounts
-  add constraint matrix_accounts_reset_window_check check (identity_reset_window_count >= 0);
 
 create or replace function public.matrix_accounts_identity_immutable()
 returns trigger
@@ -131,3 +187,60 @@ create trigger matrix_accounts_keep_accounts
   before delete on public.matrix_accounts
   for each row
   execute function public.matrix_accounts_keep_accounts();
+
+-- Take one identity reset for an active person row and record the session to
+-- close, in one locked step, in database time. Returns:
+--   'taken'      recorded; the caller may release the stage;
+--   'limited'    p_max resets already within p_window;
+--   'pending'    a previous reset's session is not closed yet (close it first);
+--   'not_active' no active person row with this id.
+create or replace function public.matrix_take_identity_reset_slot(
+  p_account_id uuid,
+  p_max integer,
+  p_window interval,
+  p_close_after interval,
+  p_session_ciphertext text,
+  p_session_iv text,
+  p_session_tag text
+)
+returns text
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_row public.matrix_accounts%rowtype;
+  v_recent timestamptz[];
+begin
+  select * into v_row
+    from public.matrix_accounts
+   where id = p_account_id and kind = 'person' and state = 'active'
+   for update;
+  if not found then
+    return 'not_active';
+  end if;
+  if v_row.identity_reset_session_ciphertext is not null then
+    return 'pending';
+  end if;
+  select coalesce(array_agg(t order by t), '{}')
+    into v_recent
+    from unnest(v_row.identity_reset_times) as t
+   where t > now() - p_window;
+  if cardinality(v_recent) >= p_max then
+    return 'limited';
+  end if;
+  update public.matrix_accounts
+     set identity_reset_times = v_recent || now(),
+         identity_reset_session_ciphertext = p_session_ciphertext,
+         identity_reset_session_iv = p_session_iv,
+         identity_reset_session_tag = p_session_tag,
+         identity_reset_session_close_after = now() + p_close_after,
+         updated_at = now()
+   where id = p_account_id;
+  return 'taken';
+end;
+$$;
+
+revoke all on function public.matrix_take_identity_reset_slot(uuid, integer, interval, interval, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.matrix_take_identity_reset_slot(uuid, integer, interval, interval, text, text, text)
+  to service_role;

@@ -14,8 +14,20 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { AccountStore } from "../../modules/matrix-identity/matrixIdentity.store";
 
-const state = vi.hoisted(() => ({ store: undefined as AccountStore | undefined, db: {} as unknown, notices: [] as string[] }));
+const state = vi.hoisted(() => ({
+  store: undefined as AccountStore | undefined,
+  db: {} as unknown,
+  notices: [] as string[],
+  jobs: [] as Array<{ kind: string; payload: Record<string, unknown>; runAt?: string }>,
+}));
 vi.mock("../../lib/db", () => ({ createDb: () => state.db }));
+// The reset's deadline job is recorded here; the test runs it itself.
+vi.mock("../../lib/dbq/enqueue", () => ({
+  enqueueDbJob: async (_db: unknown, input: { kind: string; payload: Record<string, unknown>; runAt?: string }) => {
+    state.jobs.push(input);
+    return { id: `job-${state.jobs.length}`, deduped: false };
+  },
+}));
 vi.mock("../../modules/matrix-identity/matrixIdentity.store", async (importOriginal) => ({
   ...(await importOriginal<object>()),
   dbAccountStore: () => state.store,
@@ -53,7 +65,7 @@ vi.mock("../../middleware/auth", () => ({
 import { app } from "../../app";
 import { memoryAccountStore } from "../../modules/matrix-identity/__tests__/fakes";
 import { tablesDb } from "../../modules/matrix-identity/__tests__/bridge";
-import { closeMatrixAccountsForUser } from "../../modules/matrix-identity/matrixIdentity.service";
+import { closeDueIdentityReset, closeMatrixAccountsForUser } from "../../modules/matrix-identity/matrixIdentity.service";
 import type { Db } from "../../lib/db";
 import { createHomeserverAdmin, registrationMac } from "../../modules/matrix-identity/matrixIdentity.homeserver";
 import { openReauthSecret, sealReauthSecret } from "../../modules/matrix-identity/matrixIdentity.secrets";
@@ -260,8 +272,11 @@ maybeDescribe("chat identity bridge against the local harness", () => {
       conflict_detected_at: null,
       deactivation_requested_at: null,
       deactivated_at: null,
-      identity_reset_window_started_at: null,
-      identity_reset_window_count: 0,
+      identity_reset_times: [],
+      identity_reset_session_ciphertext: null,
+      identity_reset_session_iv: null,
+      identity_reset_session_tag: null,
+      identity_reset_session_close_after: null,
     };
     const seeded = memoryAccountStore([...memory.rows(), row]);
     memory = seeded;
@@ -444,6 +459,84 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     expect(done.status).toBe(200);
     const query = await api(HOME_A, "POST", "/_matrix/client/v3/keys/query", token, { device_keys: { [userId]: [] } });
     expect(query.json.master_keys[userId].keys).toEqual(replacement.master_key.keys);
+  });
+
+  /** A person whose every device is lost, signed in again on a new browser, with a published identity. */
+  async function resetReady(label: string) {
+    const { owner, userId, device } = await personOnChat(label);
+    expect((await api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", device.token, crossSigningFor(userId))).status).toBe(200);
+    expect((await as(owner).post("/matrix/devices/remove-all")).status).toBe(200);
+    const fresh = await jwtLogin(HOME_A, (await session(owner)).body.login_token);
+    const token = fresh.json.access_token as string;
+    const upload = (body: Json, as: string = token) => api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", as, body);
+    const masterKeys = async () =>
+      (await api(HOME_A, "POST", "/_matrix/client/v3/keys/query", token, { device_keys: { [userId]: [] } })).json.master_keys[userId].keys;
+    const challenge = async () => {
+      const opened = await upload(crossSigningFor(userId));
+      expect(opened.status).toBe(401);
+      return opened.json.session as string;
+    };
+    return { owner, userId, token, upload, masterKeys, challenge };
+  }
+
+  it("identity reset: once finished, the session is closed for the person, with any keys, and for everyone else; a new reset still works", async () => {
+    const p = await resetReady("reset-close");
+    const s1 = await p.challenge();
+    expect((await as(p.owner).post("/matrix/identity-reset", { session: s1 })).status).toBe(200);
+    const first = crossSigningFor(p.userId);
+    expect((await p.upload({ ...first, auth: { session: s1 } })).status).toBe(200);
+    // The window that remains until the session is closed: Synapse accepts the
+    // completed session again, with other keys (the reviewers' probe P2).
+    const again = crossSigningFor(p.userId);
+    expect((await p.upload({ ...again, auth: { session: s1 } })).status).toBe(200);
+    expect(await p.masterKeys()).toEqual(again.master_key.keys);
+
+    const finished = await as(p.owner).post("/matrix/identity-reset/finish", { session: s1 });
+    expect(finished.status).toBe(200);
+    expect(finished.body).toEqual({ status: "closed" });
+
+    // Closed: the person's retry is refused, with any keys, from any device.
+    const later = crossSigningFor(p.userId);
+    const refused = await p.upload({ ...later, auth: { session: s1 } });
+    expect(refused.status).not.toBe(200);
+    const otherDevice = await jwtLogin(HOME_A, (await session(p.owner)).body.login_token);
+    expect((await p.upload({ ...later, auth: { session: s1 } }, otherDevice.json.access_token)).status).not.toBe(200);
+    expect(await p.masterKeys()).toEqual(again.master_key.keys);
+    // And anyone else replacing an identity they already have (a first upload needs no auth at all).
+    const bob = await personOnChat("reset-close-other");
+    const bobUpload = (body: Json) => api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", bob.device.token, body);
+    expect((await bobUpload(crossSigningFor(bob.userId))).status).toBe(200);
+    expect((await bobUpload({ ...crossSigningFor(bob.userId), auth: { session: s1 } })).status).not.toBe(200);
+
+    // The sink is an ordinary account owned by no one, with no device.
+    const sinks = memory.rows().filter((r) => r.kind === "reset_sink");
+    expect(sinks).toHaveLength(1);
+    expect(sinks[0].owner_user_id).toBeNull();
+    expect(await devicesOf(`@${sinks[0].localpart}:${SERVER}`)).toEqual([]);
+
+    // A new reset works as before.
+    const s2 = await p.challenge();
+    expect((await as(p.owner).post("/matrix/identity-reset", { session: s2 })).status).toBe(200);
+    const next = crossSigningFor(p.userId);
+    expect((await p.upload({ ...next, auth: { session: s2 } })).status).toBe(200);
+    expect(await p.masterKeys()).toEqual(next.master_key.keys);
+    expect((await as(p.owner).post("/matrix/identity-reset/finish", { session: s2 })).status).toBe(200);
+  });
+
+  it("identity reset: the deadline job closes a session the client never reported finished", async () => {
+    const p = await resetReady("reset-deadline");
+    const s1 = await p.challenge();
+    expect((await as(p.owner).post("/matrix/identity-reset", { session: s1 })).status).toBe(200);
+    const row = rowOf(p.owner);
+    expect(state.jobs.at(-1)).toMatchObject({ kind: "matrix.identity_reset.close", payload: { matrix_account_id: row.id } });
+    const unchanged = await p.masterKeys();
+    // Two minutes later, the job runs.
+    const at = Date.now() + 3 * 60 * 1000;
+    await closeDueIdentityReset(state.db as Db, { payload: { matrix_account_id: row.id } }, { store: memory.store, now: () => new Date(at), log: () => undefined });
+    expect(rowOf(p.owner).identity_reset_session_ciphertext).toBeNull();
+    const refused = await p.upload({ ...crossSigningFor(p.userId), auth: { session: s1 } });
+    expect(refused.status).not.toBe(200);
+    expect(await p.masterKeys()).toEqual(unchanged);
   });
 
   it("identity reset never completes a session the client opened on another route", async () => {

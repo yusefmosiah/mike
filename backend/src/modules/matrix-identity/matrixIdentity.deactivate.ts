@@ -32,7 +32,7 @@ import type { Db } from "../../lib/db";
 import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
 import { bridge, describeFailure, readyMatrixIdentityConfig, type BridgeOverrides } from "./matrixIdentity.context";
 import { deleteEveryDevice } from "./matrixIdentity.devices";
-import { matrixUserId, type MatrixAccountRow } from "./matrixIdentity.shared";
+import { MATRIX_ACCOUNTS_TABLE, matrixUserId, type MatrixAccountRow } from "./matrixIdentity.shared";
 import { dbAccountStore } from "./matrixIdentity.store";
 
 export interface CloseSummary {
@@ -175,4 +175,36 @@ export function describeCloseFailure(result: Exclude<ServiceResult<unknown>, { o
       : "chat account not closed: internal error";
   }
   return `chat account not closed: ${result.code ?? result.kind}`;
+}
+
+/** The person's chat accounts not yet closed; null when the table cannot be read. */
+export async function countOpenChatAccounts(db: Db, userId: string, overrides: BridgeOverrides = {}): Promise<number | null> {
+  const store = overrides.store ?? dbAccountStore(db);
+  const found = await store.findAllForOwner(userId);
+  if (!found.ok) return null;
+  return found.data.filter((row) => row.state !== "deactivated").length;
+}
+
+export type ChatAccountsAwaitingBridge =
+  | { status: "fine" }
+  | { status: "waiting"; open: number }
+  | { status: "unreadable" };
+
+/**
+ * At startup: person accounts the bridge cannot close as configured now
+ * (switched off, or on another server name). Their owners' account
+ * deletions wait until it can. "unreadable" when the table cannot be read,
+ * for example because its migrations were not applied; account deletion
+ * then fails too.
+ */
+export async function chatAccountsAwaitingBridge(
+  db: Db,
+  config = readyMatrixIdentityConfig(),
+): Promise<ChatAccountsAwaitingBridge> {
+  let query = db.from(MATRIX_ACCOUNTS_TABLE).select("id").eq("kind", "person").neq("state", "deactivated");
+  if (config) query = query.neq("server_name", config.serverName);
+  const { data, error } = await query;
+  if (error) return { status: "unreadable" };
+  const open = (data ?? []).length;
+  return open === 0 ? { status: "fine" } : { status: "waiting", open };
 }

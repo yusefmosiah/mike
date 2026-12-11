@@ -16,6 +16,14 @@ const state = vi.hoisted(() => ({
   store: undefined as AccountStore | undefined,
   db: {} as unknown,
   notice: undefined as ResetNoticeSender | undefined,
+  jobs: [] as Array<{ kind: string; payload: Record<string, unknown>; runAt?: string }>,
+}));
+
+vi.mock("../../lib/dbq/enqueue", () => ({
+  enqueueDbJob: async (_db: unknown, input: { kind: string; payload: Record<string, unknown>; runAt?: string }) => {
+    state.jobs.push(input);
+    return { id: `job-${state.jobs.length}`, deduped: false };
+  },
 }));
 
 vi.mock("../../lib/db", () => ({ createDb: () => state.db }));
@@ -393,6 +401,13 @@ describe("identity reset", () => {
     expect(res.body).toEqual({ status: "authorized" });
     expect(sessions.get(session)!.completedFor).toBe(userId);
     expect(notices).toEqual([{ userId: alice }]);
+    // The deadline that closes the session is queued durably.
+    expect(state.jobs.at(-1)).toEqual({
+      kind: "matrix.identity_reset.close",
+      payload: { matrix_account_id: memory.rows()[0].id },
+      dedupeKey: `matrix.identity_reset.close:${memory.rows()[0].id}`,
+      runAt: expect.any(String),
+    });
     expect(tables.audit_events).toEqual([
       expect.objectContaining({
         user_id: alice,
@@ -451,6 +466,27 @@ describe("identity reset", () => {
     expect(res.body.code).toBe("identity_reset_session_invalid");
     expect(sessions.get(session)!.completedFor).toBeNull();
     expect(notices).toEqual([]);
+  });
+
+  it("closes the session when the client reports it finished, so the person's own retry is refused", async () => {
+    enable();
+    const alice = newUser();
+    const { userId } = await onChat(alice);
+    const session = challenge();
+    expect((await as(alice).post("/matrix/identity-reset", { session })).status).toBe(200);
+    expect(sessions.get(session)!.completedFor).toBe(userId);
+    const finished = await as(alice).post("/matrix/identity-reset/finish", { session });
+    expect(finished.status).toBe(200);
+    expect(finished.headers["cache-control"]).toBe("no-store");
+    expect(finished.body).toEqual({ status: "closed" });
+    expect(sessions.get(session)!.completedFor).not.toBe(userId);
+    expect(sessions.get(session)!.completedFor).toMatch(/^@p[a-z2-7]{20}:home-a\.test$/);
+    // Idempotent, and a session that is not the caller's recorded one is refused.
+    expect((await as(alice).post("/matrix/identity-reset/finish", { session })).status).toBe(200);
+    expect((await as(alice).post("/matrix/identity-reset", { session: challenge() })).status).toBe(200);
+    const wrong = await as(alice).post("/matrix/identity-reset/finish", { session: "not-the-recorded-one" });
+    expect(wrong.status).toBe(400);
+    expect(wrong.body.code).toBe("identity_reset_session_invalid");
   });
 
   it("answers 429 after three resets a day, from the durable count", async () => {

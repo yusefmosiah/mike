@@ -6,9 +6,11 @@
 // homeserver is the in-memory fake; the database and GoTrue are real. The
 // fresh-sign-in rule has its own suite (recentSignIn.stack.test.ts).
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { asRole, stackAuth, stackConfigured, stackDb, stackUserAuth } from "./stackDb";
-import { closeMatrixAccountsForUser } from "../../modules/matrix-identity/matrixIdentity.deactivate";
+import { asRole, stackAuth, stackConfigured, stackDb, stackSql } from "./stackDb";
+import { chatAccountsAwaitingBridge, closeMatrixAccountsForUser } from "../../modules/matrix-identity/matrixIdentity.deactivate";
 import type { MatrixIdentityConfig } from "../../lib/matrixIdentityConfig";
 import { generateKeyPairSync } from "node:crypto";
 import { ensureAccount } from "../../modules/matrix-identity/matrixIdentity.provision";
@@ -302,27 +304,134 @@ maybeDescribe("matrix_accounts on Postgres", () => {
     expect(begun.ok && begun.data?.state).toBe("deactivating");
   });
 
-  it("takes identity-reset slots by compare-and-set: three per window, a lost race takes none", async () => {
+  const sealedSession = (n: number) => ({
+    identity_reset_session_ciphertext: `c${n}`,
+    identity_reset_session_iv: `i${n}`,
+    identity_reset_session_tag: `t${n}`,
+  });
+  const LIMITS = { max: 3, windowSeconds: 24 * 60 * 60, closeAfterSeconds: 120 };
+
+  it("takes identity resets in database time: three in any rolling 24 hours, one open session at a time", async () => {
     const store = dbAccountStore(db);
     const { row } = await activeUser();
-    const day = 24 * 60 * 60 * 1000;
-    const t0 = new Date();
-    let current = row;
     for (let i = 1; i <= 3; i += 1) {
-      const taken = await store.takeResetSlot(current, new Date(t0.getTime() + i), 3, day);
-      if (!taken.ok || taken.data === null || taken.data === "limited") throw new Error(`slot ${i} not taken`);
-      expect(taken.data.identity_reset_window_count).toBe(i);
-      current = taken.data;
+      expect(await store.takeResetSlot(row.id, sealedSession(i), LIMITS)).toEqual({ ok: true, data: "taken" });
+      // The next one waits until this session is closed.
+      expect(await store.takeResetSlot(row.id, sealedSession(9), LIMITS)).toEqual({ ok: true, data: "pending" });
+      expect(await store.clearResetSession(row.id, "wrong")).toEqual({ ok: true, data: false });
+      expect(await store.clearResetSession(row.id, `c${i}`)).toEqual({ ok: true, data: true });
     }
-    expect(await store.takeResetSlot(current, new Date(t0.getTime() + 10), 3, day)).toEqual({ ok: true, data: "limited" });
-    // A stale read loses the compare-and-set.
-    expect(await store.takeResetSlot(row, new Date(t0.getTime() + day + 1), 3, day)).toEqual({ ok: true, data: null });
-    const next = await store.takeResetSlot(current, new Date(t0.getTime() + day + 1), 3, day);
-    expect(next.ok && next.data !== null && next.data !== "limited" && next.data.identity_reset_window_count).toBe(1);
-    // Two concurrent takes from the same read: one wins.
+    expect(await store.takeResetSlot(row.id, sealedSession(4), LIMITS)).toEqual({ ok: true, data: "limited" });
+    const [{ times, close_after_s }] = await stackSql(
+      "select identity_reset_times as times, extract(epoch from identity_reset_session_close_after - now()) as close_after_s from public.matrix_accounts where id = $1",
+      [row.id],
+    );
+    expect((times as unknown[]).length).toBe(3);
+    expect(close_after_s).toBeNull();
+    // Move only the oldest reset 25 hours back: exactly one slot frees (rolling, not a fixed window).
+    await stackSql(
+      "update public.matrix_accounts set identity_reset_times = array[now() - interval '25 hours'] || identity_reset_times[2:3] where id = $1",
+      [row.id],
+    );
+    expect(await store.takeResetSlot(row.id, sealedSession(5), LIMITS)).toEqual({ ok: true, data: "taken" });
+    const [after] = await stackSql(
+      "select cardinality(identity_reset_times) as n, extract(epoch from identity_reset_session_close_after - now()) as close_after_s from public.matrix_accounts where id = $1",
+      [row.id],
+    );
+    expect(after.n).toBe(3);
+    expect(Number(after.close_after_s)).toBeGreaterThan(110);
+    expect(Number(after.close_after_s)).toBeLessThanOrEqual(120);
+    await store.clearResetSession(row.id, "c5");
+    expect(await store.takeResetSlot(row.id, sealedSession(6), LIMITS)).toEqual({ ok: true, data: "limited" });
+    // Two concurrent takes on a fresh row: one is taken, the other waits for its session.
     const { row: fresh } = await activeUser();
-    const both = await Promise.all([store.takeResetSlot(fresh, new Date(), 3, day), store.takeResetSlot(fresh, new Date(), 3, day)]);
-    expect(both.filter((r) => r.ok && r.data !== null && r.data !== "limited")).toHaveLength(1);
+    const both = await Promise.all([store.takeResetSlot(fresh.id, sealedSession(7), LIMITS), store.takeResetSlot(fresh.id, sealedSession(8), LIMITS)]);
+    expect(both.map((r) => r.ok && r.data).sort()).toEqual(["pending", "taken"]);
+    // Not for a closed row, and not for the sink.
+    expect(await store.takeResetSlot(randomUUID(), sealedSession(1), LIMITS)).toEqual({ ok: true, data: "not_active" });
+  });
+
+  it("drops the reset history and any open session when the row is closed, so the owner can go", async () => {
+    const store = dbAccountStore(db);
+    const { user, row } = await activeUser();
+    await store.takeResetSlot(row.id, sealedSession(1), LIMITS);
+    await stackSql("update public.matrix_accounts set state = 'deactivating' where id = $1", [row.id]);
+    const closed = await store.markDeactivated(row.id, new Date());
+    expect(closed.ok && closed.data).toMatchObject({ state: "deactivated", identity_reset_session_ciphertext: null, identity_reset_session_close_after: null });
+    expect(closed.ok && closed.data && closed.data.identity_reset_times).toEqual([]);
+    expect((await stackAuth().admin.deleteUser(user)).error).toBeNull();
+  });
+
+  it("keeps one reset sink per home, owned by no one, which can never become a person's", async () => {
+    const store = dbAccountStore(db);
+    const home = `sink-${randomUUID().slice(0, 8)}.test`;
+    const sealed = { reauth_secret_ciphertext: "c", reauth_secret_iv: "i", reauth_secret_tag: "t" };
+    const first = await store.insertSink({ id: randomUUID(), serverName: home, localpart: `p${"s".repeat(20)}`, sealed });
+    if (!first.ok || first.data === "duplicate") throw new Error("sink insert failed");
+    expect(first.data).toMatchObject({ kind: "reset_sink", owner_user_id: null, state: "provisioning" });
+    expect(await store.insertSink({ id: randomUUID(), serverName: home, localpart: `p${"r".repeat(20)}`, sealed })).toEqual({ ok: true, data: "duplicate" });
+    const active = await store.markSinkActive(first.data.id, new Date());
+    expect(active.ok && active.data?.state).toBe("active");
+    expect((await store.findSink(home)).ok).toBe(true);
+    // No owner, no reset history or session, no change of kind, no deletion.
+    expect((await db.from("matrix_accounts").update({ owner_user_id: owner }).eq("id", first.data.id)).error?.code).toBe("23514");
+    expect((await db.from("matrix_accounts").update({ kind: "person" }).eq("id", first.data.id)).error?.code).toBe("23514");
+    expect((await db.from("matrix_accounts").update({ ...sealedSession(1), identity_reset_session_close_after: new Date().toISOString() }).eq("id", first.data.id)).error?.code).toBe("23514");
+    expect(await store.takeResetSlot(first.data.id, sealedSession(1), LIMITS)).toEqual({ ok: true, data: "not_active" });
+    expect((await db.from("matrix_accounts").delete().eq("id", first.data.id)).error?.code).toBe("23514");
+    // A person row cannot be inserted without an owner either.
+    const ownerless = await db.from("matrix_accounts").insert({ kind: "person", owner_user_id: null, server_name: home, localpart: `p${"q".repeat(20)}`, state: "active" });
+    expect(ownerless.error?.code).toBe("23514");
+  });
+
+  /** The operator SQL in docs/matrix-identity.md, exactly as written there, with its placeholder bound. */
+  function operatorSql(name: string): string {
+    const doc = readFileSync(path.resolve(__dirname, "../../../../docs/matrix-identity.md"), "utf8");
+    const marker = `<!-- operator-sql: ${name} -->`;
+    const at = doc.indexOf(marker);
+    expect(at, name).toBeGreaterThan(-1);
+    const block = /```sql\n([\s\S]*?)```/.exec(doc.slice(at))!;
+    return block[1].replace(/^ {3}/gm, "").replace(/'<(row|job) id>'/g, () => "$1");
+  }
+
+  it("runs the documented operator SQL as written: delete a conflict row (never a closed one), close a row by hand", async () => {
+    const { row: conflicted } = await activeUser();
+    await stackSql("update public.matrix_accounts set state = 'conflict', conflict_detected_at = now() where id = $1", [conflicted.id]);
+    await stackSql(operatorSql("delete-conflict-row"), [conflicted.id]);
+    expect(await stackSql("select id from public.matrix_accounts where id = $1", [conflicted.id])).toEqual([]);
+
+    // Closed by hand, with a reset session open: the owner can then be deleted, leaving a tombstone.
+    const { user, row } = await activeUser();
+    await dbAccountStore(db).takeResetSlot(row.id, sealedSession(1), LIMITS);
+    expect((await stackAuth().admin.deleteUser(user)).error).not.toBeNull();
+    await stackSql(operatorSql("close-row-by-hand"), [row.id]);
+    expect((await stackAuth().admin.deleteUser(user)).error).toBeNull();
+    const [tomb] = await stackSql("select owner_user_id, state, reauth_secret_ciphertext, identity_reset_session_ciphertext from public.matrix_accounts where id = $1", [row.id]);
+    expect(tomb).toEqual({ owner_user_id: null, state: "deactivated", reauth_secret_ciphertext: null, identity_reset_session_ciphertext: null });
+    // The conflict-row delete does nothing to a closed row.
+    await stackSql(operatorSql("delete-conflict-row"), [row.id]);
+    expect(await stackSql("select id from public.matrix_accounts where id = $1", [row.id])).toHaveLength(1);
+  });
+
+  it("runs the documented SQL that finds and requeues a failed account deletion", async () => {
+    const [job] = await stackSql(
+      "insert into public.db_jobs (kind, payload, status, attempts, max_attempts, finished_at, last_error) values ('account.delete', $1, 'failed', 20, 20, now(), 'chat account not closed: step=deactivate kind=server_error status=502') returning id",
+      [{ userId: randomUUID() }],
+    );
+    const found = await stackSql(operatorSql("find-failed-deletions"));
+    expect(found.map((r) => r.id)).toContain(job.id);
+    await stackSql(operatorSql("requeue-failed-deletion"), [job.id]);
+    const [requeued] = await stackSql("select status, attempts, finished_at from public.db_jobs where id = $1", [job.id]);
+    expect(requeued).toEqual({ status: "pending", attempts: 0, finished_at: null });
+    await stackSql("delete from public.db_jobs where id = $1", [job.id]);
+  });
+
+  it("counts, for the startup check, the person accounts chat as configured cannot close", async () => {
+    await activeUser();
+    const off = await chatAccountsAwaitingBridge(db, null);
+    expect(off.status).toBe("waiting");
+    const elsewhere = await chatAccountsAwaitingBridge(db, { ...config(), serverName: `x${SERVER}` });
+    expect(elsewhere.status === "waiting" && off.status === "waiting" && elsewhere.open).toBe(off.status === "waiting" && off.open);
   });
 
   it("finds active accounts among a list of owners on one home only", async () => {

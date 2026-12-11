@@ -10,7 +10,8 @@ export type MatrixAccountState = "provisioning" | "active" | "conflict" | "deact
 /** One row of public.matrix_accounts (backend/migrations/20261211_01_matrix_accounts.sql). */
 export interface MatrixAccountRow {
   id: string;
-  kind: "person";
+  /** `reset_sink`: the one owner-less account per home that closes reset sessions (matrixIdentity.sink.ts). */
+  kind: "person" | "reset_sink";
   /** Null only on a closed row whose owner was deleted (a tombstone). */
   owner_user_id: string | null;
   server_name: string;
@@ -27,10 +28,14 @@ export interface MatrixAccountRow {
   conflict_detected_at: string | null;
   deactivation_requested_at: string | null;
   deactivated_at: string | null;
-  /** Start of the current 24-hour identity-reset window, or null before the first reset. */
-  identity_reset_window_started_at: string | null;
-  /** Identity resets taken in that window. */
-  identity_reset_window_count: number;
+  /** When recent identity resets were authorised (database time); at most three in any 24 hours. */
+  identity_reset_times: unknown[];
+  /** The interactive-auth session of the reset just authorised, sealed; null once closed. */
+  identity_reset_session_ciphertext: string | null;
+  identity_reset_session_iv: string | null;
+  identity_reset_session_tag: string | null;
+  /** When the backend closes that session at the latest. */
+  identity_reset_session_close_after: string | null;
 }
 
 export const MATRIX_ACCOUNT_COLUMNS = [
@@ -51,8 +56,11 @@ export const MATRIX_ACCOUNT_COLUMNS = [
   "conflict_detected_at",
   "deactivation_requested_at",
   "deactivated_at",
-  "identity_reset_window_started_at",
-  "identity_reset_window_count",
+  "identity_reset_times",
+  "identity_reset_session_ciphertext",
+  "identity_reset_session_iv",
+  "identity_reset_session_tag",
+  "identity_reset_session_close_after",
 ].join(", ");
 
 /** A person's localpart: `p` and 20 characters of lower-case base32 (RFC 4648). */

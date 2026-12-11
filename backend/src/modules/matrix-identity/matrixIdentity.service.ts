@@ -8,6 +8,7 @@
 //   matrixIdentity.devices.ts    — list and remove the caller's own devices
 //   matrixIdentity.reset.ts      — authorise an identity reset (completes the homeserver's password stage)
 //   matrixIdentity.notice.ts     — the email notice a reset must send first
+//   matrixIdentity.sink.ts       — the owner-less account that closes reset sessions
 //   matrixIdentity.contacts.ts   — colleagues' chat ids, within one shared organisation
 //   matrixIdentity.deactivate.ts — closing a person's chat account (account deletion)
 //   matrixIdentity.context.ts    — configuration, clients and the caller's active account
@@ -25,6 +26,17 @@ export {
 } from "./matrixIdentity.session";
 export { coarseNetwork } from "./matrixIdentity.context";
 export { listMatrixDevices, removeAllMatrixDevices, removeMatrixDevice } from "./matrixIdentity.devices";
-export { authorizeIdentityReset, RATE_LIMITED_CODE as IDENTITY_RESET_RATE_LIMITED } from "./matrixIdentity.reset";
+export {
+  authorizeIdentityReset,
+  closeDueIdentityReset,
+  finishIdentityReset,
+  IDENTITY_RESET_CLOSE_JOB,
+  RATE_LIMITED_CODE as IDENTITY_RESET_RATE_LIMITED,
+} from "./matrixIdentity.reset";
 export { resolveColleagues } from "./matrixIdentity.contacts";
-export { closeMatrixAccountsForUser, describeCloseFailure } from "./matrixIdentity.deactivate";
+export {
+  chatAccountsAwaitingBridge,
+  closeMatrixAccountsForUser,
+  countOpenChatAccounts,
+  describeCloseFailure,
+} from "./matrixIdentity.deactivate";

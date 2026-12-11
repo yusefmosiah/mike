@@ -8290,8 +8290,13 @@ grant select, insert, update, delete on public.computer_devices to service_role;
 --   encrypted by the backend (iv and tag beside it, as user_api_keys stores
 --   keys). Kept only under the identity-reset default (D-IDENTITY-RESET);
 --   null in no-reset mode once the account is active, and when closed.
--- identity_reset_window_*: identity resets taken in the current 24-hour
---   window (compare-and-set by the backend).
+-- identity_reset_times: when recent identity resets were authorised (at most
+--   three in any rolling 24 hours, database time;
+--   matrix_take_identity_reset_slot below).
+-- identity_reset_session_*: the interactive-auth session of the reset just
+--   authorised, sealed like the password, and when the backend must close it.
+-- kind 'reset_sink': one owner-less account per home whose only use is
+--   closing completed reset sessions; never a person's.
 create table if not exists public.matrix_accounts (
   id uuid primary key default gen_random_uuid(),
   kind text not null default 'person',
@@ -8310,9 +8315,12 @@ create table if not exists public.matrix_accounts (
   conflict_detected_at timestamptz,
   deactivation_requested_at timestamptz,
   deactivated_at timestamptz,
-  identity_reset_window_started_at timestamptz,
-  identity_reset_window_count integer not null default 0,
-  constraint matrix_accounts_kind_check check (kind in ('person')),
+  identity_reset_times timestamptz[] not null default '{}',
+  identity_reset_session_ciphertext text,
+  identity_reset_session_iv text,
+  identity_reset_session_tag text,
+  identity_reset_session_close_after timestamptz,
+  constraint matrix_accounts_kind_check check (kind in ('person', 'reset_sink')),
   constraint matrix_accounts_state_check
     check (state in ('provisioning', 'active', 'conflict', 'deactivating', 'deactivated')),
   constraint matrix_accounts_localpart_format check (localpart ~ '^p[a-z2-7]{20}$'),
@@ -8325,12 +8333,26 @@ create table if not exists public.matrix_accounts (
   constraint matrix_accounts_home_localpart_key unique (server_name, localpart),
   constraint matrix_accounts_tombstone_check check (
     owner_user_id is not null
-    or (state = 'deactivated' and reauth_secret_ciphertext is null)
+    or kind = 'reset_sink'
+    or (state = 'deactivated' and reauth_secret_ciphertext is null
+        and identity_reset_session_ciphertext is null
+        and cardinality(identity_reset_times) = 0)
   ),
   constraint matrix_accounts_deactivated_at_check check (
     state <> 'deactivated' or deactivated_at is not null
   ),
-  constraint matrix_accounts_reset_window_check check (identity_reset_window_count >= 0)
+  constraint matrix_accounts_reset_session_complete check (
+    (identity_reset_session_ciphertext is null and identity_reset_session_iv is null
+      and identity_reset_session_tag is null and identity_reset_session_close_after is null)
+    or (identity_reset_session_ciphertext is not null and identity_reset_session_iv is not null
+      and identity_reset_session_tag is not null and identity_reset_session_close_after is not null)
+  ),
+  constraint matrix_accounts_reset_times_check check (cardinality(identity_reset_times) <= 16),
+  constraint matrix_accounts_sink_check check (
+    kind <> 'reset_sink'
+    or (owner_user_id is null and identity_reset_session_ciphertext is null
+        and cardinality(identity_reset_times) = 0)
+  )
 );
 
 -- One person account per person per home. Partial so that agent principals
@@ -8338,6 +8360,10 @@ create table if not exists public.matrix_accounts (
 create unique index if not exists matrix_accounts_one_person_per_home
   on public.matrix_accounts(owner_user_id, server_name)
   where kind = 'person';
+
+create unique index if not exists matrix_accounts_one_sink_per_home
+  on public.matrix_accounts(server_name)
+  where kind = 'reset_sink';
 
 create or replace function public.matrix_accounts_identity_immutable()
 returns trigger
@@ -8409,6 +8435,63 @@ create trigger matrix_accounts_keep_accounts
   before delete on public.matrix_accounts
   for each row
   execute function public.matrix_accounts_keep_accounts();
+
+-- Take one identity reset for an active person row and record the session to
+-- close, in one locked step, in database time. Returns:
+--   'taken'      recorded; the caller may release the stage;
+--   'limited'    p_max resets already within p_window;
+--   'pending'    a previous reset's session is not closed yet (close it first);
+--   'not_active' no active person row with this id.
+create or replace function public.matrix_take_identity_reset_slot(
+  p_account_id uuid,
+  p_max integer,
+  p_window interval,
+  p_close_after interval,
+  p_session_ciphertext text,
+  p_session_iv text,
+  p_session_tag text
+)
+returns text
+language plpgsql
+set search_path = ''
+as $$
+declare
+  v_row public.matrix_accounts%rowtype;
+  v_recent timestamptz[];
+begin
+  select * into v_row
+    from public.matrix_accounts
+   where id = p_account_id and kind = 'person' and state = 'active'
+   for update;
+  if not found then
+    return 'not_active';
+  end if;
+  if v_row.identity_reset_session_ciphertext is not null then
+    return 'pending';
+  end if;
+  select coalesce(array_agg(t order by t), '{}')
+    into v_recent
+    from unnest(v_row.identity_reset_times) as t
+   where t > now() - p_window;
+  if cardinality(v_recent) >= p_max then
+    return 'limited';
+  end if;
+  update public.matrix_accounts
+     set identity_reset_times = v_recent || now(),
+         identity_reset_session_ciphertext = p_session_ciphertext,
+         identity_reset_session_iv = p_session_iv,
+         identity_reset_session_tag = p_session_tag,
+         identity_reset_session_close_after = now() + p_close_after,
+         updated_at = now()
+   where id = p_account_id;
+  return 'taken';
+end;
+$$;
+
+revoke all on function public.matrix_take_identity_reset_slot(uuid, integer, interval, interval, text, text, text)
+  from public, anon, authenticated;
+grant execute on function public.matrix_take_identity_reset_slot(uuid, integer, interval, interval, text, text, text)
+  to service_role;
 
 alter table public.matrix_accounts enable row level security;
 revoke all on table public.matrix_accounts from public, anon, authenticated;

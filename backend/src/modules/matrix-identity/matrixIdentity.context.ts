@@ -67,7 +67,13 @@ export function bridge(db: Db, overrides: BridgeOverrides = {}): Bridge | null {
     store: overrides.store ?? dbAccountStore(db),
     homeserver: overrides.homeserver ?? homeserverFor(config),
     now: overrides.now ?? (() => new Date()),
-    audit: overrides.audit ?? ((event) => recordAudit(db, event)),
+    audit: async (event) => {
+      try {
+        await (overrides.audit ?? ((e: AuditEventInput) => recordAudit(db, e)))(event);
+      } catch {
+        // recordAudit never throws; a test seam that does must not either here.
+      }
+    },
     auditRequired: overrides.audit ?? ((event) => insertAuditEvent(db, event)),
     log: overrides.log ?? defaultLog,
   };
