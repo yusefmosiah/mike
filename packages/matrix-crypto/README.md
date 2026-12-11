@@ -525,11 +525,14 @@ What must land before a feature-on build is a client at all:
   key share and before serving key requests** (S3.7, S3.8 callers): a new
   hybrid device needs both claims of its pair before it has a session (open
   item 21).
-- **Call `OlmMachine::hybrid_retire_after_restore` after restoring a
-  device from a copy of its store**, or whenever a restore cannot be ruled
-  out, and whenever `OlmMachine::hybrid_prekey_health` reports
-  `needs_retirement` (the account's fallback keys moved behind the prekey
-  store's back). Until then the device does not rotate its fallback key.
+- **Call `OlmMachine::hybrid_retire_after_restore` after a known restore
+  of the device from a copy of its store, and whenever
+  `OlmMachine::hybrid_prekey_health` reports `needs_retirement`** (the
+  account's fallback keys moved behind the prekey store's back), and at no
+  other time: it is destructive, since a pre-key message already on its way
+  under the retired fallback key no longer decrypts (a review probe of the
+  browser binding lost one to an unneeded call). Until then the device does
+  not rotate its fallback key.
   The retirement is refused while keys wait for upload; send the key upload
   first. Read `hybrid_prekey_health` for what the prekeys' upkeep could not
   do (it never fails the sync it runs in): `waiting_reports` counts the
@@ -557,13 +560,17 @@ What must land before a feature-on build is a client at all:
   crate-visible with the feature only would cost about 30 upstream lines,
   since Rust has no conditional visibility, and doing it unconditionally
   would change the feature-off API; S3.7 and S3.8 must not expose them. The
-  browser binding does not: its export check asserts that no inbound group
-  session can be constructed from JavaScript.)
+  browser binding does not: its export check asserts that the
+  `InboundGroupSession` class has no constructor or factory. Upstream's
+  libolm migration, `Migration.migrateMegolmSessions`, does store a session
+  from outside, recorded as Megolm v1 and so never used by the hybrid-only
+  core; the driver must not expose it, see "The browser binding".)
 - **Handle a failed share; never encrypt after one.** Upstream's
   `encrypt_room_event` panics when the room has no usable outbound session
-  (open item 42), which in the browser kills the WebAssembly instance. Use
+  (open item 42), which in the browser traps the WebAssembly instance. Use
   the browser binding's `encryptRoomEventChecked` and
-  `encryptStateEventChecked`, never the raw calls.
+  `encryptStateEventChecked`, never the raw calls, and one machine per
+  store (see "The browser binding").
 - **Turn on each binding's `x-hybrid-olm` whenever matrix-sdk-crypto's is on**
   (matrix-sdk-crypto-ffi, matrix-sdk-crypto-wasm, and the stores forward it).
   The bindings build `PickledSession` values behind their own feature, so a
@@ -591,77 +598,175 @@ binding's `[patch]` section, `unsafe_code = "forbid"`, and a committed
 `Cargo.lock` seeded from `locks/wasm.Cargo.lock`; `verify.sh` checks that
 every package in it resolves as there (re-seed it as `series-tests/`'s is
 re-seeded, from `locks/wasm.Cargo.lock`). Its licence is `AGPL-3.0-only`,
-as `packages/pqolm`'s, which it links; `NOTICE` lists what the module
-combines (upstream's Apache-2.0 crates, vodozemac, ml-kem, the handshake
-crate and the glue), and the build puts upstream's `LICENSE` and `NOTICE`
-beside the module. No existing licence changed.
+as `packages/pqolm`'s, which it links (the glue crate now says so too).
+The built package carries upstream's `LICENSE` (Apache-2.0, from the pinned
+clone) and our `NOTICE`, which names the main components and their
+licences; it is not yet a complete third-party notice (S3.7f's entry
+criteria below). No existing licence changed.
 
 ### What it adds
 
 | Export | What it does |
 | --- | --- |
-| `hybridPrekeyHealth(machine)` | Resolves to a plain object `{ needsRetirement, waitingForUpload, waitingReports, rotationHeldBack, lastError }` (`HybridPrekeyHealth` in the types; the last two are strings or `null`): `OlmMachine::hybrid_prekey_health` |
-| `hybridRetireAfterRestore(machine)` | `OlmMachine::hybrid_retire_after_restore`; rejects while keys wait for upload |
+| `hybridModuleHealthy()` | `false` once anything in the module has panicked (below, "A panic"); then every other export here rejects or throws `ModuleStoppedError` |
+| `hybridPrekeyHealth(machine)` | Resolves to a plain object `{ needsRetirement, waitingForUpload, waitingReports, rotationHeldBack, lastError }` (`HybridPrekeyHealth`; the last two are strings or `null`): `OlmMachine::hybrid_prekey_health` |
+| `hybridRetireAfterRestore(machine)` | `OlmMachine::hybrid_retire_after_restore`. **Destructive**: a pre-key message already on its way under the retired fallback key no longer decrypts (a reviewer's probe lost one). Call it only when health reports `needsRetirement`, or after a known restore of the device from a copy of its store; rejects while keys wait for upload |
 | `hybridRoomAlgorithm()` | `"x.megolm.v1.aes-sha2.olm-mlkem768"`, for a room's `m.room.encryption` |
-| `hybridEncryptionAlgorithm()` | The binding's `EncryptionAlgorithm` value that stands for the hybrid room algorithm in this build (`MegolmV1AesSha2`, by wasm patch 0006's mapping, derived through it rather than named), for `RoomSettings.algorithm` and `EncryptionSettings.algorithm`: no caller guesses the enum |
-| `hybridRoomEventAlgorithm(machine, event, roomId)` | The algorithm that protects a room event: the hybrid room algorithm's name if the event is labelled with it and the room key it names is held and records it (only a key that came over a hybrid Olm session does); rejects otherwise. The crypto crate's `EncryptionInfo` still names Megolm v1 (open item 5); this answers it in our crate, with no upstream line |
-| `encryptRoomEventChecked(machine, roomId, type, content)` | Upstream's `encryptRoomEvent`, except that where upstream panics it rejects with an `Error` named `RoomKeyNotSharedError` (below) |
+| `hybridEncryptionAlgorithm()` | The binding's `EncryptionAlgorithm` value that stands for the hybrid room algorithm in this build (`MegolmV1AesSha2`, by wasm patch 0006's mapping, derived through it rather than named), for `EncryptionSettings.algorithm`: no caller guesses the enum |
+| `hybridSetRoomEncryption(machine, roomId, options?)` | Stores the room's settings (`HybridRoomEncryptionOptions`: `onlyAllowTrustedDevices`, `encryptStateEvents`, `sessionRotationPeriodMs`, `sessionRotationPeriodMessages`), always under the hybrid room algorithm. Upstream's rule applies: a room's settings are written once, and any later change, even a tighter one, rejects as an `EncryptionDowngrade` |
+| `hybridGetRoomEncryption(machine, roomId)` | The stored settings with the algorithm's real name (`HybridRoomEncryption`), or `undefined`. Upstream's `getRoomSettings` reports a hybrid room as `MegolmV1AesSha2` |
+| `encryptRoomEventChecked(machine, roomId, type, content)` | Upstream's `encryptRoomEvent`, except that where upstream panics it rejects (below) |
 | `encryptStateEventChecked(machine, roomId, type, stateKey, content)` | The same for upstream's `encryptStateEvent` |
+| `decryptRoomEventChecked(machine, event, roomId, settings)` | Upstream's `decryptRoomEvent` for a hybrid room event, resolving to `{ decrypted, algorithm }` (`HybridDecryptedRoomEvent`): upstream's `DecryptedRoomEvent` (plaintext, sender, sender device, `shieldState(strict)`) and the hybrid room algorithm, together, so nothing is labelled hybrid that did not decrypt. Rejects with `NotHybridError` for an event not labelled hybrid (before decrypting) or whose room key does not record the hybrid algorithm (only a key that came over a hybrid Olm session does; the crypto crate's `EncryptionInfo` still names Megolm v1, open item 5), and with upstream's `MegolmDecryptionError` when decryption fails. The sender is what the event claims: read `shieldState` before trusting it (a spoofed `sender` decrypts, with a red shield) |
 
 Room ids cross as strings (upstream's `RoomId` keeps its inner value
-crate-private). Nothing added builds an inbound group session, reads a room
-key out, or adds convenience: the caller rules (the claim loop, the sync
-token, one upload in flight, dedupe, health polling) belong to the
-TypeScript driver, S3.7d.
+crate-private); malformed input (a room id, an event, content, options)
+rejects with a `TypeError`. Nothing added builds an inbound group session,
+reads a room key out, or adds convenience: the caller rules (the claim
+loop, the sync token, one upload in flight, dedupe, health polling,
+building `EncryptionSettings` from the room's settings) belong to the
+TypeScript driver, S3.7d. The first S3.7a version had
+`hybridRoomEventAlgorithm`, which checked an event's label and its room key
+but not that the event itself decrypted (garbage ciphertext under a held key
+was "hybrid"); `decryptRoomEventChecked` replaces it.
 
 **The checked encryptions.** Upstream's `encrypt_room_event` and
 `encrypt_state_event` `expect` an outbound session and `assert!` it is not
-expired (open item 42); on WebAssembly a panic is `RuntimeError:
-unreachable`, and the module instance is dead until it is loaded again (the
-design's probe killed its Node process). In a hybrid-only build a failed
-share is ordinary: a stock-algorithm room, an Olm algorithm value,
-`CrossSigningNotSetup`, an unacknowledged identity change. The checked call
-reads the room's stored outbound session and rejects with
-`RoomKeyNotSharedError` unless it is present, shared (every request of its
-share sent), not invalidated, not expired by message count, and more than 60
-seconds from expiring by time; then it encrypts. Three things keep the check
-and upstream's own in step: checked encryptions run one at a time in the
-module (two at once on a session one message short of its limit would both
-pass, and the second would panic); the time margin covers the gap between
-the check and the encryption; and a session whose store write failed after
-an encryption (the machine's cached copy then counts more messages than the
-stored one the check reads) is not used again by the checked calls until a
-share replaces it. Share again (after `getMissingSessions` until it returns
-nothing, and sending the share's requests) and call it again.
+expired (open item 42), and on content that is JSON but not an object they
+panic too (`outbound.rs`, `get_field("m.relates_to")`). In a hybrid-only
+build a failed share is ordinary: a stock-algorithm share, an Olm algorithm
+value, `CrossSigningNotSetup`, an unacknowledged identity change. The
+checked call:
+
+1. rejects with a `TypeError` unless the content is a JSON object and the
+   room id is valid, before anything else;
+2. waits for the module's gate: checked encryptions run one at a time (two
+   at once on a session one message short of its limit would both pass, and
+   the second would panic);
+3. rejects with `NotHybridError` if the room's stored settings name another
+   algorithm (see "Room settings" below);
+4. reads the room's stored outbound session and rejects with
+   `RoomKeyNotSharedError` unless it is present, shared (every request of
+   its share sent), not invalidated, not expired by message count, more
+   than 60 seconds from expiring by time, and not left behind by a failed
+   encryption;
+5. encrypts. If that fails (a failed store write, most likely, after which
+   the machine's cached copy counts more messages than the stored one), the
+   session is not used again and the machine's copy is discarded
+   (`discard_room_key`, which marks the cached session invalidated even if
+   its own store write fails too).
+
+The recovery for every `RoomKeyNotSharedError` is the same: share again
+(after `getMissingSessions` until it returns nothing, and sending the
+share's requests), which makes a new room key, then call again. A test
+fails a store write once in Chrome and checks that this recovery works.
+
+**One machine per store.** The check reads the *stored* outbound session,
+while upstream encrypts with the machine's *cached* copy. The two agree only
+while a single `OlmMachine` owns the store. Two machines on one store (two
+tabs, or two `initialize` calls in one page) each keep a cache: a
+reviewer's probe had the second encrypt with a session the first had
+rotated out and then overwrite the stored one (no trap, but the check is
+unsound there). The cross-tab owner lock is S3.7e; until then the driver
+must open one machine per store. **The residual:** the check reads the
+clock after its store reads, just before upstream's call, and upstream's
+`assert!` reads it again after `get_or_load` (which does not suspend when
+the session is cached, as it is after a share; after a reload the first
+encryption loads it from the store). If the wall clock jumps more than 60
+seconds between the two (a laptop asleep at exactly that moment), the
+assert traps. The cached session cannot be reached from our crate to
+re-check it (the crypto crate keeps its cache private), so this stays; the
+Chrome test `stranded` reproduces it with a jump of two hours, and shows the
+module then stops cleanly (below) instead of hanging.
+
+**A panic.** This build aborts on panic: the panic hook runs, then
+`unreachable` traps the instance. A trap unwinds nothing: no destructor
+runs, so a held lock, a `RefCell` borrow or wasm-bindgen's borrow of an
+object stays held. What the caller sees:
+
+- in a synchronous export (for example `getUserDevices` with a bad
+  timeout): the call throws `RuntimeError: unreachable`; the module keeps
+  working, but the object stays borrowed, so later calls on it (`free()`
+  and `close()` too) throw;
+- inside a promise's future (most exports): in a browser that promise never
+  settles and the rest of the module keeps running; in Node the trap is an
+  uncaught exception and ends the process.
+
+So `src/lib.rs` installs a panic hook (a private start function: upstream's
+start calls `console_error_panic_hook::set_once()`, which would replace any
+hook, so ours calls it first, making upstream's call a no-op, and then wraps
+it). The hook marks the module stopped and wakes every call waiting on the
+checked encryptions' gate; from then on every export of this crate rejects
+(or throws) `ModuleStoppedError` ("the crypto module stopped after a
+panic: reload") at once, including a checked encryption that was queued
+behind the one that trapped, and `hybridModuleHealthy()` returns `false`.
+The gate is not a `futures` mutex for this reason: its holder never
+releases it after a trap, and the hook must reach its waiters. **What it
+cannot detect:** a trap that does not go through Rust's panic machinery (a
+stack overflow, an allocation failure, which aborts without the hook, or a
+trap in the C code compiled into the module); and it cannot settle a pending
+promise of upstream's whose future trapped. A driver should time such calls
+out and then read `hybridModuleHealthy()`; in Node a trap inside a future
+ends the process regardless.
+
+**Room settings.** Upstream's `setRoomSettings` accepts stock Megolm for a
+new room and then refuses a later change to hybrid as a downgrade; and
+`shareRoomKey` does not read stored settings, so a hybrid share in that
+"stock" room succeeds (the first S3.7a README said nothing could be shared
+there; that was wrong). `getRoomSettings` reports a hybrid room as
+`MegolmV1AesSha2`. Hence the two calls above and these rules: set a room's
+settings only with `hybridSetRoomEncryption`, read them only with
+`hybridGetRoomEncryption`, never call upstream's `setRoomSettings` or
+`getRoomSettings`, and build the `EncryptionSettings` for `shareRoomKey`
+from what `hybridGetRoomEncryption` returns. **The client rule:** a room
+whose `m.room.encryption` names any algorithm other than the hybrid room
+algorithm is not supported by this build: do not store its settings, do not
+send into it. The checked encryptions enforce the second half where stored
+settings name another algorithm (`NotHybridError`).
 
 **Must not be exposed to an application**, though the raw module still
 exports them (the TypeScript facade of S3.7d is the API, not the module;
 an architecture test there can forbid importing the module elsewhere):
 
-- upstream's raw `encryptRoomEvent` and `encryptStateEvent` (they trap);
-- `InboundGroupSession` construction (none is reachable: it has a private
-  constructor and no factory, which the export check asserts), and so
-  `from_room_key_content`, `new` and `from_export` stay unreachable;
+- upstream's raw `encryptRoomEvent` and `encryptStateEvent` (they trap) and
+  `decryptRoomEvent` (no hybrid indication): use the checked calls;
+- `setRoomSettings` and `getRoomSettings` (above), and
+  `EncryptionSettings` with an algorithm the caller chose;
+- `InboundGroupSession` construction: the class has a private constructor
+  and no factory (the export check asserts it), so `from_room_key_content`,
+  `new` and `from_export` stay unreachable through it;
+- **`Migration`**: `Migration.migrateMegolmSessions` with a
+  `PickledInboundGroupSession` *does* store an inbound group session from
+  outside (a reviewer's probe stored one: `roomKeyCounts` went to 1). It is
+  upstream's libolm migration, inherited, and inert here: the key is
+  recorded as Megolm v1, so the hybrid-only core refuses to decrypt with it
+  and `decryptRoomEventChecked` rejects anything under it. The export check
+  lists `Migration` and `PickledInboundGroupSession` as inherited key
+  paths; the driver must expose neither (nor `migrateOlmSessions`, whose
+  `expect` can trap, nor `migrateBaseData`);
 - the room key import and export calls, key backup, secrets bundles,
   dehydrated devices, history bundles (`buildRoomKeyBundle`,
-  `receiveRoomKeyBundle`), QR login, and the libolm migrations (all refused
-  or empty with the feature, but not to be offered);
-- `setRoomSettings` and `EncryptionSettings` with an algorithm the caller
-  chose: use `hybridEncryptionAlgorithm()`.
+  `receiveRoomKeyBundle`) and QR login (all refused or empty with the
+  feature, but not to be offered);
+- `hybridRetireAfterRestore` except as above (it is destructive).
 
 ### Upstream exports audited for a trap with a hybrid-only core
 
 Every exported call was checked against the panics reachable from it (the
 binding's `expect`, `unwrap`, `unreachable!` and `panic!`, and the crypto
 crate's on the paths they reach) with default settings, the refused
-facilities and stock algorithm values:
+facilities and stock algorithm values, and then by a reviewer's probes with
+hostile arguments:
 
 | Export | Can trap? | What was done |
 | --- | --- | --- |
-| `encryptRoomEvent`, `encryptStateEvent` | **Yes**: no outbound session (no share, or a failed one), or an expired one | `encryptRoomEventChecked`, `encryptStateEventChecked` |
-| `EncryptionSettings`, `RoomSettings`, `getRoomSettings` with any `EncryptionAlgorithm` | No: wasm patch 0006 maps all three values both ways | Tested (`Unknown`, `OlmV1Curve25519AesSha2`) |
+| `encryptRoomEvent`, `encryptStateEvent` | **Yes**: no outbound session (no share, or a failed one), an expired one, or content that is JSON but not an object | `encryptRoomEventChecked`, `encryptStateEventChecked`; the raw no-session trap is run in a child process (Node exits) and in Chrome (the promise never settles, the module is marked stopped) |
+| `getUserDevices(user, timeout)`, `getDevice(user, device, timeout)` with a timeout of `-1`, `NaN` or `Infinity` | **Yes**, synchronously (`Duration::from_secs_f64`, binding `machine.rs`); the machine stays borrowed | Not wrapped: an ordinary caller bug, for the driver (S3.7d) to prevent by passing only finite non-negative timeouts (or none). Used as the deliberate trap in the `stopped` test |
+| Any export with a non-string where the binding takes a string (`&str`) | **Yes**: wasm-bindgen's glue reads out of bounds and traps | Not wrapped: the driver's types prevent it |
+| `encryptExportedRoomKeys` with a huge `rounds` | No trap: the key derivation runs that many rounds (CPU) | The driver does not offer key export |
+| `EncryptionSettings`, `RoomSettings`, `getRoomSettings` with any `EncryptionAlgorithm` | No: wasm patch 0006 maps all three values both ways | Tested |
 | `shareRoomKey` with `Unknown` or `OlmV1Curve25519AesSha2` | No: rejects | Tested |
-| `setRoomSettings` | No: Olm rejects (`InvalidSettings`), a change of a set room rejects; stock Megolm (`Unknown`) for a new room is accepted, as upstream stores what a room's state says, and nothing can be shared under it | Tested |
+| `setRoomSettings` | No: Olm rejects (`InvalidSettings`); any change of a set room rejects; stock Megolm for a new room is accepted (see "Room settings") | Tested; `hybridSetRoomEncryption` instead |
 | `exportRoomKeys` with a throwing predicate | No with the feature: nothing is exported, so the predicate (which upstream `expect`s) is never called | Tested with a predicate that throws |
 | `importExportedRoomKeys`, `importRoomKeys`, `importBackedUpRoomKeys` with a throwing listener | No with the feature: nothing is imported, so the listener is never called | Tested |
 | Backup (`enableBackupV1`, `backupRoomKeys`, `saveBackupDecryptionKey`, ...), `exportSecretsBundle`, `importSecretsBundle`, `dehydratedDevices()` | No: disabled, empty or rejected | Tested |
@@ -669,11 +774,10 @@ facilities and stock algorithm values:
 | The crypto crate's `unreachable!`s for an unsupported algorithm (an outbound session's content, its withheld notice, `own_encryption_info`) | No: outbound sessions are made only for the hybrid room algorithm, which `own_encryption_info` maps to Megolm v1 first | Read |
 | `From<DecryptToDeviceError> for OlmError` (panics on a held message) | No: only upstream's tests convert; the sync path matches every variant | Read |
 | `register*Callback` with a callback that does not return a Promise; a throwing predicate or listener where one is called | **Yes, with or without the feature**: upstream `panic!`s ("not a promise") or `expect`s | Not wrapped: a caller contract (the types say so), for the driver (S3.7d) to keep; with the feature the predicate and listeners above are never called |
-| `Migration.migrateOlmSessions` (`expect("The account is invalid")`) | Upstream's, with or without the feature | Not to be called (list above) |
+| `Migration.migrateOlmSessions` (`expect("The account is invalid")`) | Upstream's, with or without the feature | Not to be exposed (list above) |
 
-The raw `encryptRoomEvent` trap itself is not run by any test (it would end
-the test's module instance); the tests show that the checked calls reject in
-every situation that reaches it.
+Any trap, wherever it happens, is then visible as `hybridModuleHealthy()`
+returning `false` (within the limits in "A panic").
 
 ### Building it
 
@@ -682,94 +786,192 @@ without wasm-opt; `--out DIR`) writes an npm-shaped package to
 `target/binding-pkg/<profile>/`, which is ignored: a checked-in build is
 S3.7f's. It runs:
 
-1. `wasm-pack build --no-pack --no-opt --target bundler --out-name
-   matrix_sdk_crypto_wasm --weak-refs`: upstream's `scripts/build.sh` line,
-   plus `--out-name`, so the generated files keep upstream's names and
-   upstream's loaders (`index.mjs`, `index.cjs`, `index-wasm-esm.mjs`,
-   `node.mjs`, `node.cjs`, `index.d.ts`) load them unchanged; they are
-   copied byte for byte from the pinned clone, with its `LICENSE`.
+1. `wasm-pack build --mode no-install --no-pack --no-opt --target bundler
+   --out-name matrix_sdk_crypto_wasm --weak-refs`: upstream's
+   `scripts/build.sh` line, plus `--out-name`, so the generated files keep
+   upstream's names and upstream's loaders (`index.mjs`, `index.cjs`,
+   `index-wasm-esm.mjs`, `node.mjs`, `node.cjs`, `index.d.ts`) load them
+   unchanged; they are copied byte for byte from the pinned clone, with its
+   `LICENSE`. **The wasm-bindgen CLI** is not the one wasm-pack would
+   download (which nothing checks): `build.sh` installs the version the
+   crate's `Cargo.lock` resolves (0.2.130) with `cargo install --locked
+   wasm-bindgen-cli` into `target/tools/` (crates.io's checksums and the
+   CLI's own lockfile pin it; about two minutes, once), puts it first on
+   `PATH`, and `--mode no-install` makes wasm-pack use it or fail.
 2. For release, wasm-opt once, as upstream's metadata and build script do:
    `-Oz -g` into `.debug.wasm`, then `--strip-debug` (with a symbol map)
-   into the shipped module. The feature flags are explicit.
+   into the shipped module. The feature flags are explicit. It must be
+   binaryen version 133 exactly, on a laptop as in CI (`build.sh` refuses
+   another, with where to get it).
 3. The CommonJS copy of the glue with Babel's CommonJS transform (from
-   `wasm-binding/package-lock.json`, installed with `npm ci`; upstream's
+   `wasm-binding/package-lock.json`, installed with `npm ci` on every
+   build, which checks each package's integrity hash; upstream's
    `babel.config.cjs` also applies preset-env for the running Node, which
    this build leaves out).
 4. A `package.json` with upstream's entry points under this package's name,
-   and `BUILD-INFO`: the pins, the series hashes, the crate's hash, the
-   toolchain, wasm-pack, wasm-opt and Babel versions, and the sha256 of each
+   and `BUILD-INFO`: the pins, the series hashes, a hash of the binding's
+   own inputs (`Cargo.toml`, `Cargo.lock`, `src/`, `build.sh`,
+   `package.json`, `package-lock.json`, `package-json.mjs`, `NOTICE`), the
+   toolchain, wasm-pack, the wasm-bindgen CLI and where it came from,
+   wasm-opt (version and path), Babel, Node, the C compiler cc-rs uses for
+   ring's wasm32 C (`$CC_wasm32_unknown_unknown` or `clang`, resolved, with
+   its version), the archiver (path and version), and the sha256 of each
    file.
 
 Paths are remapped (`--remap-path-prefix`) so the module names no build
-machine. **The archiver:** ring builds C for wasm32 and archives it with
-whatever `ar` cc-rs finds; anaconda's on `PATH` writes archives rust-lld
-rejects ("LLVM error: section too large"). `build.sh` therefore sets
-`AR_wasm32_unknown_unknown` to a known LLVM archiver: one already given, the
-toolchain's own `llvm-ar` (from rustup's `llvm-tools` component, now in
-`rust-toolchain.toml`, so rustup installs it), `llvm-ar` or `llvm-ar-<N>` on
-`PATH`, or Homebrew's. **Needs:** apply.sh's clones, rustup, wasm-pack
-0.14, binaryen's `wasm-opt` (release), Node 22 and npm, clang with the
-wasm32 target. On a GitHub ubuntu runner clang is there; the workflow
-installs wasm-pack, binaryen `version_133` (checked against its sha256) and
-Node 22.
+machine; a checkout or `CARGO_HOME` path with a space cannot be carried in
+`RUSTFLAGS`, so `build.sh` refuses one. **The archiver:** ring builds C for
+wasm32 and archives it with whatever `ar` cc-rs finds; anaconda's on
+`PATH` writes archives rust-lld rejects ("LLVM error: section too large").
+`build.sh` therefore sets `AR_wasm32_unknown_unknown` to a known LLVM
+archiver: one already given, the toolchain's own `llvm-ar` (from rustup's
+`llvm-tools` component, now in `rust-toolchain.toml`, so rustup installs
+it), `llvm-ar` or `llvm-ar-<N>` on `PATH`, or Homebrew's. **Needs:**
+apply.sh's clones, rustup, wasm-pack 0.14, binaryen's `wasm-opt` version 133
+(release), Node 22 and npm, clang with the wasm32 target, and crates.io for
+the first `cargo install`. On a GitHub ubuntu runner clang is there; the
+workflow installs wasm-pack, binaryen `version_133` (checked against its
+sha256) and Node 22.
 
 `build.sh --upstream DIR` builds upstream's binding from the pinned clone
-with the feature off (a debug build) for the export check.
+with the feature off, in the same profile (without wasm-opt), for the export
+check.
 
 ### The export check
 
-`wasm-binding/export-check.mjs` compares the two builds at three levels:
-the JavaScript glue's exports, the TypeScript declarations and the
-WebAssembly export section. Ours must be upstream's exactly plus exactly the
-listed additions: a new or missing name fails. Internal names are left out
-of the comparison and counted (the glue's import shims and the module's
-runtime and closure trampolines carry hashes of the crate graph and change
-with the profile). It also asserts that `InboundGroupSession` has a private
+`wasm-binding/export-check.mjs` compares the two builds at four levels, and
+ours must be upstream's exactly plus exactly the listed additions:
+
+- the TypeScript declarations: each export's name *and kind* (function,
+  class, enum, interface, type; the allow-list is by kind), and the member
+  list of every class, enum and interface, line by line (so a member added
+  to an existing class fails even when it adds no module export: a
+  reviewer's `inner(): unknown;` added to `OlmMachine` now fails);
+- the JavaScript glue's exports (the ES module), and the CommonJS copy's,
+  which must be the same names (loaded with `require`: the glue only defines
+  things until a module is handed to it);
+- the WebAssembly export section.
+
+Only wasm-bindgen's own plumbing is left out: `__wbg_*` (the glue's shims
+for what the module imports, `__wbg_set_wasm`, and the
+`__wbg_<class>_free` destructors) and `__wbindgen_*` (allocator, externref
+table, exception store, start). They are generated for whatever API is
+plumbed, are not an API a caller is meant to reach, and every class,
+function or member they could serve is a declared export compared above;
+several carry hashes of the crate graph. Everything else is compared, with
+crate hashes in names replaced: the externref helpers and abort handlers
+exactly, and the closure trampolines (`wasm_bindgen_<hash>___convert__closures_*`,
+one per closure signature handed to JavaScript) as a class of their own:
+ours may have none that upstream's build lacks, and one of upstream's may be
+missing, since the feature compiles out code that used it (listed in the
+output; at this revision one, a numbered duplicate of a signature ours
+keeps). The two builds must be of the same profile, as dead-code
+elimination differs (the first version compared a debug reference with the
+release build and hid the difference by not comparing trampolines at all):
+`build.sh --upstream` now builds upstream's binding in the profile ours is.
+The private start function that installs the panic hook
+(`install_panic_hook`) is a module export only (not in the glue) and is
+listed as such.
+
+It also asserts that the `InboundGroupSession` class has a private
 constructor and no static factory, that no WebAssembly export constructs
-one, and that none of the handshake crate's own exports (its classes, name
-functions and `kat_*` hooks, compiled only with its `wasm` feature) is
-there. At this revision: upstream 125 JavaScript exports, ours 132 (the
-seven functions above); 128 and 136 declarations (with the
-`HybridPrekeyHealth` interface); 439 and 446 WebAssembly API exports. Swap
-the two directories and it fails.
+one, that `Migration` and `PickledInboundGroupSession` (the inherited key
+paths above) are still upstream's, and that none of the handshake crate's
+own exports (`Pq*` classes, its four name functions, which are snake case
+there, `algorithm`, `kem_key_algorithm`, `room_algorithm`,
+`derivation_label`, and its `kat_*` hooks, compiled only with its `wasm`
+feature) is there, in either case. At this revision, release against
+release: 128 upstream declarations and 142 ours (the ten functions and four
+interfaces above), with the 920 member lines of upstream's 122 classes,
+enums and interfaces the same; 125 and 135 JavaScript glue exports, 390 in
+both of ours (ES and CommonJS, with plumbing); 442 and 453 WebAssembly
+exports outside the plumbing and the trampolines (the ten functions and
+`install_panic_hook`); 6 and 5 closure trampolines. Swap the two
+directories, or add a member to a class, and it fails.
 
 ### The tests (S3.7b)
 
-`wasm-binding/tests/binding.test.mjs`, `node --test`, 18 tests on the
+`wasm-binding/tests/binding.test.mjs`, `node --test`, 24 tests on the
 release build, two machines in memory against `tests/harness.mjs` (a
 homeserver in memory: key upload, query and claim, to-device delivery, the
 signature and signing-key uploads, a sync's to-device events, key counts
 and unused fallback types; plain ES module, also used in the browser):
-the algorithm's name and binding value; the first upload (both one-time and
-fallback kinds, the device's two algorithms) and the health object's shape;
-the whole flow (cross-signing and each device signed by its owner, each
-identity known and not needing approval, room settings set and read back,
-`getMissingSessions` until nothing in two rounds, the share's one
-`x.olm-mlkem768.v3` to-device message with `x.kem`, the checked encryption,
-decryption with the sender's device, and the reply on the session the first
-message opened, with no claim); the hybrid algorithm indication (and a
-stock-labelled copy and an unknown room key rejected); the checked calls
-with no share; a share whose requests were not sent; stock and Olm shares
-refused and the checked calls rejecting after them (open item 42); a share
-refused before our identity is set up (`CrossSigningNotSetup`), the same; room
-settings; three concurrent checked encryptions at a two-message limit (two
-succeed, the third rejects; then a new share works); an invalidated room
-key; the export (empty, its throwing predicate never called); imports
-(nothing, listeners never called); backup; secrets bundles both ways;
-dehydrated devices; a well-formed classical Olm pre-key message coming out
-undecryptable, with the hybrid session working afterwards; and the
-retirement refused while keys wait, then run, a new reusable prekey
-uploaded, health following. Each refusal test then checks the module still
-answers.
+
+- the algorithm's name and binding value; the first upload (both one-time
+  and fallback kinds, the device's two algorithms) and the health object's
+  shape;
+- the whole flow (cross-signing and each device signed by its owner, each
+  identity known and not needing approval, `getMissingSessions` until
+  nothing in two rounds, the share's one `x.olm-mlkem768.v3` to-device
+  message with `x.kem`, the checked encryption, the checked decryption with
+  the sender's device, and the reply on the session the first message
+  opened, with no claim);
+- `decryptRoomEventChecked`: the plaintext, the algorithm and a clean
+  shield together; garbage ciphertext and an unknown room key rejected with
+  `MegolmDecryptionError`; a stock label rejected with `NotHybridError`
+  before decrypting; malformed input a `TypeError`; a spoofed `sender`
+  decrypting with a red shield, strict and lax;
+- the checked calls with no share (and an invalid room id); a share whose
+  requests were not sent; stock and Olm shares refused and the checked calls
+  rejecting after them (open item 42); a share refused before our identity
+  is set up (`CrossSigningNotSetup`), the same;
+- room settings through upstream's calls (Olm refused, a hybrid room read
+  back as `MegolmV1AesSha2` by upstream and by name by ours, stock accepted
+  for a new room and then not changeable to hybrid, a hybrid share there
+  succeeding but the checked calls refusing with `NotHybridError`); and
+  `hybridSetRoomEncryption` and `hybridGetRoomEncryption` (written and read
+  back, the same settings again accepted, any change refused, defaults,
+  malformed options writing nothing, and the room working);
+- in child processes (`tests/trap-child.mjs`): every non-object content
+  (`[]`, `null`, `5`, `true`, a string, not JSON, empty) refused by both
+  checked calls with a `TypeError`, and checked encryptions after them
+  working; a deliberate synchronous upstream trap (`getUserDevices` with a
+  `NaN` timeout) after which `hybridModuleHealthy()` is `false`, every
+  addition fails with `ModuleStoppedError`, the trapped machine cannot even
+  be closed and the other machine still answers; and the raw
+  `encryptRoomEvent` with no room key, which ends the Node process with the
+  panic's message;
+- three concurrent checked encryptions at a two-message limit (two succeed,
+  the third rejects; then a new share works); an invalidated room key; the
+  export (empty, its throwing predicate never called); imports (nothing,
+  listeners never called); backup; secrets bundles both ways; dehydrated
+  devices; a well-formed classical Olm pre-key message coming out
+  undecryptable, with the hybrid session working afterwards; and the
+  retirement refused while keys wait, then run, a new reusable prekey
+  uploaded, health following.
+
+Each test in the runner's own process then checks the module still answers.
 
 `wasm-binding/tests/browser.mjs` runs `tests/browser.html` in headless
-Chrome over the DevTools protocol (Node's own WebSocket, no dependencies):
-two machines on IndexedDB stores with store passphrases do the flow once
-(both ways, the indication, health clean); the page is reloaded; both are
-opened again from their stores with the same identities and health, Bob
-still decrypts the message from before, Alice's stored room key still
-encrypts, Bob answers on his stored session with no claim, and the store
-does not open with a wrong passphrase. One test, 15 checks.
+Chrome over the DevTools protocol (Node's own WebSocket, no dependencies),
+each page a new module instance, 35 checks:
+
+- the flow (`browser-flow.mjs`): two machines on IndexedDB stores with
+  store passphrases do the flow once (both ways, the checked decryption's
+  indication, health clean); the page is reloaded; both are opened again
+  from their stores with the same identities and health, Bob still decrypts
+  the message from before, Alice's stored room key still encrypts, Bob
+  answers on his stored session with no claim, and the store does not open
+  with a wrong passphrase (15 checks);
+- `content` (`browser-cases.mjs`): each non-object content refused with a
+  `TypeError`, then a checked encryption resolving and decrypting (before
+  this round, the first such content trapped with the module's lock held
+  and every later checked encryption stayed pending forever);
+- `stranded`: the clock jumps two hours between the check and upstream's
+  assert (the residual above): the trapped encryption stays pending, the
+  module is marked stopped, the checked encryption queued behind it is woken
+  and rejects with `ModuleStoppedError`, and so does a later one;
+- `future-trap`: the raw `encryptRoomEvent` with no room key never settles,
+  the module is marked stopped, the checked calls reject at once, and
+  another machine still answers;
+- `store-failure`: an IndexedDB `put` fails once during a checked
+  encryption: it rejects, the session is refused afterwards ("share
+  again"), sharing again makes a new room key (one request), and the next
+  encryption uses it and decrypts.
+
+A page's console (the expected panics log at length) is printed only when
+that page fails. In CI only, if Chrome does not start sandboxed, it is
+started again with `--no-sandbox`.
 
 ### Sizes
 
@@ -779,17 +981,46 @@ version 133, rustc 1.99.1), measured by `verify.sh`:
 | Module | Raw | gzip -9 | brotli 11 |
 | --- | --- | --- | --- |
 | upstream 19.2.0 from npm (the design's measurement) | 4,927,423 | 1,798,524 | 1,320,483 |
-| `hybrid-crypto-wasm`, release, stripped | 5,333,473 | 1,983,015 | 1,440,008 |
+| `hybrid-crypto-wasm`, release, stripped | 5,367,559 | 1,998,415 | 1,450,036 |
+
+The figures move by about ±1.6 KB with the checkout's absolute path (see
+S3.7f's entry criteria) and with the host C compiler; these are from a
+macOS checkout with Apple clang 21.
 
 ### What S3.7 still adds
 
 - S3.7c: the compare-and-swap head in a slot of its own (open item 16),
   inside the stores, and the release IndexedDB timing probe;
 - S3.7d: `packages/chat-crypto`, the TypeScript driver behind `CryptoPort`
-  that enforces the caller rules and is the only importer of this module;
+  that enforces the caller rules (including those above: the checked calls
+  only, one machine per store, finite device-lookup timeouts, string
+  arguments, timeouts against `hybridModuleHealthy()`, no `Migration`) and
+  is the only importer of this module;
 - S3.7e: the cross-tab owner lock (Web Locks) and hand-over;
-- S3.7f: the checked-in built package with its reproducibility check, the
-  `NOTICE` shipped with it, and the frontend alias and Dockerfile.
+- S3.7f: the checked-in built package with its reproducibility check, and
+  the frontend alias and Dockerfile.
+
+**S3.7f's entry criteria** (found in review of S3.7a; no code yet):
+
+- *Reproducibility.* The module is byte-reproducible only from the same
+  absolute checkout path: cargo's hashes of path dependencies include the
+  path, and `--remap-path-prefix` fixes strings, not symbol hashes. It also
+  embeds the host C compiler in its `producers` section (Apple clang 21 on
+  the macOS build; Ubuntu's clang 18 in CI, which also compiles ring's
+  wasm32 C differently). So the checked-in artefact must be built only in
+  CI or a pinned container, from a fixed path with a pinned clang, never on
+  a laptop, with CI rebuilding the same bytes; stripping `producers` is to
+  be considered.
+- *Licences.* The linked graph includes MPL-2.0 (`eyeball`, `eyeball-im`,
+  `imbl`, `imbl-sized-chunks`, `readlock`, `readlock-tokio`, `as_variant`),
+  BSD-3-Clause (`curve25519-dalek`, `ed25519-dalek`, `x25519-dalek`,
+  `subtle`), `ring` (Apache-2.0 AND ISC), Unicode-3.0 (`icu_*`, `zerovec`,
+  `yoke`, `tinystr`) and BSL-1.0 (`xxhash-rust`); today's `NOTICE` names
+  only the main components and points at a `Cargo.lock` that lists no
+  licences and is not shipped, and the package declares `AGPL-3.0-only`
+  while shipping only upstream's Apache `LICENSE`. S3.7f must generate the
+  third-party notice from the resolved graph, ship the AGPL text, and state
+  what a redistributor must include.
 
 ## The series
 
@@ -1389,7 +1620,11 @@ when its owner's identity signs it.
    checks that the encryption information is there for the hybrid event and
    refused for its stock-labelled copy. The `AlgorithmInfo` inside still
    names Megolm v1 (and Olm v1): a variant of its own belongs to
-   `matrix-sdk-common` and the bindings' types, so it is S3.7's.
+   `matrix-sdk-common` and the bindings' types, so it is S3.7's. In the
+   browser binding (S3.7a) `decryptRoomEventChecked` returns the hybrid
+   room algorithm with each decrypted event, from the room key's record,
+   with no upstream line; `AlgorithmInfo` itself is unchanged, and the
+   native binding has nothing yet (S3.8).
 6. ~~The initiator's KEM ciphertext.~~ Done in S3.4:
    `pqolm::SessionRecord::kem_ciphertext` (see "Where `CT` lives").
 7. ~~Room keys of a hybrid room.~~ Done in S3.6: group sessions only for
@@ -1414,7 +1649,13 @@ when its owner's identity signs it.
     that calls the binding (none does yet: `verify.sh` only compiles it).
     The FFI binding's `EventEncryptionAlgorithm` has no hybrid value and its
     `TryFrom` returns an error for the hybrid room algorithm (so a hybrid
-    room's settings cannot be read back through it); S3.8 maps it.
+    room's settings cannot be read back through it); S3.8 maps it. The
+    browser binding (S3.7a) now exposes the retirement and the health, the
+    hybrid room algorithm's name and binding value, and room settings
+    written and read by the algorithm's name (`hybridSetRoomEncryption`,
+    `hybridGetRoomEncryption`), and is tested from JavaScript; the enum still
+    has no variant of its own (that would be an upstream change), and the
+    prekey counts are not exposed.
 11. **Rotation runs only when key counts arrive.** With no sync, no tick
     runs; section 11's hour after use and the 14-day erasure are met at the
     next upload response or sync. A client timer at
@@ -1762,7 +2003,12 @@ when its owner's identity signs it.
     outbound session, it panics. With the feature on, every share for a
     stock room fails (and so does a share during an unacknowledged identity
     change), so the bindings' callers must handle the share's error and
-    not encrypt.
+    not encrypt. The browser binding (S3.7a) adds `encryptRoomEventChecked`
+    and `encryptStateEventChecked`, which reject instead (and refuse
+    non-object content, which also panics), marks the module stopped after
+    any panic, and documents the one residual (a clock jump of more than 60
+    seconds between its check and upstream's assert); the native binding has
+    nothing yet (S3.8).
 43. **A message refused for trust is held, then dropped: must close
     before real use** (S3.6's fix round, measured by its re-review). The
     hold covers a signature that arrives within a minute (a new device) and
@@ -1828,7 +2074,7 @@ when its owner's identity signs it.
 | `wasm-binding/` | `hybrid-crypto-wasm`, the browser binding: a crate of ours that is the WebAssembly module (`src/lib.rs`), its committed `Cargo.lock` seeded from `locks/wasm.Cargo.lock`, `build.sh`, `export-check.mjs`, `tests/` (Node and headless Chrome), `NOTICE`, and Babel in `package-lock.json` for the build (see "The browser binding") |
 | `glue/` | `hybrid-olm-glue`, a crate of ours that the patched matrix-sdk-crypto depends on by path behind `x-hybrid-olm`: the prekeys' account code and the claim pairing (see "What lives outside the upstream tree") |
 | `.upstream/` (gitignored) | The clones that `apply.sh` makes: `matrix-rust-sdk/` and `matrix-sdk-crypto-wasm/` |
-| `target/` (gitignored) | Build output: `target/sdk/`, `target/wasm/`, `target/tests/`, `target/idb/`, `target/idb-upstream/`, `target/binding/` and `target/binding-upstream/` (cargo), and `target/binding-pkg/` (the built packages: `release/`, `dev/`, and `upstream/` for the export check) |
+| `target/` (gitignored) | Build output: `target/sdk/`, `target/wasm/`, `target/tests/`, `target/idb/`, `target/idb-upstream/`, `target/binding/` and `target/binding-upstream/` (cargo), `target/binding-pkg/` (the built packages: `release/`, `dev/`, and `upstream/` for the export check), and `target/tools/` (the wasm-bindgen CLI the binding's build installs) |
 
 ### How the pieces connect
 
@@ -1867,10 +2113,12 @@ npm run verify -- matrix-crypto     # the same, from the repository root (opt-in
 Each script needs `git` and rustup. They also need anonymous https access to
 github.com (apply clones upstream read-only) and to crates.io. `verify.sh`
 also needs wasm-pack (0.14.0) and Google Chrome for its browser steps, and
-for the browser binding binaryen's `wasm-opt`, Node 22 with npm (and access
-to the npm registry) and clang with the wasm32 target; without wasm-pack,
-`wasm-opt` or Chrome it fails, unless `MATRIX_CRYPTO_SKIP_BROWSER=1`
-acknowledges the skip, which the result then prints.
+for the browser binding binaryen's `wasm-opt` version 133, Node 22 with npm
+(and access to the npm registry) and clang with the wasm32 target. Without
+Chrome it fails, unless `MATRIX_CRYPTO_SKIP_BROWSER=1` acknowledges that the
+tests run in Chrome are skipped, which the result then prints; the skip
+never covers the binding's build, export check or Node tests, so without
+wasm-pack or `wasm-opt` it fails.
 
 **`apply.sh`** fetches each pinned commit at depth 1, checks that the
 checkout is exactly the pin, and runs `git am --3way` on the series. The
@@ -1951,12 +2199,12 @@ exits non-zero. Re-running is safe:
 10. **The browser binding.** `wasm-binding/build.sh` builds the release
     package; `build.sh --upstream` builds upstream's binding with the
     feature off and `export-check.mjs` compares the two; the Node tests
-    (`tests/binding.test.mjs`) must give the 18 passing and none failing;
-    with Chrome, `tests/browser.mjs` runs the IndexedDB test with its
-    reload. The result prints the release module's sizes. Without
-    wasm-pack or wasm-opt the step fails unless
-    `MATRIX_CRYPTO_SKIP_BROWSER=1` acknowledges the skip (which also skips
-    the Chrome test).
+    (`tests/binding.test.mjs`) must give the 24 passing and none failing;
+    with Chrome, `tests/browser.mjs` must report its 35 checks (the flow
+    with its reload, and the `content`, `stranded`, `future-trap` and
+    `store-failure` pages). The result prints the release module's sizes.
+    `MATRIX_CRYPTO_SKIP_BROWSER=1` skips only the Chrome test here; the
+    build, the export check and the Node tests always run.
 
 The containment step prints the counter split into production and test
 lines: test lines are those in upstream files under `tests/` directories or
