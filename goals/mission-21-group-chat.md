@@ -318,6 +318,16 @@ decisions_for_the_owner:
     why: "The handshake specification's section 1 is ambiguous on nine points (packages/matrix-crypto/README.md lists them); each was decided the strict way. They shape onboarding in S4 and S5."
     options: "Keep the strict readings; relax specific ones"
     default: "Keep the strict readings; S4 bootstraps cross-signing automatically at first login; the independent audit reviews the nine readings."
+  - id: D-SIGNIN
+    question: "How does a signed-in person's browser get a session on the install's homeserver without a second password?"
+    why: "Decides what the backend holds and what a leak of it allows (S4b design, docs/reports/mission-21-s4b-identity-bridge-design-2026-12-11.md). The backend can always add a device for a person; that device is not cross-signed, so it gets no room keys."
+    options: "Short-lived signed login token (JWT) minted by the backend, homeserver holds only the public key; Matrix Authentication Service with this app as the sign-in provider"
+    default: "Short-lived JWT login on Synapse with passwords in re-authentication-only mode, so a leaked signing key can add devices but cannot replace a person's identity. Tuwunel accepts a JWT for identity replacement, so any home we run is Synapse."
+  - id: D-IDENTITY-RESET
+    question: "When a person has lost every device (or cleared their only browser's data), may they reset their chat identity from a fresh sign-in, or must they start a new account?"
+    why: "With no backup, a reset is the only way back; it loses all history and every contact sees a warning that blocks messages until accepted. Allowing it means the backend keeps an encrypted re-authentication secret it could misuse; a misuse is loud to every contact."
+    options: "Allow a reset after a fresh sign-in (with MFA if enrolled), audited and emailed; no reset, a new account instead"
+    default: "Allow the reset after a fresh sign-in, audited and emailed. Cross-signing private keys are never stored on the server (no secret storage)."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
@@ -374,6 +384,7 @@ now:
     evidence_refs:
       - docs/reports/group-chat-handoff-2026-12-10.md
       - docs/reports/mission-21-s3-sizing-2026-12-11.md
+      - docs/reports/mission-21-s4b-identity-bridge-design-2026-12-11.md
       - "~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/browser-result.txt"
   decision:
     what: "Stock Matrix homeservers + x.olm-mlkem768.v3 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
