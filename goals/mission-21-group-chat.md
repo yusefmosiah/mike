@@ -307,7 +307,7 @@ decisions_for_the_owner:
     question: "The patch series is 1,358 lines inside upstream after the responder; refusals, trust and the two bindings are estimated at 550-950 more, so the 2,000-line containment limit will probably be reached in S3.7 or S3.8. Hold the limit or raise it?"
     why: "The limit is the mission's own measure of whether the matrix-sdk-crypto patch stays bounded and rebaseable (GC-1). It was set by the S3 sizing, not by the owner; raising it silently would be lowering the bar."
     options: "Hold 2,000 and keep the bindings' surface out of the upstream trees (our own thin binding crates over the patched crate); raise the limit to a stated number after the S3.9 rebase rehearsal shows the real rebase cost; stop and take the custom MLS hub fallback"
-    default: "Hold 2,000. S3.6 proceeds; before S3.7 the binding design must keep its surface outside the counted upstream trees. If that cannot be done, stop at the limit and escalate with the S3.9 rebase measurement; do not raise the limit without the owner's word."
+    default: "Hold 2,000. S3.6 proceeds; before S3.7 the binding design must keep its surface outside the counted upstream trees. If that cannot be done, stop at the limit and escalate with the S3.9 rebase measurement; do not raise the limit without the owner's word. Update 2026-12-11: the binding design built both bindings in scratch as thin crates of ours needing 10 upstream lines each; with a small store change the series is estimated to end near 1,735, so the limit holds without escalation."
   - id: D-RECOVERY
     question: "With no key backup, no key export and no forwarded keys (all refused so that room keys only ever travel over the hybrid handshake), is it acceptable that a new device has no message history, that losing every device loses all history, that there is no export for moving to another client, and that QR-code login is unavailable?"
     why: "These follow from the owner's rule 'server key backup off' and the handshake specification's section 12, but the owner has not seen them listed as product behaviour (S3.6 review A). They decide what S5's client must tell people, and whether a hybrid-encrypted recovery path is needed before launch."
@@ -328,6 +328,11 @@ decisions_for_the_owner:
     why: "With no backup, a reset is the only way back; it loses all history and every contact sees a warning that blocks messages until accepted. Allowing it means the backend keeps an encrypted re-authentication secret it could misuse; a misuse is loud to every contact."
     options: "Allow a reset after a fresh sign-in (with MFA if enrolled), audited and emailed; no reset, a new account instead"
     default: "Allow the reset after a fresh sign-in, audited and emailed. Cross-signing private keys are never stored on the server (no secret storage). Consequence proved on the harness: the re-authentication secret is the only key to replacing an identity, so under this default a full backend compromise can replace identities (every contact sees a blocking warning); 'no reset, a new account instead' removes that."
+  - id: D-WEBSTACK
+    question: "Does the web client sit on matrix-js-sdk, or on a thin client of our own over the Matrix API with all encryption behind one crypto interface?"
+    why: "The binding design (docs/reports/mission-21-s3-bindings-design-2026-12-11.md) read matrix-js-sdk 45.3 against our crypto build: it ignores the hybrid room setting so nothing sends, hardcodes the stock algorithm name, claims keys once per share, and advances the sync position before crypto processing. And the mobile web view must not run the WASM crypto (D-MOBILE-STORE), so client logic must sit on an interface a native plugin can also implement."
+    options: "Thin client of our own (about 2,250 lines of TypeScript, estimated) over a crypto interface; fork and patch matrix-js-sdk"
+    default: "Thin client of our own. One owner tab holds the crypto store at a time, with hand-over; other tabs say the chat is open elsewhere. The built WASM is checked in with a reproducibility check, so the frontend image needs no Rust toolchain."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
@@ -385,6 +390,7 @@ now:
       - docs/reports/group-chat-handoff-2026-12-10.md
       - docs/reports/mission-21-s3-sizing-2026-12-11.md
       - docs/reports/mission-21-s4b-identity-bridge-design-2026-12-11.md
+      - docs/reports/mission-21-s3-bindings-design-2026-12-11.md
       - "~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/browser-result.txt"
   decision:
     what: "Stock Matrix homeservers + x.olm-mlkem768.v3 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
