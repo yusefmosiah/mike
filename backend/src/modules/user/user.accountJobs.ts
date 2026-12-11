@@ -50,7 +50,7 @@ export async function handleAccountDelete(db: Db, job: DbJob): Promise<void> {
     //   chat accounts are waiting (docs/matrix-identity.md);
     // - a provisioning attempt still holding its lease: defer a minute;
     // - a homeserver that fails: the job retries on the queue's backoff
-    //   (maxAttempts 20, about eight hours) and then lands in `failed`,
+    //   (maxAttempts 20, about 7.8 hours) and then lands in `failed`,
     //   reported as an error; the failure hook (handleAccountDeleteFailed)
     //   adds an ALERT naming the job.
     // Nothing below has run in any of these cases. With the bridge off and

@@ -88,7 +88,7 @@ const HOUR = 60 * 60_000;
 const devicesReadLimiter = perAccount("devices-read", 60_000, 30);
 // Removing devices is rare; a burst means something is wrong.
 const devicesWriteLimiter = perAccount("devices-write", HOUR, 20);
-// The durable limit is three a day per account (matrixIdentity.reset.ts);
+// The durable limit is three in any rolling 24 hours per account (matrixIdentity.reset.ts);
 // this one keeps a flood of refused attempts off the homeserver.
 const resetLimiter = perAccount("identity-reset", HOUR, 10);
 const resetFinishLimiter = perAccount("identity-reset-finish", HOUR, 30);
