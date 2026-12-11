@@ -729,6 +729,22 @@ And these, which change nothing on the wire:
   if the audit rejects the reading, the alternatives are the strict one
   with the loss on a crash accepted, or a second transaction with the gap
   documented.
+- **What else a first message carries is stored before it is acted on**
+  (implementation note, 2026-12-11, S3.5's third round; under the
+  D-ACCEPT-ATOMIC reading above; for the audit). The SDK series applies
+  that reading to the rest of a first message too: a decrypted first
+  message other than a room key (a forwarded room key, a secret, a
+  verification event) is now PERSISTED, its plaintext in the account's
+  stored record (`hybrid_kept`), by the same transaction that commits the
+  exchange, and acted on only after that commit. It is protected as the
+  store protects inbound group sessions: encrypted by the store's cipher,
+  or plaintext when the store has no passphrase. It is removed once
+  handled, normally by the same sync; after a crash or a refused write it
+  lingers until the next sync's start, and indefinitely if the device
+  never syncs again. Its own buffer is erased when dropped, but the
+  copies inside the account's pickles and serialized buffers are not all
+  zeroized. The alternative readings lose it on a crash between two
+  transactions, with the one-time key already spent.
 - **The lock of section 9 in the SDK series** (implementation note,
   2026-12-11; for the audit). Section 9 runs steps 4 to 11 under a lock
   that excludes every other user of the store. The SDK series
