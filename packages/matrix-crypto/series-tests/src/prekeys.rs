@@ -512,7 +512,11 @@ fn test_a_classical_account_gets_its_store_when_loaded() {
         let (account, old) = classical_account(with_fallback);
         let health = account.hybrid_prekey_health();
         assert_eq!(
-            (health.needs_retirement, health.waiting_for_upload, health.last_error),
+            (
+                health.needs_retirement,
+                health.waiting_for_upload,
+                health.last_error
+            ),
             (false, true, None)
         );
         assert_eq!(account.hybrid_prekeys().unpublished_ids().len(), 50 + 1);
@@ -603,7 +607,11 @@ fn test_needing_retirement_is_reported_until_retired() {
     account.hybrid_retire_after_restore(now).unwrap();
     let health = account.hybrid_prekey_health();
     assert_eq!(
-        (health.needs_retirement, health.waiting_for_upload, health.last_error),
+        (
+            health.needs_retirement,
+            health.waiting_for_upload,
+            health.last_error
+        ),
         (false, true, None)
     );
 }
@@ -616,7 +624,10 @@ async fn test_an_upload_response_without_the_hybrid_count_means_none() {
     let machine = OlmMachine::new(user, device).await;
     let first = upload(&machine).await.unwrap();
     let response = upload_keys::v3::Response::new(counts(50, None));
-    machine.mark_request_as_sent(&first.id, &response).await.unwrap();
+    machine
+        .mark_request_as_sent(&first.id, &response)
+        .await
+        .unwrap();
     let up = upload(&machine).await.unwrap();
     assert_eq!(up.of("one_time_keys", KEM).len(), 50);
     assert!(up.of("one_time_keys", CURVE).is_empty());
@@ -630,10 +641,7 @@ async fn test_an_upload_response_without_the_hybrid_count_means_none() {
 #[async_test]
 async fn test_a_sync_reporting_the_fallback_key_handed_out_rotates_the_pair() {
     let machine = published(None).await;
-    let before = machine
-        .hybrid_prekey_health()
-        .await
-        .unwrap();
+    let before = machine.hybrid_prekey_health().await.unwrap();
     assert_eq!(before, pqolm::maintenance::Health::default());
     for unused in [&[KEM][..], &[CURVE][..]] {
         sync(&machine, &counts(50, Some(50)), unused).await;
@@ -659,7 +667,10 @@ async fn test_nothing_is_made_while_a_request_carrying_the_pair_is_in_flight() {
     sync(&machine, &counts(10, Some(10)), &[CURVE, KEM]).await;
     assert_eq!(upload(&machine).await.unwrap().body, r.body);
     let response = upload_keys::v3::Response::new(counts(10, Some(10)));
-    machine.mark_request_as_sent(&r.id, &response).await.unwrap();
+    machine
+        .mark_request_as_sent(&r.id, &response)
+        .await
+        .unwrap();
     // Now the counts are acted on: both kinds, in one request.
     let up = upload(&machine).await.unwrap();
     assert_eq!(up.of("one_time_keys", KEM).len(), 40);
@@ -704,4 +715,123 @@ async fn test_curve25519_and_hybrid_keys_wait_for_each_other() {
     assert!(r.of("one_time_keys", CURVE).is_empty());
     sync(&machine, &counts(0, Some(0)), &[]).await;
     assert_eq!(upload(&machine).await.unwrap().body, r.body);
+}
+
+/// Sliding sync (MSC4186) after the ML-KEM supply was claimed empty: the
+/// homeserver leaves out an algorithm with no keys, and a counts map that
+/// gives the Curve25519 count says the missing one is zero.
+#[async_test]
+async fn test_sliding_sync_tops_up_a_supply_the_homeserver_leaves_out() {
+    let machine = published(None).await;
+    let c = counts(50, None);
+    let unused: Vec<OneTimeKeyAlgorithm> = vec![CURVE.into(), KEM.into()];
+    for _ in 0..3 {
+        let changes = EncryptionSyncChanges {
+            to_device_events: vec![],
+            changed_devices: &DeviceLists::new(),
+            one_time_keys_counts: &c,
+            unused_fallback_keys: Some(&unused),
+            next_batch_token: None,
+        };
+        let settings = DecryptionSettings {
+            sender_device_trust_requirement: TrustRequirement::Untrusted,
+        };
+        machine
+            .receive_sync_changes_msc4186(changes, &settings)
+            .await
+            .unwrap();
+    }
+    let up = upload(&machine).await.unwrap();
+    assert_eq!(up.of("one_time_keys", KEM).len(), 50);
+    assert!(up.of("one_time_keys", CURVE).is_empty());
+    // With no counts at all, nothing is known and nothing is made.
+    upload_succeeds(&machine, &up, 50).await;
+    let none = BTreeMap::new();
+    let changes = EncryptionSyncChanges {
+        to_device_events: vec![],
+        changed_devices: &DeviceLists::new(),
+        one_time_keys_counts: &none,
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    let settings = DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    };
+    machine
+        .receive_sync_changes_msc4186(changes, &settings)
+        .await
+        .unwrap();
+    assert_eq!(upload(&machine).await, None);
+}
+
+/// An upstream-format account in a persistent store, loaded by two machines
+/// one after the other (an app and its notification process): the first
+/// saves the prekeys it made at load before it can upload them, so the
+/// second finds the same ones instead of making its own.
+#[async_test]
+async fn test_an_upstream_format_account_is_saved_before_its_prekeys_can_be_uploaded() {
+    let (user, device) = alice();
+    let mut inner = vodozemac::olm::Account::new();
+    inner.generate_fallback_key();
+    inner.mark_keys_as_published();
+    let pickle = json!({
+        "user_id": user,
+        "device_id": device,
+        "pickle": inner.pickle(),
+        "shared": true,
+        "uploaded_signed_key_count": 50,
+        "creation_local_time": 0,
+        "fallback_key_creation_timestamp": 0,
+    });
+    let store = Arc::new(crate::upstream_format_store::UpstreamFormatStore::new(
+        pickle.to_string(),
+    ));
+    let build = || async {
+        OlmMachineBuilder::new(user, device)
+            .with_crypto_store(store.clone())
+            .build()
+            .await
+            .unwrap()
+    };
+    let first = build().await;
+    assert_eq!(*store.saves.lock().unwrap(), 1);
+    let first_upload = upload(&first).await.unwrap();
+    let second = build().await;
+    assert_eq!(
+        *store.saves.lock().unwrap(),
+        1,
+        "loaded again, not adopted again"
+    );
+    let second_upload = upload(&second).await.unwrap();
+    assert_eq!(first_upload.of("one_time_keys", KEM).len(), 50);
+    assert_eq!(second_upload.body, first_upload.body);
+}
+
+/// The health report tells a pending upload from a stuck one, and shows a
+/// rotation held back by the wait.
+#[async_test]
+async fn test_health_counts_reports_waiting_and_a_rotation_held_back() {
+    let machine = published(None).await;
+    sync(&machine, &counts(0, Some(0)), &[CURVE, KEM]).await;
+    let health = machine.hybrid_prekey_health().await.unwrap();
+    assert_eq!(
+        (health.waiting_reports, health.rotation_held_back),
+        (0, None)
+    );
+    assert!(health.waiting_for_upload);
+    for n in 1..=3 {
+        sync(&machine, &counts(0, Some(0)), &[]).await;
+        let health = machine.hybrid_prekey_health().await.unwrap();
+        assert_eq!(
+            (health.waiting_reports, health.rotation_held_back),
+            (n, Some(pqolm::RotationReason::Used))
+        );
+    }
+    let up = upload(&machine).await.unwrap();
+    upload_succeeds(&machine, &up, 50).await;
+    let health = machine.hybrid_prekey_health().await.unwrap();
+    assert_eq!(
+        (health.waiting_reports, health.rotation_held_back),
+        (0, None)
+    );
 }

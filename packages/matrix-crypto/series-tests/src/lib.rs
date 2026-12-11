@@ -17,3 +17,5 @@ mod room;
 mod session_record;
 #[cfg(test)]
 mod to_device;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
+mod upstream_format_store;

@@ -70,7 +70,10 @@ What must land before a feature-on build is a client at all:
   store's back). Until then the device does not rotate its fallback key.
   The retirement is refused while keys wait for upload; send the key upload
   first. Read `hybrid_prekey_health` for what the prekeys' upkeep could not
-  do: it never fails the sync it runs in. The bindings expose neither yet
+  do (it never fails the sync it runs in): `waiting_reports` counts the
+  reports in a row that found keys waiting for upload (an upload that never
+  succeeds keeps it growing), and `rotation_held_back` names a rotation the
+  wait holds back. The bindings expose neither yet
   (S3.7, S3.8). An account that was classical needs nothing: it gets its
   store when it is loaded.
 - **Turn on each binding's `x-hybrid-olm` whenever matrix-sdk-crypto's is on**
@@ -89,7 +92,7 @@ What must land before a feature-on build is a client at all:
 | sdk 0004 crypto: to-device content for the hybrid Olm session algorithm | 34 | `ToDeviceEncryptedEventContent::XOlmMlkem768V3`, holding `pqolm::event::ToDeviceContent` (the crate's serde type: one Olm message plus `x.kem` on pre-key messages, with the crate's own checks); malformed content is an error. Decrypting it fails as an unsupported algorithm until S3.5 |
 | sdk 0005 crypto: keep the hybrid session record with an Olm session | 63 | `Session::hybrid_record()` and `PickledSession::hybrid_record` (optional, serde-defaulted, skipped when absent); `Session::algorithm()` comes from the record; a record that does not match its session refuses to load; sending on a session with a record is refused before the ratchet moves |
 | sdk 0006 crypto: name room events under the hybrid room algorithm, fail closed | 48 | `RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768` (Megolm v1 content under its own name). No group session is created for the hybrid room algorithm (as upstream) and room settings refuse it; its events never decrypt, their key is reported unavailable and is never requested |
-| sdk 0007 crypto: hybrid prekeys: upload, counts and rotation through the prekey store | 338 | `Account` owns a `pqolm::PrekeyStore`, pickled inside `PickledAccount` (`hybrid_prekeys`, optional). New accounts make 50 ML-KEM one-time prekeys and the first reusable pair, and an account loaded without a store gets the same; `keys_for_upload` adds the crate's signed objects (or uploads nothing if it cannot); `mark_keys_as_published` marks them; `update_key_counts` reads the `x.mlkem768` count (absent from a key upload response: 0) and the unused fallback kinds, and makes nothing of any kind while any key waits for upload; the fallback key is made and retired only with the last-resort prekey (upstream's timer is off and its test ignored). `hybrid_retire_after_restore` and `hybrid_prekey_health` on `Account` and `OlmMachine`; `StoreTransaction::commit` prepares the crate's write once per save. Nothing added panics |
+| sdk 0007 crypto: hybrid prekeys: upload, counts and rotation through the prekey store | 382 | `Account` owns a `pqolm::PrekeyStore`, pickled inside `PickledAccount` (`hybrid_prekeys`, optional). New accounts make 50 ML-KEM one-time prekeys and the first reusable pair, and an account loaded without a store gets the same; `keys_for_upload` adds the crate's signed objects (or uploads nothing if it cannot); `mark_keys_as_published` marks them; `update_key_counts` reads the `x.mlkem768` count (absent from a key upload response: 0) and the unused fallback kinds, and makes nothing of any kind while any key waits for upload; the fallback key is made and retired only with the last-resort prekey (upstream's timer is off and its test ignored). `hybrid_retire_after_restore` and `hybrid_prekey_health` on `Account` and `OlmMachine`; `StoreTransaction::commit` prepares the crate's write once per save. Nothing added panics |
 | sdk 0008 crypto: refuse dehydrated devices with the hybrid set-up | 26 | `DehydratedDevices::create`, `rehydrate` and `DehydratedDevice::keys_for_upload` return `DehydrationError::HybridOlm` first; the FFI maps it to its store error. Upstream's four dehydration tests are ignored with the feature on |
 | wasm 0001 build against the sibling patched matrix-rust-sdk checkout | 8 | `[patch]` to `../matrix-rust-sdk` |
 | wasm 0002 forward the x-hybrid-olm feature | 3 | |
@@ -122,12 +125,12 @@ the previous pair's, kept through the 14-day grace (or until the next
 rotation) beside a stand-in last-resort prekey that is never published.
 Retiring it at once instead, as after a restore, would lose the pre-key
 messages queued for the device on it: a sync's key counts are processed
-before its to-device events. This runs on every load of such a pickle
-until the account is next saved, each time with new keys. If the process
-stops after uploading them and before that save, the homeserver holds keys
-the stored account lacks, as it does for upstream's one-time keys after
-such a stop: peers that claim them are refused, and the next load's upload
-replaces the pair. Replay records stay inline for now because a separate row would
+before its to-device events. `OlmMachine` saves such an account as it sets
+up, before it can build an upload, so every later load (another process on
+the same store included) finds the same keys. Two processes that load the
+unsaved pickle at the same moment can still each make their own; the
+second save wins, and keys the other uploaded are refused as unknown
+(availability only) until S3.5's compare-and-swap. Replay records stay inline for now because a separate row would
 need a store change; S3.5 decides their final shape (sizing Q6 risk 4: the
 account is rewritten on every sync).
 
@@ -138,6 +141,12 @@ and the generation it stores), the cache's copy is loaded from the same
 pickles, so memory then equals the stored state, and a pickle taken outside
 a transaction prepares its own. What S3.5 adds is the comparison inside
 each backend's transaction: the stored generation must equal the base.
+
+**Counts the homeserver leaves out.** Homeservers omit an algorithm that
+holds no keys, on every sync flavour. A missing `x.mlkem768` count is
+therefore 0 whenever the counts give the Curve25519 count, on classic and
+sliding sync (MSC4186) alike, and in a key upload response; only a report
+with no counts at all leaves the supply untouched.
 
 **Rotation and the clock.** The prekey store's rules run on
 `update_key_counts`, so after every key upload response and every sync,
@@ -153,7 +162,9 @@ Curve25519 one-time key, ML-KEM one-time prekey or reusable pair is made
 while any key of any kind is unpublished
 (`pqolm::maintenance::waiting_for_upload`); the answer is taken once per
 report, before either kind is made, so both kinds made for one report go
-into the same request. Exact marking (the ids each request carried) was the
+into the same request. This holds while one key upload is outstanding at a
+time; two outstanding requests can still mark keys published unsent (open
+item 17). Exact marking (the ids each request carried) was the
 alternative; it would need vodozemac to mark Curve25519 keys by id, which it
 cannot.
 
@@ -184,7 +195,7 @@ files: tests inside upstream test modules count against the containment
 limit and are the part of a rebase most likely to conflict. It tests
 matrix-sdk-crypto through its public API and `testing` helpers, with the
 feature off (4 tests: upstream's device algorithms; hybrid content and room
-events are unknown; a relabelled room event does not decrypt) and on (38
+events are unknown; a relabelled room event does not decrypt) and on (41
 tests: the device algorithms, checked by the session set-up crate's own
 device check; to-device content byte for byte against `pqolm::event`; the
 session record through JSON, named MessagePack and the memory store, old
@@ -199,8 +210,12 @@ the previous pair erased after 14, nothing made while a request carrying the
 pair or one-time keys of either kind is in flight, retirement after a
 restore and its health report, save and load through the memory store and a
 second machine, JSON and named MessagePack, every pickle a prepared write,
-and a classical account's load and first sync after migration; and
-dehydration refused).
+a classical account's load and first sync after migration, and the same
+upstream-format account loaded twice through a store getting the same
+keys (through `upstream_format_store.rs`, a memory store that holds an
+upstream-format account pickle, its delegation copied from upstream);
+sliding sync's missing count; the health report's waiting count and held
+rotation; and dehydration refused).
 
 The series' crate builds matrix-sdk-crypto with `unstable-msc3814`, as both
 bindings do, so the dehydration refusal is tested. `verify.sh` also runs
@@ -322,12 +337,36 @@ is classed as a device without Olm.
     must treat these as first writes (nothing stored yet), not as a
     mismatch.
 16. **The account pickle's size** (S3.5). Replay records are inline in the
-    account pickle, and the account is saved on every sync. At the
-    10,000-entry replay cap per last-resort prekey (two held), with 5,000
-    one-time prekeys, the pickle is about 0.9 MB of JSON or MessagePack
-    (each replay entry is 32 bytes, about 44 in base64; each prekey's 64-byte
-    seed and metadata about 200). S3.5 decides whether replay records move
-    to a key-value slot of their own.
+    account pickle, and the account is saved on every sync. At the bound
+    of 5,001 prekeys (about 342 bytes each in the JSON pickle) the pickle is
+    about 1.7 MB, and about 2.6 MB with two full replay records of 10,000
+    entries. Measured in a release build: about 4 ms to pickle and 10 ms to
+    load, on every sync. Only a homeserver that keeps reporting low counts
+    falsely reaches the bound. S3.5 decides whether replay records move to a
+    key-value slot of their own.
+17. **Two outstanding key uploads** (S3.4/S3.5). `outgoing_requests()`
+    builds a new key upload on every call while keys are unpublished. If
+    two are outstanding, the first one's response can make new keys (its
+    counts are low) and the second, stale response then marks them
+    published unsent (the review's probe: 0 of 40 left pending).
+    Availability only, and it heals at the next low count; upstream has the
+    same race for Curve25519 keys. The fix is to mark only the ids a request
+    carried, or to track the one request in flight.
+18. **Dehydration in `matrix-sdk`** (S3.6). `matrix-sdk`'s
+    `encryption/dehydrated_devices.rs` (`start()` with `create_new_key`,
+    `load_key(create_if_missing = true)`) writes a new pickle key to Secret
+    Storage through `reset_key` before `create()` returns the hybrid
+    refusal, overwriting the key a classical sibling device's dehydrated
+    device needs. Feature unification can reach it. S3.6 must refuse in
+    `start()`.
+19. **Containment headroom.** S3.3 added 408 upstream lines (patches 0007
+    and 0008), 330 of them in `olm/account.rs`. For S3.4 and S3.5, the delegating `impl Account`
+    block of the hybrid functions is the first candidate to shrink (move
+    its bodies behind one call into `pqolm`).
+20. **Lost upstream coverage.** With the feature on,
+    `test_dehydrated_device_pickle_key_cache` is ignored with the other
+    dehydration tests, which drops coverage of the pickle-key cache; the
+    cache itself does not depend on the feature and still works.
 
 ## Pins
 
@@ -440,7 +479,7 @@ exits non-zero. Re-running is safe:
    `ignored_with_feature_bindings` also ignored (488 passed, 0 failed, 11 ignored).
 8. **The series' tests.** It runs `series-tests/` with the feature off and
    on and requires exactly the tests named in `series_tests_off` and
-   `series_tests_on` to run and pass (4 and 38 at this revision).
+   `series_tests_on` to run and pass (4 and 41 at this revision).
 
 The containment step prints the counter split into production and test
 lines: test lines are those in upstream files under `tests/` directories or
@@ -495,9 +534,10 @@ tripwires means the series is **not contained**, and the work must escalate
 - The account, session and replay state cannot be committed in one atomic
   transaction on IndexedDB.
 
-The current series changes 550 lines inside upstream files: 533 in
-matrix-rust-sdk and 17 in matrix-sdk-crypto-wasm; 538 production lines and 12
-test lines. (Before S3.3's review fixes it was 422: 415 production, 7 test.
+The current series changes 594 lines inside upstream files: 577 in
+matrix-rust-sdk and 17 in matrix-sdk-crypto-wasm; 582 production lines and 12
+test lines. (After S3.3's first review round it was 550: 538 production, 12
+test; before it, 422: 415 production, 7 test.
 Before S3.3 it was 254: 248 production, 6 test.) (Before the series' tests moved to `series-tests/` it was 749,
 about 480 of them tests.)
 

@@ -5,9 +5,7 @@
 //! made, stored or uploaded. Feature on only.
 
 use matrix_sdk_crypto::{
-    OlmMachine,
-    dehydrated_devices::DehydrationError,
-    store::types::DehydratedDeviceKey,
+    OlmMachine, dehydrated_devices::DehydrationError, store::types::DehydratedDeviceKey,
     types::requests::AnyOutgoingRequest,
 };
 use matrix_sdk_test::async_test;
@@ -26,11 +24,9 @@ async fn requests(machine: &OlmMachine) -> Vec<String> {
         .unwrap()
         .iter()
         .map(|r| match r.request() {
-            AnyOutgoingRequest::KeysUpload(u) => format!(
-                "upload {} {}",
-                u.one_time_keys.len(),
-                u.fallback_keys.len()
-            ),
+            AnyOutgoingRequest::KeysUpload(u) => {
+                format!("upload {} {}", u.one_time_keys.len(), u.fallback_keys.len())
+            }
             other => format!("{other:?}").chars().take(24).collect(),
         })
         .collect();
