@@ -16,7 +16,11 @@ use zeroize::Zeroizing;
 use crate::kat;
 use crate::kem::{DefaultKem, Kem, CIPHERTEXT_LEN, PUBLIC_LEN};
 use crate::schedule::{schedule, Party, Transcript};
-use crate::{inbound_core, outbound_core, Claimed, Error, Local, PrekeyStore, Randomness};
+use crate::{
+    create_inbound, create_outbound_using, inbound_core, outbound_core, sign_object, Claimed,
+    CurveOneTimeKey, Error, KemPrekey, Local, PrekeyStore, Randomness, VerifiedDevice, ALGORITHM,
+    KEM_KEY_ALGORITHM,
+};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -70,6 +74,40 @@ pub fn inputs(n: u32) -> Value {
         "base_secret": hex(&r("base")), "one_time_secret": hex(&r("otk")), "one_time_fallback": (n / 2) % 2 == 1,
         "kem_seed": hex(&seed), "kem_m": hex(&r("kem m")),
         "kem_key_id": format!("AAAAAAAAAA{n}"), "kem_last_resort": n % 2 == 1,
+    })
+}
+
+/// The two input members the wrapper vectors add to [`INPUT_FIELDS`]: the
+/// Ed25519 secret seeds behind `initiator_ed25519_public` and
+/// `responder_ed25519_public`.
+pub const WRAPPER_INPUT_FIELDS: &[&str] = &["initiator_ed25519_seed", "responder_ed25519_seed"];
+
+/// Inputs for wrapper vector number `n`: as [`inputs`], from a counter of
+/// their own, except that each Ed25519 public key is the real public key of
+/// a seed (SHA-256 of the counter), and the seeds are included, so that the
+/// exchange can run through the public, signed-object entry points
+/// ([`through_wrappers`]). Every other implementation reads the file as an
+/// ordinary positive vector file; the seeds are extra members it ignores.
+pub fn wrapper_inputs(n: u32) -> Value {
+    let r = |tag: &str| -> [u8; 32] {
+        Sha256::digest(format!("pqolm wrapper vector {n} {tag}").as_bytes()).into()
+    };
+    let seed = [r("kem d"), r("kem z")].concat();
+    let (eda, edb) = (r("ed25519 a"), r("ed25519 b"));
+    let public = |s: &[u8; 32]| {
+        *vodozemac::Ed25519SecretKey::from_slice(s)
+            .public_key()
+            .as_bytes()
+    };
+    json!({
+        "initiator_user_id": format!("@alice{n}:a.example"), "initiator_device_id": format!("AWRAPPER{n}"),
+        "responder_user_id": format!("@bob{n}:b.example"), "responder_device_id": format!("BWRAPPER{n}"),
+        "initiator_identity_secret": hex(&r("ika")), "initiator_ed25519_public": hex(&public(&eda)),
+        "responder_identity_secret": hex(&r("ikb")), "responder_ed25519_public": hex(&public(&edb)),
+        "initiator_ed25519_seed": hex(&eda), "responder_ed25519_seed": hex(&edb),
+        "base_secret": hex(&r("base")), "one_time_secret": hex(&r("otk")), "one_time_fallback": (n / 2) % 2 == 1,
+        "kem_seed": hex(&seed), "kem_m": hex(&r("kem m")),
+        "kem_key_id": format!("WRAPPER{n}"), "kem_last_resort": n % 2 == 1,
     })
 }
 
@@ -542,6 +580,15 @@ impl Randomness for Fixed {
 /// be given chosen keys.
 fn account_with(identity: &[u8; 32], one_time: Option<(&[u8; 32], bool)>) -> Option<Account> {
     let signing: [u8; 32] = Sha256::digest(b"pqolm end-to-end signing key").into();
+    account_signing_with(identity, &signing, one_time)
+}
+
+/// [`account_with`], with the Ed25519 secret seed chosen too.
+fn account_signing_with(
+    identity: &[u8; 32],
+    signing: &[u8; 32],
+    one_time: Option<(&[u8; 32], bool)>,
+) -> Option<Account> {
     let (fallback, private) = match one_time {
         Some((k, true)) => (
             json!({ "key": k, "key_id": 0, "published": true }),
@@ -666,6 +713,119 @@ pub fn end_to_end(input: &Value) -> Option<EndToEnd> {
         plaintext: core.plaintext.to_vec(),
         kem_last_resort: core.kem_last_resort,
         one_time_fallback: core.one_time_fallback,
+        ratchet,
+    })
+}
+
+// ---- a wrapper vector through the public entry points ------------------------------
+
+/// Runs a wrapper vector ([`wrapper_inputs`]) through the public functions
+/// exactly as a client calls them: both accounts carry the vector's
+/// identity and Ed25519 keys; the responder signs its device object, its
+/// one-time (or fallback) key and its ML-KEM prekey; the initiator verifies
+/// them and runs [`crate::create_outbound`]'s steps; the responder runs
+/// [`crate::create_inbound`], [`crate::PendingInbound::prepare`] and
+/// [`crate::PreparedInbound::commit`] on the initiator's verified device
+/// object. Only the initiator's randomness is substituted (the base key and
+/// `m` from the vector, the ratchet seed fixed as in [`end_to_end`]).
+/// `None` if any step refused, or if a seed does not give the published
+/// Ed25519 key.
+pub fn through_wrappers(input: &Value) -> Option<EndToEnd> {
+    let s = |name: &str| input.get(name).and_then(Value::as_str);
+    let b = |name: &str| input.get(name).and_then(Value::as_bool);
+    let (ika, ikb, otk): ([u8; 32], [u8; 32], [u8; 32]) = (
+        unhex(input, "initiator_identity_secret")?,
+        unhex(input, "responder_identity_secret")?,
+        unhex(input, "one_time_secret")?,
+    );
+    let (eda, edb): ([u8; 32], [u8; 32]) = (
+        unhex(input, "initiator_ed25519_seed")?,
+        unhex(input, "responder_ed25519_seed")?,
+    );
+    let seed: [u8; 64] = unhex(input, "kem_seed")?;
+    let (kid, lr, fb) = (
+        s("kem_key_id")?,
+        b("kem_last_resort")?,
+        b("one_time_fallback")?,
+    );
+    let (ua, da, ub, db) = (
+        s("initiator_user_id")?,
+        s("initiator_device_id")?,
+        s("responder_user_id")?,
+        s("responder_device_id")?,
+    );
+    let ratchet: [u8; 32] = Sha256::digest(b"pqolm end-to-end ratchet").into();
+    let mut rng = Fixed {
+        base: Zeroizing::new(unhex(input, "base_secret")?),
+        m: Zeroizing::new(unhex(input, "kem_m")?),
+        ratchet: Zeroizing::new(ratchet),
+    };
+
+    let alice = account_signing_with(&ika, &eda, None)?;
+    let mut bob = account_signing_with(&ikb, &edb, Some((&otk, fb)))?;
+    let published = |name: &str| unhex::<32>(input, name);
+    if Some(*alice.ed25519_key().as_bytes()) != published("initiator_ed25519_public")
+        || Some(*bob.ed25519_key().as_bytes()) != published("responder_ed25519_public")
+    {
+        return None;
+    }
+    let otk_public = Curve25519PublicKey::from(&Curve25519SecretKey::from_slice(&otk));
+    let mut store: PrekeyStore = PrekeyStore::new(&bob);
+    store.kat_insert(kid, &seed, lr, otk_public);
+
+    // What each side publishes, signed by its own account.
+    let device_object = |a: &Account, user: &str, device: &str| -> Option<String> {
+        let o = json!({ "user_id": user, "device_id": device, "algorithms": [ALGORITHM],
+            "keys": { format!("curve25519:{device}"): a.curve25519_key().to_base64(), format!("ed25519:{device}"): a.ed25519_key().to_base64() } });
+        Some(sign_object(a, user, device, o).ok()?.to_string())
+    };
+    let bob_device =
+        VerifiedDevice::from_signed_json(&device_object(&bob, ub, db)?, ub, db).ok()?;
+    let alice_device =
+        VerifiedDevice::from_signed_json(&device_object(&alice, ua, da)?, ua, da).ok()?;
+    let mut otk_object = json!({ "key": otk_public.to_base64() });
+    if fb {
+        otk_object["fallback"] = json!(true);
+    }
+    let otk_object = sign_object(&bob, ub, db, otk_object).ok()?.to_string();
+    let kem_object = store.signed_prekey(&bob, ub, db, kid).ok()?
+        [format!("{KEM_KEY_ALGORITHM}:{kid}")]
+    .to_string();
+
+    // The initiator, from the signed objects.
+    let one_time_key = CurveOneTimeKey::from_signed_json(&otk_object, &bob_device).ok()?;
+    let kem = KemPrekey::<DefaultKem>::from_signed_json(&kem_object, kid, &bob_device).ok()?;
+    let mut o =
+        create_outbound_using(&alice, ua, da, &bob_device, &one_time_key, &kem, &mut rng).ok()?;
+    let OlmMessage::PreKey(pre_key) = o.session.encrypt(END_TO_END_MESSAGE).ok()? else {
+        return None;
+    };
+
+    // The responder, through all three phases.
+    let pending = create_inbound(
+        &bob,
+        ub,
+        db,
+        &store,
+        &alice_device,
+        &pre_key,
+        kid,
+        &o.kem_ciphertext,
+    )
+    .ok()?;
+    let prepared = pending.prepare(&bob, &store).ok()?;
+    if !prepared.is_current(&bob, &store) {
+        return None;
+    }
+    let inbound = prepared.commit(&mut bob, &mut store).ok()?;
+    Some(EndToEnd {
+        outbound: o.session,
+        inbound: inbound.session,
+        pre_key,
+        kem_ciphertext: o.kem_ciphertext,
+        plaintext: inbound.plaintext.to_vec(),
+        kem_last_resort: inbound.record.kem_last_resort,
+        one_time_fallback: inbound.record.one_time_fallback,
         ratchet,
     })
 }

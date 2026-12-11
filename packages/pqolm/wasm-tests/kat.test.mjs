@@ -54,7 +54,7 @@ test('Wycheproof ML-KEM-768 (four files)', () => {
   });
 });
 
-for (const file of ['rust.json', 'go.json']) {
+for (const file of ['rust.json', 'go.json', 'wrappers.json']) {
   test(`positive handshake vectors made by ${file.split('.')[0]} recompute`, () => {
     const vs = json(`vectors/handshake/${file}`);
     for (const [i, v] of vs.entries()) {

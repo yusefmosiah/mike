@@ -61,10 +61,13 @@ run cargo build --locked --features kat --bin vectors
 vectors=target/debug/vectors
 run "$vectors" gen 8 >"$tmp/rust.json"
 run diff -u vectors/handshake/rust.json "$tmp/rust.json"
+run "$vectors" gen-wrappers 8 >"$tmp/wrappers.json"
+run diff -u vectors/handshake/wrappers.json "$tmp/wrappers.json"
 run "$vectors" gen-negative >"$tmp/negative.json"
 run diff -u vectors/handshake/negative.json "$tmp/negative.json"
 run "$vectors" check vectors/handshake/rust.json
 run "$vectors" check vectors/handshake/go.json
+run "$vectors" check vectors/handshake/wrappers.json
 run "$vectors" check-negative vectors/handshake/negative.json
 
 # ---- WebAssembly: the shipped build and the known-answer build, then the
@@ -86,6 +89,7 @@ run go vet ./...
 run go build -o "$tmp/pqolmcross" .
 run "$tmp/pqolmcross" hs-check ../vectors/handshake/rust.json
 run "$tmp/pqolmcross" hs-check ../vectors/handshake/go.json
+run "$tmp/pqolmcross" hs-check ../vectors/handshake/wrappers.json
 run "$tmp/pqolmcross" neg-check ../vectors/handshake/negative.json
 run "$tmp/pqolmcross" kem ../vectors
 

@@ -814,6 +814,28 @@ pub fn create_outbound<K: Kem>(
     one_time_key: &CurveOneTimeKey,
     kem: &KemPrekey<K>,
 ) -> Result<Outbound, Error> {
+    create_outbound_using(
+        account,
+        local_user,
+        local_device,
+        device,
+        one_time_key,
+        kem,
+        &mut SystemRandomness,
+    )
+}
+
+/// [`create_outbound`] with its randomness supplied: the system's in every
+/// shipped path, fixed values in the known-answer build's wrapper vectors.
+pub(crate) fn create_outbound_using<K: Kem>(
+    account: &Account,
+    local_user: &str,
+    local_device: &str,
+    device: &VerifiedDevice,
+    one_time_key: &CurveOneTimeKey,
+    kem: &KemPrekey<K>,
+    rng: &mut impl Randomness,
+) -> Result<Outbound, Error> {
     if one_time_key.device != *device || kem.device != *device {
         return Err(Error::ObjectsFromDifferentDevices);
     }
@@ -827,7 +849,7 @@ pub fn create_outbound<K: Kem>(
             kem_last_resort: kem.last_resort,
             kem_public: kem.public.as_slice(),
         },
-        &mut SystemRandomness,
+        rng,
     )?;
     let record = SessionRecord::new(
         Role::Initiator,

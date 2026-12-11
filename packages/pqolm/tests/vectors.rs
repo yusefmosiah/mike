@@ -1,7 +1,9 @@
 //! The committed handshake vectors: positive vectors made by this crate and by
 //! the Go implementation, recomputed here; negative vectors with their
 //! expected outcomes; and the vector printed in SPEC.md section 14.
-use pqolm::vectors::{inputs, negative_vectors, run, run_negative, INPUT_FIELDS};
+use pqolm::vectors::{
+    inputs, negative_vectors, run, run_negative, wrapper_inputs, INPUT_FIELDS, WRAPPER_INPUT_FIELDS,
+};
 use serde_json::Value;
 
 fn load(rel: &str) -> Vec<Value> {
@@ -12,12 +14,18 @@ fn load(rel: &str) -> Vec<Value> {
 
 fn recompute(file: &str) -> usize {
     let vs = load(file);
+    let fields = INPUT_FIELDS.len()
+        + if file == "wrappers.json" {
+            WRAPPER_INPUT_FIELDS.len()
+        } else {
+            0
+        };
     for (i, v) in vs.iter().enumerate() {
         let mut input = v.clone();
         input.as_object_mut().unwrap().remove("out");
         assert_eq!(
             input.as_object().unwrap().len(),
-            INPUT_FIELDS.len(),
+            fields,
             "{file} vector {i} input fields"
         );
         let got: Value = serde_json::from_str(
@@ -50,8 +58,18 @@ fn rust_made_vectors_are_reproducible_from_their_fixed_inputs() {
 }
 
 #[test]
+fn wrapper_vectors_recompute_and_are_reproducible_from_their_fixed_inputs() {
+    assert_eq!(recompute("wrappers.json"), 8);
+    for (i, v) in load("wrappers.json").iter().enumerate() {
+        let fresh: Value =
+            serde_json::from_str(&run(&wrapper_inputs(i as u32).to_string()).unwrap()).unwrap();
+        assert_eq!(&fresh, v, "vector {i}");
+    }
+}
+
+#[test]
 fn the_vectors_cover_all_four_flag_combinations() {
-    for file in ["rust.json", "go.json"] {
+    for file in ["rust.json", "go.json", "wrappers.json"] {
         let mut seen = std::collections::HashSet::new();
         for v in load(file) {
             seen.insert((
@@ -149,7 +167,7 @@ fn every_vector_secret_is_in_the_secret_scan_allowlist() {
     ))
     .unwrap();
     let mut values = Vec::new();
-    for file in ["rust.json", "go.json", "negative.json"] {
+    for file in ["rust.json", "go.json", "negative.json", "wrappers.json"] {
         walk(&Value::Array(load(file)), &mut values);
     }
     assert!(values.len() >= 100);

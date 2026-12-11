@@ -1,7 +1,9 @@
 //! Every positive handshake vector (Rust-made and Go-made) run through the
 //! crate's own initiator and responder steps, with the vector's randomness
 //! and keys injected (`pqolm::vectors::end_to_end`), and compared with the
-//! published bytes.
+//! published bytes. The wrapper vectors (`wrappers.json`, real Ed25519 keys)
+//! run through the public entry points themselves, signed objects and all
+//! (`pqolm::vectors::through_wrappers`).
 //!
 //! The published root and chain keys are checked by building reference Olm
 //! sessions from them with vodozemac directly and requiring the sessions the
@@ -10,7 +12,7 @@
 //! derivation and the handshake functions shared would not survive this:
 //! here the handshake functions are checked against the vector bytes, not
 //! against the vector derivation.
-use pqolm::vectors::{end_to_end, END_TO_END_MESSAGE};
+use pqolm::vectors::{end_to_end, through_wrappers, EndToEnd, END_TO_END_MESSAGE};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use vodozemac::olm::{OlmMessage, Session, SessionConfig, SessionKeys};
@@ -34,6 +36,10 @@ fn pickled(s: &Session) -> String {
 }
 
 fn check(file: &str) -> Vec<(bool, bool)> {
+    check_with(file, end_to_end)
+}
+
+fn check_with(file: &str, runner: fn(&Value) -> Option<EndToEnd>) -> Vec<(bool, bool)> {
     let path = format!("{}/vectors/handshake/{file}", env!("CARGO_MANIFEST_DIR"));
     let vectors: Vec<Value> =
         serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
@@ -44,7 +50,7 @@ fn check(file: &str) -> Vec<(bool, bool)> {
             v["kem_last_resort"].as_bool().unwrap(),
             v["one_time_fallback"].as_bool().unwrap(),
         );
-        let e = end_to_end(v).unwrap_or_else(|| panic!("{file} vector {i}: refused"));
+        let e = runner(v).unwrap_or_else(|| panic!("{file} vector {i}: refused"));
 
         // What the responder read for itself, and the first message.
         assert_eq!(
@@ -143,6 +149,34 @@ fn go_made_vectors_through_the_handshake_functions() {
     let combos = check("go.json");
     assert_eq!(combos.len(), 8);
     all_four(combos);
+}
+
+#[test]
+fn wrapper_vectors_through_the_public_entry_points() {
+    // Real Ed25519 keys: signed device, one-time and prekey objects, then
+    // create_outbound and create_inbound, prepare, commit, compared with
+    // sessions built from the published root and chain keys (checked by the
+    // Go implementation too, in verify.sh).
+    let combos = check_with("wrappers.json", through_wrappers);
+    assert_eq!(combos.len(), 8);
+    all_four(combos);
+}
+
+#[test]
+fn a_wrapper_vector_with_a_wrong_ed25519_seed_is_refused() {
+    let path = format!(
+        "{}/vectors/handshake/wrappers.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let vectors: Vec<Value> =
+        serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    for name in ["initiator_ed25519_seed", "responder_ed25519_seed"] {
+        let mut v = vectors[0].clone();
+        let mut seed = unhex32(&v, name);
+        seed[0] ^= 1;
+        v[name] = Value::String(hex(&seed));
+        assert!(through_wrappers(&v).is_none(), "{name}");
+    }
 }
 
 #[test]

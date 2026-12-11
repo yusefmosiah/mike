@@ -104,6 +104,32 @@ fn the_guard_covers_every_label_constant() {
     assert!(in_lib >= 6, "{in_lib}");
 }
 
+#[test]
+fn vector_field_names_name_no_product() {
+    // The vector files' member names (string-array constants, which the
+    // `&str` scan above does not see), and every member name in the
+    // committed vector files.
+    let mut forbidden: Vec<String> = FORBIDDEN.iter().map(|s| s.to_string()).collect();
+    forbidden.extend(installed_brand_names());
+    let mut names: Vec<String> = vectors::INPUT_FIELDS
+        .iter()
+        .chain(vectors::WRAPPER_INPUT_FIELDS)
+        .map(|s| s.to_string())
+        .collect();
+    for file in ["rust.json", "go.json", "negative.json", "wrappers.json"] {
+        let path = format!("{}/vectors/handshake/{file}", env!("CARGO_MANIFEST_DIR"));
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        keys(&v, &mut names);
+    }
+    assert!(names.len() > 30);
+    for name in names {
+        for word in &forbidden {
+            assert!(!name.to_lowercase().contains(word.as_str()), "{name}");
+        }
+    }
+}
+
 fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
     match v {
         serde_json::Value::Object(m) => {

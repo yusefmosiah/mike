@@ -2,6 +2,8 @@
 //!
 //! ```text
 //! vectors gen <n>            n positive vectors from fixed inputs, as a JSON array
+//! vectors gen-wrappers <n>   n positive vectors with real Ed25519 keys and their
+//!                            seeds, for the public entry points, as a JSON array
 //! vectors gen-negative       the negative vectors, as a JSON array
 //! vectors check <file>       recompute a file of positive vectors (any implementation's)
 //! vectors check-negative <file>
@@ -25,6 +27,20 @@ fn run(args: &[String]) -> Result<(), String> {
                 let v = pqolm::vectors::run(&pqolm::vectors::inputs(i).to_string())
                     .ok_or(format!("vector {i} refused"))?;
                 out.push(serde_json::from_str(&v).map_err(|e| e.to_string())?);
+            }
+            println!("{}", pretty(&out)?);
+        }
+        (Some("gen-wrappers"), Some(n)) => {
+            let n: u32 = n.parse().map_err(|_| "n must be a number")?;
+            let mut out = Vec::new();
+            for i in 0..n {
+                let input = pqolm::vectors::wrapper_inputs(i);
+                let v = pqolm::vectors::run(&input.to_string())
+                    .ok_or(format!("wrapper vector {i} refused"))?;
+                let v: Value = serde_json::from_str(&v).map_err(|e| e.to_string())?;
+                pqolm::vectors::through_wrappers(&v)
+                    .ok_or(format!("wrapper vector {i} refused by the entry points"))?;
+                out.push(v);
             }
             println!("{}", pretty(&out)?);
         }
@@ -75,7 +91,7 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         _ => {
             return Err(
-                "usage: vectors gen <n> | gen-negative | check <file> | check-negative <file>"
+                "usage: vectors gen <n> | gen-wrappers <n> | gen-negative | check <file> | check-negative <file>"
                     .into(),
             )
         }
