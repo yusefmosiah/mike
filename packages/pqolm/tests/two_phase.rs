@@ -741,6 +741,7 @@ fn a_landed_write_is_recognised_after_other_writers_moved_the_generation() {
         disk.write_batch(&b, &two).unwrap();
         let reloaded = disk.load();
         assert_eq!(reloaded.store.generation(), p.generation() + 1);
+        assert!(reloaded.store.holds_write(&p.write_id()), "LR={lr} FB={fb}");
         let i = p.recover(&reloaded.store).map_err(|_| "not found").unwrap();
         assert_eq!(
             i.plaintext.as_slice(),
@@ -765,6 +766,7 @@ fn a_landed_write_is_recognised_after_other_writers_moved_the_generation() {
         disk.write_batch(&b, &two).unwrap();
     }
     let reloaded = disk.load();
+    assert!(!reloaded.store.holds_write(&p.write_id()));
     let pending = p.recover(&reloaded.store).unwrap_err();
     let (e, _) = pending
         .prepare(&reloaded.acct, &reloaded.store)
@@ -784,6 +786,7 @@ fn the_in_memory_commit_cannot_see_a_failed_write_and_recover_can() {
     let mut two = disk.load();
     let pa = a.prepared(&one).unwrap();
     let pa2 = a.prepared(&two).unwrap();
+    let landed = pa.write_id();
     disk.write_one(&pa, &one).unwrap();
     pa.commit(&mut one.acct, &mut one.store)
         .map_err(|(e, _)| e)
@@ -793,6 +796,8 @@ fn the_in_memory_commit_cannot_see_a_failed_write_and_recover_can() {
     // back pending and prepares as the duplicate it is.
     let reloaded = disk.load();
     let pa2_again = a.prepared(&two).unwrap();
+    assert!(reloaded.store.holds_write(&landed));
+    assert!(!reloaded.store.holds_write(&pa2.write_id()));
     let pending = pa2.recover(&reloaded.store).unwrap_err();
     assert!(refused_as_duplicate(
         &pending
@@ -1395,4 +1400,41 @@ fn rows_to_delete_are_emptied_by_the_write_that_deletes_them() {
         .map_err(|(e, _)| e)
         .unwrap();
     assert!(loaded.store.replay_rows_to_delete().is_empty());
+}
+
+/// A copy in memory (`copy_beside`) is not a write: it keeps the stored
+/// generation and the changes not yet written, a write prepared on it is
+/// not current for the original, and of two writes prepared from the
+/// original and the copy only one lands.
+#[test]
+fn a_copy_in_memory_keeps_the_generation_and_only_one_of_two_writes_lands() {
+    let mut bob = Dev::new("@b:y", "B");
+    let a = Msg::new(&mut bob, "A", true, true);
+    let mut disk = Disk::of(&bob);
+    let mut one = disk.load();
+    one.store.generate_one_time_prekey(NOW).unwrap(); // unwritten
+    let acct = Account::from_pickle(one.acct.pickle());
+    let store = one.store.copy_beside(&acct).unwrap();
+    assert_eq!(store.generation(), one.store.generation());
+    assert!(store.has_unwritten_changes());
+    assert_eq!(store.len(), one.store.len());
+    let copy = Dev {
+        acct,
+        store,
+        user: "@b:y".into(),
+        device: "B".into(),
+    };
+    assert!(Dev::new("@c:y", "C").store.copy_beside(&copy.acct).is_err());
+
+    let mut from_copy = PreparedBatch::new(&copy.acct, &copy.store).unwrap();
+    assert!(!from_copy.is_current(&one.acct, &one.store));
+    from_copy
+        .add(&copy.store, a.pending(&copy).unwrap())
+        .map_err(|(e, _)| e)
+        .unwrap();
+    let from_one = PreparedBatch::new(&one.acct, &one.store).unwrap();
+    assert_eq!(from_copy.base_generation(), from_one.base_generation());
+    disk.write_batch(&from_copy, &copy).unwrap();
+    assert_eq!(disk.write_batch(&from_one, &one), Err(GenerationMoved));
+    assert_eq!(disk.room_keys, [a.text()]);
 }

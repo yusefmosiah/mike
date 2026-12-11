@@ -1380,6 +1380,17 @@ impl<K: Kem> BatchEntry<K> {
     }
 }
 
+/// The random id of one write ([`PreparedBatch::write_id`]). It names the
+/// write and nothing else: no secret, no state.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct WriteId([u8; 16]);
+
+impl fmt::Debug for WriteId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("WriteId(..)")
+    }
+}
+
 /// One write of the device's state: the account and the prekey store as
 /// they are in memory, with any number of accepted first messages folded
 /// in (step 11 of each), stored in one transaction under one
@@ -1485,6 +1496,14 @@ impl<K: Kem> PreparedBatch<K> {
     /// The generation the write stores: one more than the base.
     pub fn generation(&self) -> u64 {
         self.state.delta.generation
+    }
+    /// The write's random id, which the stored state keeps among its last
+    /// [`WRITE_HISTORY`] writes: kept by a caller that hands the batch to a
+    /// write and cannot get it back, to ask a reloaded store
+    /// ([`PrekeyStore::holds_write`]) whether the write landed, as
+    /// [`PreparedBatch::recover`] does.
+    pub fn write_id(&self) -> WriteId {
+        WriteId(self.state.delta.write_id)
     }
     /// Whether `store` is the very value in memory this was made from (not
     /// a reload, however alike), with the same generation and no change
@@ -1659,6 +1678,10 @@ impl<K: Kem> PreparedInbound<K> {
     /// See [`PreparedBatch::generation`].
     pub fn generation(&self) -> u64 {
         self.state.delta.generation
+    }
+    /// The write's random id: as [`PreparedBatch::write_id`].
+    pub fn write_id(&self) -> WriteId {
+        WriteId(self.state.delta.write_id)
     }
     /// See [`PreparedBatch::is_current`].
     pub fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool {

@@ -568,6 +568,15 @@ impl<K: Kem> PrekeyStore<K> {
         self.writes.contains(write_id)
     }
 
+    /// Whether the write `id` names is one of the last [`WRITE_HISTORY`]
+    /// writes stored with this state: what [`crate::PreparedBatch::recover`]
+    /// asks, for a caller whose batch went into a write whose outcome it does
+    /// not know and is no longer at hand (a reload of the stored state;
+    /// `false` has the same limit as `recover`'s `Err`).
+    pub fn holds_write(&self, id: &crate::WriteId) -> bool {
+        self.has_write(&id.0)
+    }
+
     /// Whether the account's fallback keys no longer match this store's
     /// last-resort prekeys: a fallback key was generated or forgotten on the
     /// account behind the store's back (the client library's own fallback
@@ -1265,6 +1274,22 @@ impl<K: Kem> PrekeyStore<K> {
             ),
             prekeys,
         }
+    }
+
+    /// A copy of this store in memory, beside a copy of its account (the
+    /// caller's, made from the same account): not a write. It keeps the
+    /// generation, the write history and the changes not yet written, so a
+    /// write prepared from it must find the same stored generation as one
+    /// prepared from this store, and at most one of the two lands. It is a
+    /// separate value: a write prepared from one is not current for the
+    /// other.
+    pub fn copy_beside(&self, account: &Account) -> Result<Self, Error> {
+        let mut copy = Self::load(self.pickle_with(None, true), None, account)?;
+        copy.unwritten = self.unwritten;
+        copy.needs_retirement |= self.needs_retirement;
+        copy.replay_rows_to_delete
+            .clone_from(&self.replay_rows_to_delete);
+        Ok(copy)
     }
 
     /// Restores a store from its pickle, replay records inline, beside the

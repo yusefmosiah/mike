@@ -97,6 +97,7 @@ impl PreparedBatch<K> {
     fn new(account: &Account, store: &PrekeyStore<K>) -> Result<PreparedBatch<K>, Error>
     fn add(&mut self, store: &PrekeyStore<K>, pending: PendingInbound<K>) -> Result<&BatchEntry<K>, (Error, PendingInbound<K>)>
     fn entries(&self) -> &[BatchEntry<K>]
+    fn write_id(&self) -> WriteId              // the write's random id, to ask a reloaded store
     fn base_generation(&self) -> u64           // the stored generation the write must find
     fn generation(&self) -> u64                // base + 1: what the write stores
     fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool  // MUST be true just before the write
@@ -118,7 +119,7 @@ impl BatchEntry<K> {
 }
 impl PreparedInbound<K> {                      // PreparedBatch with exactly one entry
     // record, changes, session_id, session_pickle, plaintext_for_durable_write: as BatchEntry
-    // base_generation, generation, is_current, account_pickle, the four pickles: as PreparedBatch
+    // write_id, base_generation, generation, is_current, account_pickle, the four pickles: as PreparedBatch
     fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<Inbound, (Error, Self)>
     fn recover(self, store: &PrekeyStore<K>) -> Result<Inbound, PendingInbound<K>>
     fn into_pending(self) -> PendingInbound<K>
@@ -131,6 +132,8 @@ impl PrekeyStore<K> {
     fn identity_key(&self) -> Curve25519PublicKey
     fn generation(&self) -> u64                 // of the stored state memory was loaded from or last committed as
     fn has_unwritten_changes(&self) -> bool     // this store changed in memory since
+    fn holds_write(&self, id: &WriteId) -> bool  // the write is among the last WRITE_HISTORY stored
+    fn copy_beside(&self, account: &Account) -> Result<Self, Error>  // a copy in memory: same generation, writes and unwritten changes; a new instance
     fn replay_rows_to_delete(&self) -> &[String]  // leftover rows found at load (see "Replay rows")
     fn needs_retirement(&self) -> bool          // fallback keys moved behind the store's back
     fn generate_one_time_prekey(&mut self, now: u64) -> Result<(String, Vec<u8>), Error>
