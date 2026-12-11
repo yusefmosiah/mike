@@ -131,6 +131,8 @@ fn x_kem_goes_with_every_pre_key_message_and_is_dropped_after_a_reply() {
     assert_eq!(normal.kem, None);
     assert_eq!(normal.message_id.as_deref(), Some("id"));
     assert_eq!(record.kem_ciphertext, None);
+    assert!(record.can_send(&session), "answered: no CT needed");
+    assert!(inbound.record.can_send(&inbound.session));
     assert!(record.to_json().get("kem_ciphertext").is_none());
     assert_eq!(
         inbound.session.decrypt(&normal.message).unwrap(),
@@ -149,7 +151,9 @@ fn a_pre_key_message_without_ct_is_refused_before_the_ratchet_moves() {
         mut record,
         ..
     } = o;
+    assert!(record.can_send(&session));
     record.kem_ciphertext = None;
+    assert!(!record.can_send(&session), "lost CT: to be replaced");
     let before = serde_json::to_string(&session.pickle()).unwrap();
     let own = alice.acct.curve25519_key();
     assert_eq!(

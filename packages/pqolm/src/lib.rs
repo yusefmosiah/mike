@@ -585,6 +585,16 @@ impl SessionRecord {
         session.has_received_message() && self.kem_ciphertext.take().is_some()
     }
 
+    /// Whether [`event::encrypt`] can send on `session` with this record: not
+    /// on an initiator's session that still sends pre-key messages (it has
+    /// decrypted no reply) and has lost `CT`, which only corrupt or foreign
+    /// state can show. Such a session is to be replaced, not used.
+    pub fn can_send(&self, session: &Session) -> bool {
+        self.role != Role::Initiator
+            || self.kem_ciphertext.is_some()
+            || session.has_received_message()
+    }
+
     /// The record as JSON, for storage beside the session's pickle.
     pub fn to_json(&self) -> Value {
         let mut v = json!({
