@@ -189,22 +189,35 @@ test('replays are refused: one-time keys at 9.4, reusable keys at 9.5', () => {
 });
 
 test('two phases: a pending exchange spends nothing until committed, and commits once', () => {
-  for (const [lastResort, fallback] of [[false, false], [true, true]]) {
-    const { alice, bob, content } = exchange(S, { lastResort, fallback });
+  for (const [lastResort, fallback] of [[false, false], [true, false], [false, true], [true, true]]) {
+    const { alice, bob, otk, kem, kid, content } = exchange(S, { lastResort, fallback });
     const held = bob.kem_prekeys_held();
     // A failed write: the pending exchange is freed, and nothing was spent.
     const dropped = bob.create_inbound('@a:x', 'A', alice.device_keys(), content);
     assert.equal(typeof dropped.first_plaintext, 'undefined', 'no plaintext before the commit');
     dropped.free();
     assert.equal(bob.kem_prekeys_held(), held);
-    // Two pending from one state: the second commit is refused.
+    // A second sender's first message to keys of the same kind.
+    const carol = new S.PqAccount('@c:x', 'C');
+    const [, otk2] = fallback ? [null, otk] : only(bob.generate_one_time_key());
+    const [name2, kem2] = lastResort ? [`x.mlkem768:${kid}`, kem] : only(bob.generate_kem_prekey(NOW));
+    const kid2 = name2.split(':')[1];
+    const other = carol.create_outbound('@b:y', 'B', bob.device_keys(), JSON.stringify(otk2), kid2, JSON.stringify(kem2)).encrypt('other');
+    const before = bob.kem_prekeys_held();
+    // Three pending from one state: alice's twice and carol's once.
     const first = bob.create_inbound('@a:x', 'A', alice.device_keys(), content);
-    const second = bob.create_inbound('@a:x', 'A', alice.device_keys(), content);
+    const again = bob.create_inbound('@a:x', 'A', alice.device_keys(), content);
+    const carols = bob.create_inbound('@c:x', 'C', carol.device_keys(), other);
     assert.equal(bob.commit_inbound(first).first_plaintext(), 'room key');
+    refuses(() => bob.commit_inbound(first), 'already committed');
     const after = bob.kem_prekeys_held();
-    assert.equal(after, held - (lastResort ? 0 : 1));
-    refuses(() => bob.commit_inbound(second), 'Stale');
+    assert.equal(after, before - (lastResort ? 0 : 1));
+    // The same message again is a duplicate, and spends nothing ...
+    refuses(() => bob.commit_inbound(again), lastResort ? 'Replay' : 'UnknownKemPrekey');
     assert.equal(bob.kem_prekeys_held(), after);
+    assert.equal(again.session_id().length > 0, true, 'a refused pending value is kept');
+    // ... and a different message read from the same state still goes through.
+    assert.equal(bob.commit_inbound(carols).first_plaintext(), 'other', `LR=${lastResort} FB=${fallback}`);
     refuses(() => bob.create_inbound('@a:x', 'A', alice.device_keys(), content), lastResort ? 'Replay' : 'UnknownKemPrekey');
   }
 });

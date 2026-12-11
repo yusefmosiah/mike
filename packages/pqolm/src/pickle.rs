@@ -162,6 +162,84 @@ pub(crate) mod replay {
     }
 }
 
+/// Serde for a replay record kept outside the pickle or inline: absent
+/// (`None`), or present as in [`replay`].
+pub(crate) mod replay_opt {
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(
+        entries: &Option<Vec<[u8; 32]>>,
+        s: S,
+    ) -> Result<S::Ok, S::Error> {
+        match entries {
+            Some(e) => replay::serialize(e, s),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<Vec<[u8; 32]>>, D::Error> {
+        #[derive(Deserialize)]
+        struct Inner(#[serde(with = "replay")] Vec<[u8; 32]>);
+        Ok(Option::<Inner>::deserialize(d)?.map(|i| i.0))
+    }
+}
+
+/// Serde for an optional 16-byte value as unpadded base64.
+pub(crate) mod id16_opt {
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(v: &Option<[u8; 16]>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(v) => s.serialize_str(&vodozemac::base64_encode(v)),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
+        d: D,
+    ) -> Result<Option<[u8; 16]>, D::Error> {
+        Option::<String>::deserialize(d)?
+            .map(|s| {
+                vodozemac::base64_decode(&s)
+                    .ok()
+                    .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+                    .ok_or_else(|| de::Error::custom("16-byte id"))
+            })
+            .transpose()
+    }
+}
+
+/// A 32-byte secret read from a JSON array of numbers straight into an
+/// erased-on-drop box (the account pickle's form of a Curve25519 secret).
+pub(crate) struct Secret32(pub(crate) Box<Zeroizing<[u8; 32]>>);
+
+impl<'de> Deserialize<'de> for Secret32 {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Secret32;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "32 bytes")
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Secret32, A::Error> {
+                let mut out = Box::new(Zeroizing::new([0u8; 32]));
+                for (i, slot) in out.iter_mut().enumerate() {
+                    *slot = seq
+                        .next_element()?
+                        .ok_or_else(|| de::Error::invalid_length(i, &self))?;
+                }
+                if seq.next_element::<de::IgnoredAny>()?.is_some() {
+                    return Err(de::Error::invalid_length(33, &self));
+                }
+                Ok(Secret32(out))
+            }
+        }
+        d.deserialize_tuple(32, V)
+    }
+}
+
 struct Count(usize);
 
 impl io::Write for Count {

@@ -5,10 +5,12 @@
 //! session (`wasm-tests/surface.test.mjs` checks the export list).
 //!
 //! The responder is two-phase, as in the Rust API: `create_inbound` returns
-//! a pending exchange and changes nothing; `commit_inbound` applies it and
-//! only then is the first plaintext readable. Freeing the pending value
-//! instead spends nothing. (Persisting the state in between is the client
-//! integration's; this surface keeps the device in memory.)
+//! a pending exchange and changes nothing; `commit_inbound` prepares it
+//! against the device as it is now and applies it, and only then is the
+//! first plaintext readable. Freeing the pending value instead spends
+//! nothing. This surface keeps the device in memory and has no persistence:
+//! the prepare, write and commit protocol of the Rust API (README, "The
+//! responder's state") is the client integration's, on the Rust types.
 
 use serde_json::{json, Value};
 use vodozemac::{
@@ -72,7 +74,7 @@ pub struct PqSession {
 /// plaintext is not readable until `PqAccount.commit_inbound` takes it.
 #[wasm_bindgen]
 pub struct PqPendingInbound {
-    inner: PendingInbound,
+    inner: Option<PendingInbound>,
 }
 
 impl PqAccount {
@@ -106,7 +108,7 @@ impl PqAccount {
             out.extend(kem);
         }
         self.inner.mark_keys_as_published();
-        self.store.mark_published();
+        self.store.mark_published().map_err(je)?;
         Ok(Value::Object(out).to_string())
     }
 }
@@ -116,11 +118,13 @@ impl PqAccount {
     /// A new device with fresh keys.
     #[wasm_bindgen(constructor)]
     pub fn new(user_id: &str, device_id: &str) -> PqAccount {
+        let inner = Account::new();
+        let store = PrekeyStore::new(&inner);
         PqAccount {
-            inner: Account::new(),
+            inner,
             user_id: user_id.to_owned(),
             device_id: device_id.to_owned(),
-            store: PrekeyStore::default(),
+            store,
         }
     }
     /// `IK`, base64.
@@ -185,7 +189,7 @@ impl PqAccount {
             .signed_prekey(&self.inner, &self.user_id, &self.device_id, &key_id)
             .map_err(je)?
             .to_string();
-        self.store.mark_published();
+        self.store.mark_published().map_err(je)?;
         Ok(signed)
     }
     /// Number of ML-KEM prekeys held.
@@ -194,8 +198,8 @@ impl PqAccount {
     }
     /// Erases one one-time ML-KEM prekey's seed. Returns whether it was held
     /// (last-resort prekeys go only with their fallback key, by rotation).
-    pub fn retire_kem_prekey(&mut self, key_id: &str) -> bool {
-        self.store.remove_one_time_prekey(key_id)
+    pub fn retire_kem_prekey(&mut self, key_id: &str) -> Result<bool, JsError> {
+        self.store.remove_one_time_prekey(key_id).map_err(je)
     }
     /// The initiator: the target's device object, the claimed Curve25519
     /// object, and the claimed prekey object with the id it came under, all
@@ -260,17 +264,35 @@ impl PqAccount {
             &kem.ciphertext,
         )
         .map_err(je)?;
-        Ok(PqPendingInbound { inner })
+        Ok(PqPendingInbound { inner: Some(inner) })
     }
     /// Commits a pending exchange made by `create_inbound` on this device:
-    /// the one-time key and seed are spent (or the replay entry recorded)
-    /// only now, and the session's first plaintext becomes readable. Refused
-    /// with `Stale`, changing nothing, if this device changed in between.
-    pub fn commit_inbound(&mut self, pending: PqPendingInbound) -> Result<PqSession, JsError> {
-        let inbound = pending
+    /// it is checked against the device as it is now (another exchange may
+    /// have committed since), the one-time key and seed are spent (or the
+    /// replay entry recorded), and the session's first plaintext becomes
+    /// readable. A refusal changes nothing and leaves the pending value as
+    /// it was (`Replay`, `UnknownKemPrekey` or `UnknownOneTimeKey` for an
+    /// exchange this device has already accepted). A pending value is
+    /// committed at most once.
+    pub fn commit_inbound(&mut self, pending: &mut PqPendingInbound) -> Result<PqSession, JsError> {
+        let p = pending
             .inner
-            .commit(&mut self.inner, &mut self.store)
-            .map_err(je)?;
+            .take()
+            .ok_or_else(|| je("already committed"))?;
+        let prepared = match p.prepare(&self.inner, &self.store) {
+            Ok(prepared) => prepared,
+            Err((e, p)) => {
+                pending.inner = Some(p);
+                return Err(je(e));
+            }
+        };
+        let inbound = match prepared.commit(&mut self.inner, &mut self.store) {
+            Ok(inbound) => inbound,
+            Err((e, prepared)) => {
+                pending.inner = Some(prepared.into_pending());
+                return Err(je(e));
+            }
+        };
         // Committed: nothing after this may fail. The plaintext is kept as
         // bytes and read by `first_plaintext`.
         Ok(PqSession {
@@ -293,13 +315,19 @@ impl PqAccount {
 
 #[wasm_bindgen]
 impl PqPendingInbound {
-    /// The session id the exchange will have.
+    /// The session id the exchange will have (empty once committed).
     pub fn session_id(&self) -> String {
-        self.inner.session_id()
+        self.inner
+            .as_ref()
+            .map(PendingInbound::session_id)
+            .unwrap_or_default()
     }
-    /// The session's record (section 13), as JSON.
+    /// The session's record (section 13), as JSON (empty once committed).
     pub fn record(&self) -> String {
-        self.inner.record().to_json().to_string()
+        self.inner
+            .as_ref()
+            .map(|p| p.record().to_json().to_string())
+            .unwrap_or_default()
     }
 }
 

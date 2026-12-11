@@ -612,8 +612,9 @@ fn s9_6_a_forgotten_fallback_key_is_unknown() {
     assert!(bob
         .store
         .erase_expired_reusable_keys(&mut bob.acct, NOW + REUSABLE_GRACE_SECS)
-        .unwrap());
-    assert!(!is_fallback_key(&bob.acct, &m.one_time_key()));
+        .unwrap()
+        .is_some());
+    assert!(!is_fallback_key(&bob.acct, &m.one_time_key()).unwrap());
     let before = spendable(&bob, &id);
     assert_eq!(
         accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap_err(),
@@ -911,19 +912,28 @@ fn s9_6_fb_is_read_from_the_account_even_for_a_fallback_key_made_behind_the_stor
     );
     assert_eq!(
         bob.store.check_consistency(&bob.acct).unwrap_err(),
-        Error::Inconsistent("current fallback key")
+        Error::Inconsistent("fallback keys")
     );
     let before = state(&bob);
     assert_eq!(
         bob.store
             .rotate_reusable_keys(&mut bob.acct, NOW)
             .unwrap_err(),
-        Error::Inconsistent("current fallback key")
+        Error::NeedsRetirement
     );
     assert_eq!(state(&bob), before, "the refusal changed nothing");
+    assert!(bob.store.needs_retirement());
+    assert_eq!(
+        bob.store.rotation_due(NOW),
+        Some(RotationReason::NeedsRetirement)
+    );
     bob.store.retire_after_restore(&mut bob.acct, NOW).unwrap();
     bob.store.check_consistency(&bob.acct).unwrap();
-    assert!(!is_fallback_key(&bob.acct, &k), "the stray key is gone");
+    assert!(!bob.store.needs_retirement());
+    assert!(
+        !is_fallback_key(&bob.acct, &k).unwrap(),
+        "the stray key is gone"
+    );
 }
 
 #[test]

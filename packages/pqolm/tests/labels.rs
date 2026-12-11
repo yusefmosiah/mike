@@ -124,7 +124,7 @@ fn stored_forms_name_no_product() {
     let mut forbidden: Vec<String> = FORBIDDEN.iter().map(|s| s.to_string()).collect();
     forbidden.extend(installed_brand_names());
     let mut acct = vodozemac::olm::Account::new();
-    let mut store: PrekeyStore = PrekeyStore::default();
+    let mut store: PrekeyStore = PrekeyStore::new(&acct);
     store.generate_one_time_prekey(0).unwrap();
     store.rotate_reusable_keys(&mut acct, 0).unwrap();
     store.rotate_reusable_keys(&mut acct, 1).unwrap();

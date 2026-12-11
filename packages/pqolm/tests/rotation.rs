@@ -45,7 +45,7 @@ fn a_used_pair_is_due_at_once() {
     accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap();
     assert_eq!(bob.store.rotation_due(NOW), None);
     // The home reporting the fallback key claimed counts as use.
-    bob.store.mark_reusable_keys_used();
+    bob.store.mark_reusable_keys_used().unwrap();
     assert_eq!(bob.store.rotation_due(NOW), Some(RotationReason::Used));
 }
 
@@ -60,8 +60,12 @@ fn rotation_keeps_the_previous_pair_for_14_days_then_erases_both_halves() {
         .unwrap();
     assert_ne!(new.kem_key_id, id);
     assert_eq!(new.kem_public.len(), KEM_PUBLIC_LEN);
+    assert!(
+        new.erased_kem_prekeys.is_empty(),
+        "the previous pair is kept"
+    );
     assert_eq!(
-        fallback_keys(&bob.acct),
+        fallback_keys(&bob.acct).unwrap(),
         FallbackKeys {
             current: Some(new.fallback_key),
             previous: Some(old_fallback)
@@ -80,20 +84,25 @@ fn rotation_keeps_the_previous_pair_for_14_days_then_erases_both_halves() {
     // Grace: the in-flight exchange under the previous pair is accepted.
     let in_flight = pending(&alice, &bob, &m, &id, &o.kem_ciphertext).unwrap();
     drop(in_flight);
-    assert!(!bob
-        .store
-        .erase_expired_reusable_keys(&mut bob.acct, NOW + DAY + 14 * DAY - 1)
-        .unwrap());
+    assert_eq!(
+        bob.store
+            .erase_expired_reusable_keys(&mut bob.acct, NOW + DAY + 14 * DAY - 1)
+            .unwrap(),
+        None
+    );
     assert_eq!(bob.store.last_resort_ids().len(), 2);
     let before = state(&bob);
-    assert!(bob
-        .store
-        .erase_expired_reusable_keys(&mut bob.acct, NOW + DAY + 14 * DAY)
-        .unwrap());
+    assert_eq!(
+        bob.store
+            .erase_expired_reusable_keys(&mut bob.acct, NOW + DAY + 14 * DAY)
+            .unwrap(),
+        Some(id.clone()),
+        "the erased prekey is named, for a caller keeping its replay rows apart"
+    );
     assert_ne!(state(&bob), before);
     assert_eq!(bob.store.last_resort_ids(), vec![new.kem_key_id.clone()]);
     assert_eq!(
-        fallback_keys(&bob.acct),
+        fallback_keys(&bob.acct).unwrap(),
         FallbackKeys {
             current: Some(new.fallback_key),
             previous: None
@@ -106,10 +115,12 @@ fn rotation_keeps_the_previous_pair_for_14_days_then_erases_both_halves() {
         Error::UnknownKemPrekey
     );
     // Nothing more to erase.
-    assert!(!bob
-        .store
-        .erase_expired_reusable_keys(&mut bob.acct, NOW + 100 * DAY)
-        .unwrap());
+    assert_eq!(
+        bob.store
+            .erase_expired_reusable_keys(&mut bob.acct, NOW + 100 * DAY)
+            .unwrap(),
+        None
+    );
     bob.store.check_consistency(&bob.acct).unwrap();
 }
 
@@ -123,12 +134,14 @@ fn a_second_rotation_within_the_grace_period_erases_the_oldest_pair_at_once() {
     bob.store
         .rotate_reusable_keys(&mut bob.acct, NOW + DAY)
         .unwrap();
-    bob.store
+    let second = bob
+        .store
         .rotate_reusable_keys(&mut bob.acct, NOW + 2 * DAY)
         .unwrap();
+    assert_eq!(second.erased_kem_prekeys, vec![id.clone()]);
     assert_eq!(bob.store.last_resort_ids().len(), 2);
     assert!(!bob.store.last_resort_ids().contains(&id));
-    assert!(!is_fallback_key(&bob.acct, &m.one_time_key()));
+    assert!(!is_fallback_key(&bob.acct, &m.one_time_key()).unwrap());
     assert_eq!(
         accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap_err(),
         Error::UnknownKemPrekey
@@ -144,20 +157,22 @@ fn after_a_restore_both_pairs_are_retired_at_once() {
         .rotate_reusable_keys(&mut bob.acct, NOW + DAY)
         .unwrap();
     bob.acct.mark_keys_as_published();
-    bob.store.mark_published();
+    bob.store.mark_published().unwrap();
     let (o2, m2, id2) = start(&alice, &mut bob, true, true);
     let (otk_before, one_time_prekeys) = (bob.acct.stored_one_time_key_count(), {
         bob.store.generate_one_time_prekey(NOW).unwrap();
         bob.store.len() - 2
     });
 
+    let held = bob.store.last_resort_ids();
     let new = bob
         .store
         .retire_after_restore(&mut bob.acct, NOW + 2 * DAY)
         .unwrap();
+    assert_eq!(new.erased_kem_prekeys, held);
     assert_eq!(bob.store.last_resort_ids(), vec![new.kem_key_id.clone()]);
     assert_eq!(
-        fallback_keys(&bob.acct),
+        fallback_keys(&bob.acct).unwrap(),
         FallbackKeys {
             current: Some(new.fallback_key),
             previous: None
@@ -193,19 +208,28 @@ fn rotation_refuses_without_change_when_the_account_moved_behind_the_store() {
     bob.store.rotate_reusable_keys(&mut bob.acct, NOW).unwrap();
     bob.acct.forget_fallback_key(); // the previous one, behind the store's back
     let before = state(&bob);
+    assert!(!bob.store.needs_retirement(), "not noticed yet");
     assert_eq!(
         bob.store
             .erase_expired_reusable_keys(&mut bob.acct, NOW + 100 * DAY)
             .unwrap_err(),
-        Error::Inconsistent("previous fallback key")
+        Error::NeedsRetirement
     );
+    assert!(bob.store.needs_retirement(), "noticed by the refusal");
     assert_eq!(
         bob.store
             .rotate_reusable_keys(&mut bob.acct, NOW)
             .unwrap_err(),
-        Error::Inconsistent("previous fallback key")
+        Error::NeedsRetirement
     );
-    assert_eq!(state(&bob), before);
+    assert_eq!(state(&bob), before, "the stored state did not change");
+    assert_eq!(
+        bob.store.rotation_due(NOW + 100 * DAY),
+        Some(RotationReason::NeedsRetirement)
+    );
+    bob.store.retire_after_restore(&mut bob.acct, NOW).unwrap();
+    assert!(!bob.store.needs_retirement());
+    bob.store.check_consistency(&bob.acct).unwrap();
 }
 
 #[test]
@@ -246,7 +270,7 @@ fn supply_tops_up_to_50_when_the_home_reports_fewer_than_25() {
         let kem = KemPrekey::from_signed_json(&obj.to_string(), id, &dev).unwrap();
         assert!(!kem.is_last_resort());
     }
-    bob.store.mark_published();
+    bob.store.mark_published().unwrap();
     assert!(bob.store.unpublished_ids().is_empty());
     assert_eq!(bob.store.one_time_prekeys_to_generate(20), 30);
 }
@@ -256,9 +280,9 @@ fn only_one_time_prekeys_can_be_removed_one_by_one() {
     let mut bob = Dev::new("@b:y", "B");
     let (lr, _) = bob.reusable();
     let (one, _) = bob.store.generate_one_time_prekey(NOW).unwrap();
-    assert!(!bob.store.remove_one_time_prekey(&lr));
-    assert!(bob.store.remove_one_time_prekey(&one));
-    assert!(!bob.store.remove_one_time_prekey(&one));
+    assert!(!bob.store.remove_one_time_prekey(&lr).unwrap());
+    assert!(bob.store.remove_one_time_prekey(&one).unwrap());
+    assert!(!bob.store.remove_one_time_prekey(&one).unwrap());
     assert_eq!(bob.store.last_resort_ids(), vec![lr]);
     bob.store.check_consistency(&bob.acct).unwrap();
 }

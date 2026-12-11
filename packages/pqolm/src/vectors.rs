@@ -607,7 +607,7 @@ pub fn end_to_end(input: &Value) -> Option<EndToEnd> {
     let alice = account_with(&ika, None)?;
     let bob = account_with(&ikb, Some((&otk, fb)))?;
     let otk_public = Curve25519PublicKey::from(&Curve25519SecretKey::from_slice(&otk));
-    let mut store: PrekeyStore = PrekeyStore::default();
+    let mut store: PrekeyStore = PrekeyStore::new(&bob);
     store.kat_insert(kid, &seed, lr, otk_public);
     let kem_public = DefaultKem::public_from_seed(&seed);
 

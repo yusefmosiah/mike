@@ -21,20 +21,24 @@ pub struct Dev {
 
 impl Dev {
     pub fn new(user: &str, device: &str) -> Dev {
+        let acct = Account::new();
+        let store = PrekeyStore::new(&acct);
         Dev {
-            acct: Account::new(),
+            acct,
             user: user.into(),
             device: device.into(),
-            store: PrekeyStore::default(),
+            store,
         }
     }
     /// Same keys, other names.
     pub fn alias(&self, user: &str, device: &str) -> Dev {
+        let acct = Account::from_pickle(self.acct.pickle());
+        let store = PrekeyStore::new(&acct);
         Dev {
-            acct: Account::from_pickle(self.acct.pickle()),
+            acct,
             user: user.into(),
             device: device.into(),
-            store: PrekeyStore::default(),
+            store,
         }
     }
     pub fn sign(&self, o: Value) -> Value {
@@ -65,7 +69,7 @@ impl Dev {
                 .rotate_reusable_keys(&mut self.acct, NOW)
                 .unwrap();
             self.acct.mark_keys_as_published();
-            self.store.mark_published();
+            self.store.mark_published().unwrap();
         }
         (
             self.store.current_last_resort_id().unwrap().to_owned(),
@@ -81,7 +85,7 @@ impl Dev {
     }
     /// The current Curve25519 fallback key, read from the account.
     pub fn fallback_current(&self) -> vodozemac::Curve25519PublicKey {
-        fallback_keys(&self.acct).current.unwrap()
+        fallback_keys(&self.acct).unwrap().current.unwrap()
     }
     /// The encapsulation key of a held prekey, from its signed object.
     pub fn kem_public(&self, id: &str) -> Vec<u8> {
@@ -147,7 +151,7 @@ pub fn start(
     (o, m, id)
 }
 
-/// The responder's two phases at once: create, then (the caller's
+/// The responder's phases at once: create, prepare, then (the caller's
 /// transaction having "succeeded") commit.
 #[allow(clippy::too_many_arguments)]
 pub fn accept_as<K: Kem>(
@@ -160,7 +164,11 @@ pub fn accept_as<K: Kem>(
     id: &str,
     ct: &[u8],
 ) -> Result<Inbound, Error> {
-    create_inbound(acct, user, device, store, initiator, m, id, ct)?.commit(acct, store)
+    let prepared = create_inbound(acct, user, device, store, initiator, m, id, ct)?
+        .prepare(acct, store)
+        .map_err(|(e, _)| e)?;
+    assert!(prepared.is_current(acct, store));
+    prepared.commit(acct, store).map_err(|(e, _)| e)
 }
 
 pub fn pending(
@@ -189,7 +197,23 @@ pub fn accept(
     id: &str,
     ct: &[u8],
 ) -> Result<Inbound, Error> {
-    pending(alice, bob, m, id, ct)?.commit(&mut bob.acct, &mut bob.store)
+    let prepared = prepared(alice, bob, m, id, ct)?;
+    prepared
+        .commit(&mut bob.acct, &mut bob.store)
+        .map_err(|(e, _)| e)
+}
+
+/// `pending`, then prepared against bob's current state.
+pub fn prepared(
+    alice: &Dev,
+    bob: &Dev,
+    m: &PreKeyMessage,
+    id: &str,
+    ct: &[u8],
+) -> Result<PreparedInbound, Error> {
+    pending(alice, bob, m, id, ct)?
+        .prepare(&bob.acct, &bob.store)
+        .map_err(|(e, _)| e)
 }
 
 /// SHA-256 of the responder's whole persisted state (account and prekey

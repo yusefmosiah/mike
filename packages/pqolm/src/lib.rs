@@ -30,9 +30,10 @@ use schedule::{schedule, Transcript};
 
 pub use schedule::Party;
 pub use store::{
-    fallback_keys, is_fallback_key, pickle_device, supply_shortfall, unpickle_device, DevicePickle,
-    FallbackKeys, PrekeyStore, PrekeyStorePickle, ReusableKeys, RotationReason,
-    DEVICE_PICKLE_VERSION, PREKEY_STORE_PICKLE_VERSION, REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS,
+    fallback_keys, is_fallback_key, pickle_device, pickle_device_without_replay, supply_shortfall,
+    unpickle_device, unpickle_device_with_replay, DevicePickle, FallbackKeys, PrekeyStore,
+    PrekeyStorePickle, ReplayEntry, ReusableKeys, RotationReason, DEVICE_PICKLE_VERSION,
+    MAX_COUNTER, MAX_TIME, PREKEY_STORE_PICKLE_VERSION, REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS,
     ROTATE_AFTER_USE_SECS, SUPPLY_LOW_WATER, SUPPLY_TARGET,
 };
 
@@ -52,7 +53,7 @@ use vodozemac::{
 use zeroize::Zeroizing;
 
 use kem::{DefaultKem, Kem, CIPHERTEXT_LEN, PUBLIC_LEN};
-use store::{copy_account, state_digest};
+use store::{account_digest, copy_account, StoreDelta};
 
 // ---- names ---------------------------------------------------------------------
 
@@ -147,13 +148,23 @@ pub enum Error {
     Random,
     /// A pickle names a format version this build does not read.
     UnknownPickleVersion(u32),
-    /// The prekey store and the account do not describe the same reusable
-    /// keys (a fallback key made or forgotten behind the store's back, or a
-    /// store loaded with another account). Nothing was changed.
+    /// The prekey store and the account do not belong together (a store
+    /// made for another account, by identity key), or replay entries stored
+    /// separately do not match the store's pickle. Nothing was changed.
     Inconsistent(&'static str),
-    /// [`PendingInbound::commit`]: the account or the prekey store changed
-    /// after [`create_inbound`] read them. Nothing was changed.
+    /// The account's fallback keys were changed behind the prekey store's
+    /// back ([`PrekeyStore::needs_retirement`]): only
+    /// [`PrekeyStore::retire_after_restore`] rotates in this state. Nothing
+    /// was changed.
+    NeedsRetirement,
+    /// [`PreparedInbound`]: the account or the prekey store is not the state
+    /// the exchange was prepared from (another exchange committed, keys were
+    /// generated). Nothing was changed, and the prepared value is returned.
     Stale,
+    /// A time past [`MAX_TIME`] was given. Nothing was changed.
+    TimeOutOfRange,
+    /// A store counter would pass [`MAX_COUNTER`]. Nothing was changed.
+    Exhausted,
 }
 
 impl fmt::Display for Error {
@@ -639,7 +650,7 @@ impl fmt::Debug for Outbound {
     }
 }
 
-/// The responder's result, after [`PendingInbound::commit`]: the session,
+/// The responder's result, after [`PreparedInbound::commit`]: the session,
 /// its record, and the decrypted first message.
 pub struct Inbound {
     /// The Olm session.
@@ -844,36 +855,34 @@ fn replay_tag(base_key: &Curve25519PublicKey, ciphertext: &[u8]) -> [u8; 32] {
 
 /// Exactly what an accepted first message changes (step 9.11): one-time keys
 /// spent, a seed erased or a replay entry added, and the reusable pair
-/// marked used. For the caller's log and its store's change set; the
-/// changes themselves are carried by [`PendingInbound`].
+/// marked used. For the caller's log and for a caller that stores the
+/// account, the prekeys and the replay entries as separate rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InboundChanges {
     /// The Curve25519 one-time key removed from the account (`FB` = 0).
     pub removed_one_time_key: Option<Curve25519PublicKey>,
     /// The one-time ML-KEM prekey whose seed is erased (`LR` = 0).
     pub erased_kem_prekey: Option<String>,
-    /// `(kid, SHA256(EK_A ‖ CT))` added to the replay record (`LR` = 1).
-    pub replay_entry: Option<(String, [u8; 32])>,
+    /// The entry added to the last-resort prekey's replay record (`LR` = 1).
+    pub replay_entry: Option<ReplayEntry>,
     /// The exchange used a key of the current reusable pair, which is now
     /// marked used and due for rotation.
     pub reusable_keys_used: bool,
 }
 
-/// What the responder's steps 9.2 to 9.11 computed, before anything is
-/// committed.
-pub(crate) struct InboundCore<K: Kem> {
-    pub(crate) account: Account,
-    pub(crate) store: PrekeyStore<K>,
+/// What the responder's steps 9.2 to 9.10 computed. Nothing is changed.
+pub(crate) struct InboundCore {
     pub(crate) session: Session,
     pub(crate) plaintext: Zeroizing<Vec<u8>>,
-    pub(crate) changes: InboundChanges,
     pub(crate) kem_last_resort: bool,
     pub(crate) one_time_fallback: bool,
+    pub(crate) one_time_key: Curve25519PublicKey,
+    pub(crate) kem_made: u64,
+    pub(crate) tag: [u8; 32],
 }
 
-/// Section 9, steps 2 to 11, on copies: `account` and `store` are only read.
-/// Every check runs before the tag; the state after step 11 is built on a
-/// copy of each, only after the tag verified.
+/// Section 9, steps 2 to 10: `account` and `store` are only read. Every
+/// check runs before the tag.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn inbound_core<K: Kem>(
     account: &Account,
@@ -885,7 +894,7 @@ pub(crate) fn inbound_core<K: Kem>(
     pre_key: &PreKeyMessage,
     kem_key_id: &str,
     kem_ciphertext: &[u8],
-) -> Result<InboundCore<K>, Error> {
+) -> Result<InboundCore, Error> {
     // 9.2
     if pre_key.identity_key().as_bytes() != initiator.curve25519 {
         return Err(Error::IdentityMismatch);
@@ -913,14 +922,12 @@ pub(crate) fn inbound_core<K: Kem>(
     // 9.6: FB from the responder's own account, never from the message. The
     // account keeps one-time keys and fallback keys apart: removing the key
     // from a copy of the account succeeds only for a one-time key, so a key
-    // the account holds that does not come out is a fallback key. The copy,
-    // with the key removed, is the account after step 11.
+    // the account holds that does not come out is a fallback key.
     let one_time_public = pre_key.one_time_key();
     let one_time = account
         .find_one_time_key(&one_time_public)
         .ok_or(Error::UnknownOneTimeKey)?;
-    let mut next_account = copy_account(account);
-    let one_time_fallback = next_account.remove_one_time_key(one_time_public).is_none();
+    let one_time_fallback = one_time_fallback(account, &one_time_public);
     // 9.7
     let dh1 = one_time
         .diffie_hellman(&pre_key.identity_key())
@@ -970,64 +977,40 @@ pub(crate) fn inbound_core<K: Kem>(
             .decrypt(&OlmMessage::PreKey(pre_key.clone()))
             .map_err(|_| Error::FirstMessage)?,
     );
-    // 9.11, on the copies: accepted. The caller commits.
-    let mut next_store = store.duplicate();
-    let current_fallback = fallback_keys(account).current;
-    let current_last_resort = store.current_last_resort_id() == Some(kem_key_id);
-    let reusable_keys_used = (one_time_fallback && current_fallback == Some(one_time_public))
-        || (last_resort && current_last_resort);
-    let mut changes = InboundChanges {
-        removed_one_time_key: (!one_time_fallback).then_some(one_time_public),
-        erased_kem_prekey: None,
-        replay_entry: None,
-        reusable_keys_used,
-    };
-    if last_resort {
-        if let Some(r) = next_store
-            .secrets
-            .get_mut(kem_key_id)
-            .and_then(|s| s.reusable.as_mut())
-        {
-            r.seen.insert(tag);
-        }
-        changes.replay_entry = Some((kem_key_id.to_owned(), tag));
-    } else {
-        next_store.secrets.remove(kem_key_id);
-        changes.erased_kem_prekey = Some(kem_key_id.to_owned());
-    }
-    if reusable_keys_used {
-        next_store.mark_reusable_keys_used();
-    }
     Ok(InboundCore {
-        account: next_account,
-        store: next_store,
         session,
         plaintext,
-        changes,
         kem_last_resort: last_resort,
         one_time_fallback,
+        one_time_key: one_time_public,
+        kem_made: secret.made,
+        tag,
     })
 }
 
-/// An accepted first message that is not yet committed: the new session and
-/// its record, the account and prekey store as they must be after step
-/// 9.11, and the plaintext, held back.
-///
-/// The caller writes [`PendingInbound::account_pickle`],
-/// [`PendingInbound::prekey_store_pickle`] (or
-/// [`PendingInbound::device_pickle`]), [`PendingInbound::session_pickle`] and
-/// [`PendingInbound::record`] in one durable transaction, and only after
-/// that succeeds calls [`PendingInbound::commit`], which puts the same state
-/// into memory and releases the plaintext. Dropping it instead spends
-/// nothing: the caller's account and store were never changed.
+/// `FB` for a key the account holds: whether it is a fallback key, read by
+/// removing it from a copy of the account (only a one-time key comes out).
+fn one_time_fallback(account: &Account, key: &Curve25519PublicKey) -> bool {
+    copy_account(account).remove_one_time_key(*key).is_none()
+}
+
+/// An accepted first message whose tag verified (steps 9.2 to 9.10), with
+/// nothing changed or committed: the session and record, the plaintext held
+/// back, and what step 11 must change. It exposes nothing to persist; that
+/// comes from [`PendingInbound::prepare`], against the state the caller is
+/// about to write. Dropping it spends nothing.
 pub struct PendingInbound<K: Kem = DefaultKem> {
-    base: [u8; 32],
-    account: Account,
-    store: PrekeyStore<K>,
+    identity: Curve25519PublicKey,
+    one_time_key: Curve25519PublicKey,
+    one_time_fallback: bool,
+    kem_key_id: String,
+    kem_made: u64,
+    last_resort: bool,
+    tag: [u8; 32],
     session: Session,
     record: SessionRecord,
     plaintext: Zeroizing<Vec<u8>>,
-    changes: InboundChanges,
+    kem: PhantomData<K>,
 }
 
 impl<K: Kem> fmt::Debug for PendingInbound<K> {
@@ -1035,7 +1018,6 @@ impl<K: Kem> fmt::Debug for PendingInbound<K> {
         f.debug_struct("PendingInbound")
             .field("session_id", &self.session.session_id())
             .field("record", &self.record)
-            .field("changes", &self.changes)
             .finish_non_exhaustive()
     }
 }
@@ -1045,70 +1027,297 @@ impl<K: Kem> PendingInbound<K> {
     pub fn record(&self) -> &SessionRecord {
         &self.record
     }
+    /// The new session's id.
+    pub fn session_id(&self) -> String {
+        self.session.session_id()
+    }
+
+    /// Step 11 against the caller's current state: checks that this exchange
+    /// can still be accepted from `account` and `store` as they are now, and
+    /// returns the state to persist.
+    ///
+    /// The checks are those of steps 9.2 to 9.6 that depend on the state,
+    /// rerun: `account` is the store's and the one this exchange was read
+    /// from; the prekey is still held, as the same kind; for a last-resort
+    /// prekey, this exchange is not in its replay record and the record is
+    /// not full; the account still holds the one-time key, as the same kind.
+    /// So a pending exchange prepared again after another exchange committed
+    /// gives the right result: success for a different exchange, and
+    /// [`Error::Replay`], [`Error::UnknownKemPrekey`] or
+    /// [`Error::UnknownOneTimeKey`] for the same one accepted already.
+    ///
+    /// On refusal the pending value comes back with the error, unchanged.
+    #[allow(clippy::result_large_err)]
+    pub fn prepare(
+        self,
+        account: &Account,
+        store: &PrekeyStore<K>,
+    ) -> Result<PreparedInbound<K>, (Error, Self)> {
+        match self.check_and_build(account, store) {
+            Ok(built) => Ok(built.with(self)),
+            Err(e) => Err((e, self)),
+        }
+    }
+
+    fn check_and_build(&self, account: &Account, store: &PrekeyStore<K>) -> Result<Built, Error> {
+        if account.curve25519_key() != self.identity || store.identity_key() != self.identity {
+            return Err(Error::Inconsistent("identity key"));
+        }
+        let secret = store
+            .secrets
+            .get(&self.kem_key_id)
+            .filter(|s| s.made == self.kem_made && s.reusable.is_some() == self.last_resort)
+            .ok_or(Error::UnknownKemPrekey)?;
+        if let Some(r) = &secret.reusable {
+            if r.seen.contains(&self.tag) {
+                return Err(Error::Replay);
+            }
+            if r.seen.len() >= MAX_REPLAY_RECORD {
+                return Err(Error::ReplayRecordFull);
+            }
+        }
+        account
+            .find_one_time_key(&self.one_time_key)
+            .ok_or(Error::UnknownOneTimeKey)?;
+        // The account after step 11, built from the account as it is now.
+        let mut next_account = copy_account(account);
+        if next_account
+            .remove_one_time_key(self.one_time_key)
+            .is_none()
+            != self.one_time_fallback
+        {
+            // A key does not change kind; refuse rather than guess.
+            return Err(Error::UnknownOneTimeKey);
+        }
+        let current_fallback = fallback_keys(account)?.current;
+        let reusable_keys_used = (self.one_time_fallback
+            && current_fallback == Some(self.one_time_key))
+            || (self.last_resort
+                && store.current_last_resort_id() == Some(self.kem_key_id.as_str()));
+        let account_digest = account_digest(account).ok_or(Error::Malformed("account pickle"))?;
+        let delta = StoreDelta {
+            kem_key_id: self.kem_key_id.clone(),
+            last_resort: self.last_resort,
+            tag: self.tag,
+            mark_used: reusable_keys_used,
+            generation: store.next_generation()?,
+            write_id: *random::<16>()?,
+        };
+        let store_pickle = store.pickle_with(Some(&delta), false);
+        let changes = InboundChanges {
+            removed_one_time_key: (!self.one_time_fallback).then_some(self.one_time_key),
+            erased_kem_prekey: (!self.last_resort).then(|| self.kem_key_id.clone()),
+            replay_entry: self.last_resort.then(|| ReplayEntry {
+                kem_key_id: self.kem_key_id.clone(),
+                tag: self.tag,
+            }),
+            reusable_keys_used,
+        };
+        Ok(Built {
+            base_generation: store.generation(),
+            account_digest,
+            next_account,
+            store_pickle,
+            delta,
+            changes,
+        })
+    }
+}
+
+/// What [`PendingInbound::prepare`] builds.
+struct Built {
+    base_generation: u64,
+    account_digest: [u8; 32],
+    next_account: Account,
+    store_pickle: PrekeyStorePickle,
+    delta: StoreDelta,
+    changes: InboundChanges,
+}
+
+impl Built {
+    fn with<K: Kem>(self, pending: PendingInbound<K>) -> PreparedInbound<K> {
+        PreparedInbound {
+            pending,
+            base_generation: self.base_generation,
+            account_digest: self.account_digest,
+            next_account: self.next_account,
+            store_pickle: self.store_pickle,
+            delta: self.delta,
+            changes: self.changes,
+        }
+    }
+}
+
+/// An accepted exchange checked against the state it was prepared from, with
+/// that state after step 11 ready to persist. The only value that gives out
+/// state to write.
+///
+/// The caller, holding its lock (section 9) from [`create_inbound`] to the
+/// commit:
+///
+/// 1. calls [`PreparedInbound::is_current`] immediately before writing, and
+///    if it is false does not write (`into_pending`, then prepare again);
+/// 2. writes the account pickle, the store pickle, the session pickle and the
+///    record in one transaction that succeeds only if the stored generation
+///    is still [`PreparedInbound::base_generation`], and stores
+///    [`PreparedInbound::generation`];
+/// 3. after that transaction committed, calls [`PreparedInbound::commit`].
+///
+/// If the transaction failed because the stored generation moved, the
+/// caller reloads the stored state and prepares again (or reruns
+/// [`create_inbound`] for the same message). Dropping this value instead
+/// spends nothing. README, "The responder's state", has the whole protocol.
+pub struct PreparedInbound<K: Kem = DefaultKem> {
+    pending: PendingInbound<K>,
+    base_generation: u64,
+    account_digest: [u8; 32],
+    next_account: Account,
+    store_pickle: PrekeyStorePickle,
+    delta: StoreDelta,
+    changes: InboundChanges,
+}
+
+impl<K: Kem> fmt::Debug for PreparedInbound<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedInbound")
+            .field("session_id", &self.pending.session.session_id())
+            .field("record", &self.pending.record)
+            .field("base_generation", &self.base_generation)
+            .field("generation", &self.delta.generation)
+            .field("changes", &self.changes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Kem> PreparedInbound<K> {
+    /// The record to store with the session.
+    pub fn record(&self) -> &SessionRecord {
+        &self.pending.record
+    }
     /// What the exchange changes.
     pub fn changes(&self) -> &InboundChanges {
         &self.changes
     }
     /// The new session's id.
     pub fn session_id(&self) -> String {
-        self.session.session_id()
+        self.pending.session.session_id()
     }
     /// The new session's pickle, to store with its record.
     pub fn session_pickle(&self) -> SessionPickle {
-        self.session.pickle()
+        self.pending.session.pickle()
+    }
+    /// The store generation this was prepared from: the stored generation
+    /// the caller's write must find (compare-and-swap).
+    pub fn base_generation(&self) -> u64 {
+        self.base_generation
+    }
+    /// The store generation after this exchange: what the write stores.
+    pub fn generation(&self) -> u64 {
+        self.delta.generation
     }
     /// The account as it must be stored: the one-time key removed if `FB`
     /// was 0.
     pub fn account_pickle(&self) -> AccountPickle {
-        self.account.pickle()
+        self.next_account.pickle()
     }
-    /// The prekey store as it must be stored: the seed erased if `LR` was 0,
-    /// else the replay entry added.
-    pub fn prekey_store_pickle(&self) -> PrekeyStorePickle {
-        self.store.pickle()
+    /// The prekey store as it must be stored, without its replay records
+    /// ([`PrekeyStore::pickle_without_replay`]): the seed erased if `LR` was
+    /// 0, the entry counted if 1. A caller storing the replay records
+    /// separately also writes [`InboundChanges::replay_entry`].
+    pub fn prekey_store_pickle_without_replay(&self) -> PrekeyStorePickle {
+        self.store_pickle.duplicate()
     }
-    /// The account and prekey store as one pickle.
-    pub fn device_pickle(&self) -> DevicePickle {
-        pickle_device(&self.account, &self.store)
+    /// The account and prekey store as one pickle, without the replay
+    /// records.
+    pub fn device_pickle_without_replay(&self) -> DevicePickle {
+        DevicePickle::new(self.account_pickle(), self.store_pickle.duplicate())
     }
-    /// After the caller's transaction committed: puts the committed state into
+    /// The prekey store as it must be stored, replay records inline, built
+    /// from `store`, which must be the state this was prepared from (else
+    /// [`Error::Stale`]). Its cost grows with the replay records.
+    pub fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error> {
+        if store.generation() != self.base_generation {
+            return Err(Error::Stale);
+        }
+        Ok(store.pickle_with(Some(&self.delta), true))
+    }
+    /// The account and prekey store as one pickle, replay records inline
+    /// (see [`PreparedInbound::prekey_store_pickle`]).
+    pub fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error> {
+        Ok(DevicePickle::new(
+            self.account_pickle(),
+            self.prekey_store_pickle(store)?,
+        ))
+    }
+
+    /// Whether `account` and `store` are still exactly the state this was
+    /// prepared from: the store's generation is the base generation and the
+    /// account is unchanged. The caller MUST check this immediately before
+    /// writing and must not write if it is false. Its cost is the account's
+    /// serialization, never the replay records.
+    ///
+    /// This sees only this process's memory. It does not protect the stored
+    /// state from another process or another copy: that is the caller's
+    /// lock and its compare-and-swap on the stored generation.
+    pub fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool {
+        store.generation() == self.base_generation
+            && store.identity_key() == self.pending.identity
+            && account_digest(account) == Some(self.account_digest)
+    }
+
+    /// After the caller's transaction committed: puts the written state into
     /// memory and returns the session, its record and the plaintext.
     ///
-    /// `account` and `store` must be exactly as they were when
-    /// [`create_inbound`] read them; if anything changed them since (another
-    /// accept committed, keys were generated), this refuses with
-    /// [`Error::Stale`] and changes nothing, since the stored state and memory
-    /// would otherwise differ. The caller then reloads from its store.
+    /// Two states are accepted. Either `account` and `store` are the state
+    /// this was prepared from ([`PreparedInbound::is_current`]), and step 11
+    /// is applied to them in place; or they were reloaded from storage after
+    /// this exchange's own write (the store is at
+    /// [`PreparedInbound::generation`] and its last write is this one), and
+    /// nothing is changed. Anything else is [`Error::Stale`], and the
+    /// prepared value comes back with it, plaintext unread, so nothing is
+    /// lost: if the write did land, reload and commit again; if it did not,
+    /// [`PreparedInbound::into_pending`] and prepare again.
+    #[allow(clippy::result_large_err)]
     pub fn commit(
         self,
         account: &mut Account,
         store: &mut PrekeyStore<K>,
-    ) -> Result<Inbound, Error> {
-        if state_digest(account, store) != Some(self.base) {
-            return Err(Error::Stale);
+    ) -> Result<Inbound, (Error, Self)> {
+        if self.is_current(account, store) {
+            *account = self.next_account;
+            store.apply(&self.delta);
+        } else if !(store.generation() == self.delta.generation
+            && store.last_accept() == Some(self.delta.write_id)
+            && store.identity_key() == self.pending.identity
+            && account.curve25519_key() == self.pending.identity)
+        {
+            return Err((Error::Stale, self));
         }
-        *account = self.account;
-        *store = self.store;
+        let p = self.pending;
         Ok(Inbound {
-            session: self.session,
-            record: self.record,
-            plaintext: self.plaintext,
+            session: p.session,
+            record: p.record,
+            plaintext: p.plaintext,
         })
+    }
+
+    /// Back to the pending exchange, to prepare against another state.
+    pub fn into_pending(self) -> PendingInbound<K> {
+        self.pending
     }
 }
 
-/// The responder (section 9, steps 2 to 11). Step 1, finding the sender's
+/// The responder (section 9, steps 2 to 10). Step 1, finding the sender's
 /// device object in the device store, is the caller's; `initiator` is that
 /// object, verified.
 ///
-/// This only reads `account` and `store`. It returns a [`PendingInbound`]
-/// holding the session, its record, the state after step 11, and the
-/// plaintext. Section 9 requires steps 4 to 11 to run under a lock that
-/// excludes every other user of the same store and step 11's changes to be
-/// committed as one durable transaction before the plaintext is released:
-/// the caller holds the lock from this call until [`PendingInbound::commit`]
-/// and writes the pending state in between. A failed write means dropping
-/// the pending value, which spends nothing.
+/// This only reads `account` and `store`. It returns a [`PendingInbound`]:
+/// the session, its record and the plaintext, held back, and what step 11
+/// must change. [`PendingInbound::prepare`] then builds the state to
+/// persist and [`PreparedInbound::commit`] releases the plaintext. Section 9
+/// requires steps 4 to 11 to run under a lock that excludes every other user
+/// of the same stored state, and step 11 to be committed as one durable
+/// transaction before the plaintext is released.
 #[allow(clippy::too_many_arguments)]
 pub fn create_inbound<K: Kem>(
     account: &Account,
@@ -1120,6 +1329,9 @@ pub fn create_inbound<K: Kem>(
     kem_key_id: &str,
     kem_ciphertext: &[u8],
 ) -> Result<PendingInbound<K>, Error> {
+    if store.identity_key() != account.curve25519_key() {
+        return Err(Error::Inconsistent("identity key"));
+    }
     let core = inbound_core(
         account,
         *account.ed25519_key().as_bytes(),
@@ -1131,7 +1343,6 @@ pub fn create_inbound<K: Kem>(
         kem_key_id,
         kem_ciphertext,
     )?;
-    let base = state_digest(account, store).ok_or(Error::Stale)?;
     let record = SessionRecord::new(
         Role::Responder,
         kem_key_id,
@@ -1140,13 +1351,17 @@ pub fn create_inbound<K: Kem>(
         initiator,
     );
     Ok(PendingInbound {
-        base,
-        account: core.account,
-        store: core.store,
+        identity: account.curve25519_key(),
+        one_time_key: core.one_time_key,
+        one_time_fallback: core.one_time_fallback,
+        kem_key_id: kem_key_id.to_owned(),
+        kem_made: core.kem_made,
+        last_resort: core.kem_last_resort,
+        tag: core.tag,
         session: core.session,
         record,
         plaintext: core.plaintext,
-        changes: core.changes,
+        kem: PhantomData,
     })
 }
 
@@ -1168,7 +1383,7 @@ mod tests {
     #[test]
     fn a_full_replay_record_accepts_no_further_exchange() {
         let (mut acct, alice) = (Account::new(), Account::new());
-        let mut store: PrekeyStore = PrekeyStore::default();
+        let mut store: PrekeyStore = PrekeyStore::new(&acct);
         let id = store.rotate_reusable_keys(&mut acct, 0).unwrap().kem_key_id;
         let entries = &mut store
             .secrets
@@ -1225,7 +1440,7 @@ mod tests {
     #[test]
     fn at_most_two_last_resort_prekeys_and_the_oldest_goes_with_its_record() {
         let mut acct = Account::new();
-        let mut store: PrekeyStore = PrekeyStore::default();
+        let mut store: PrekeyStore = PrekeyStore::new(&acct);
         let first = store.rotate_reusable_keys(&mut acct, 0).unwrap();
         store
             .secrets
@@ -1255,7 +1470,7 @@ mod tests {
         );
         // The account moved in step: the first fallback key is gone with its prekey.
         assert_eq!(
-            fallback_keys(&acct),
+            fallback_keys(&acct).unwrap(),
             FallbackKeys {
                 current: Some(third.fallback_key),
                 previous: Some(second.fallback_key)
@@ -1268,7 +1483,7 @@ mod tests {
     #[test]
     fn fallback_keys_are_read_from_the_account_itself() {
         let mut acct = Account::new();
-        assert_eq!(fallback_keys(&acct), FallbackKeys::default());
+        assert_eq!(fallback_keys(&acct).unwrap(), FallbackKeys::default());
         acct.generate_one_time_keys(3);
         let otk = acct.generate_one_time_keys(1).created[0];
         acct.generate_fallback_key();
@@ -1276,7 +1491,7 @@ mod tests {
         acct.mark_keys_as_published();
         let before = serde_json::to_string(&acct.pickle()).unwrap();
         assert_eq!(
-            fallback_keys(&acct),
+            fallback_keys(&acct).unwrap(),
             FallbackKeys {
                 current: Some(k1),
                 previous: None
@@ -1291,17 +1506,20 @@ mod tests {
         let k2 = *acct.fallback_key().values().next().unwrap();
         acct.mark_keys_as_published();
         assert_eq!(
-            fallback_keys(&acct),
+            fallback_keys(&acct).unwrap(),
             FallbackKeys {
                 current: Some(k2),
                 previous: Some(k1)
             }
         );
-        assert!(is_fallback_key(&acct, &k1) && is_fallback_key(&acct, &k2));
-        assert!(!is_fallback_key(&acct, &otk), "a one-time key is not one");
+        assert!(is_fallback_key(&acct, &k1).unwrap() && is_fallback_key(&acct, &k2).unwrap());
+        assert!(
+            !is_fallback_key(&acct, &otk).unwrap(),
+            "a one-time key is not one"
+        );
         acct.forget_fallback_key();
         assert_eq!(
-            fallback_keys(&acct),
+            fallback_keys(&acct).unwrap(),
             FallbackKeys {
                 current: Some(k2),
                 previous: None
@@ -1310,9 +1528,33 @@ mod tests {
     }
 
     #[test]
+    fn fallback_keys_agree_with_what_vodozemacs_api_reveals_on_a_copy() {
+        // The earlier way of reading them, kept as a cross-check: on a copy,
+        // generate_fallback_key returns the public half of the key it pushes
+        // out of the previous slot, so generating twice names the previous
+        // key and then the current one.
+        let via_api = |a: &Account| {
+            let mut copy = copy_account(a);
+            let previous = copy.generate_fallback_key();
+            let current = copy.generate_fallback_key();
+            FallbackKeys { current, previous }
+        };
+        let mut acct = Account::new();
+        for step in 0..4 {
+            assert_eq!(fallback_keys(&acct).unwrap(), via_api(&acct), "step {step}");
+            acct.generate_fallback_key();
+            if step % 2 == 0 {
+                acct.mark_keys_as_published();
+            }
+        }
+        acct.forget_fallback_key();
+        assert_eq!(fallback_keys(&acct).unwrap(), via_api(&acct));
+    }
+
+    #[test]
     fn debug_output_carries_no_secret() {
         let mut acct = Account::new();
-        let mut store: PrekeyStore = PrekeyStore::default();
+        let mut store: PrekeyStore = PrekeyStore::new(&acct);
         store.generate_one_time_prekey(0).unwrap();
         store.rotate_reusable_keys(&mut acct, 0).unwrap();
         let seeds: Vec<String> = store
@@ -1338,7 +1580,7 @@ mod tests {
 
     #[test]
     fn a_seed_lives_at_one_heap_address_while_the_map_grows() {
-        let mut store: PrekeyStore = PrekeyStore::default();
+        let mut store: PrekeyStore = PrekeyStore::new(&Account::new());
         let (id, _) = store.generate_one_time_prekey(0).unwrap();
         let at = |s: &PrekeyStore| std::ptr::from_ref::<[u8; 64]>(&s.secrets[&id].seed) as usize;
         let before = at(&store);

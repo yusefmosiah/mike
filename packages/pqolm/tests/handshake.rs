@@ -390,7 +390,7 @@ impl Kem for Counting {
 #[test]
 fn the_kem_can_be_swapped_without_touching_the_handshake() {
     let (alice, mut bob) = (Dev::new("@a:x", "A"), Dev::new("@b:y", "B"));
-    let mut store = PrekeyStore::<Counting>::default();
+    let mut store = PrekeyStore::<Counting>::new(&bob.acct);
     let dev = bob.verified();
     let otk = CurveOneTimeKey::from_signed_json(&bob.otk(), &dev).unwrap();
     let (id, _) = store.generate_one_time_prekey(NOW).unwrap();
