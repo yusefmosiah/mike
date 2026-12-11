@@ -729,6 +729,28 @@ And these, which change nothing on the wire:
   if the audit rejects the reading, the alternatives are the strict one
   with the loss on a crash accepted, or a second transaction with the gap
   documented.
+- **The lock of section 9 in the SDK series** (implementation note,
+  2026-12-11; for the audit). Section 9 runs steps 4 to 11 under a lock
+  that excludes every other user of the store. The SDK series
+  (`packages/matrix-crypto`, work package S3.5) does not rest on one: its
+  correctness rests on the compare-and-swap alone. Every store (memory,
+  SQLite, IndexedDB) compares, inside the transaction that writes the
+  account, the stored generation with the one the write was prepared
+  from, and refuses the whole transaction if they differ. Two writers on
+  one store may both run steps 4 to 10 on the same first message, but
+  only one write commits; the other is refused, reloads, and finds the
+  key spent or the replay entry recorded, so the repeat is refused.
+  Nothing is accepted twice and nothing is released before its commit;
+  the series tests this with two machines on one store and no lock. What
+  the lock would add is liveness: without it, a writer whose write was
+  refused redoes its work (once per sync, then the error is returned).
+  Upstream's own cross-process lock is taken by `matrix-sdk` around sync
+  processing when an application turns it on; nothing in
+  `matrix-sdk-crypto` or its two bindings takes it, and the series adds
+  none (a Web Locks lock for the browser binding is S3.7's). The
+  normative text is unchanged: an implementation that holds the lock is
+  conforming, and one that relies on the compare-and-swap alone departs
+  from it in liveness, not in safety.
 - The reviewer's provisional ruling on the KEM: keep the present
   crate, add two more Rust implementations and Go's as test-only
   cross-checks on the browser build and both phones' builds, keep the

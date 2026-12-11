@@ -7,11 +7,14 @@
 //!   answers pair.
 //! - [`prekeys`]: the ML-KEM prekeys' side of an Olm account.
 //! - [`create_outbound`]: a session from what the two claims returned.
+//! - [`responder`]: a first message folded into the sync's one write, the
+//!   device that sent it, and the stores' compare-and-swap.
 //!
 //! Every check of a key, a signature or a message is `pqolm`'s.
 
 pub mod claims;
 pub mod prekeys;
+pub mod responder;
 mod session;
 
 pub use prekeys::Prekeys;

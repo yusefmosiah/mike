@@ -4,7 +4,10 @@
 //! same device, and a `/keys/claim` request names one algorithm per device. The
 //! first claim (the Curve25519 key) is matrix-sdk-crypto's own request, from
 //! `get_missing_sessions`, beside any classical claims; the second (the
-//! prekey) is made here and handed out by `OlmMachine::outgoing_requests`. The
+//! prekey) is made here and handed out once ([`Claims::next_request`]): by
+//! the next `get_missing_sessions` call, so that a caller that calls it until
+//! it returns nothing sends both claims before it shares a room key, or else
+//! by `OlmMachine::outgoing_requests`. The
 //! two answers pair per device, in whichever order they arrive, and only
 //! answers to the two requests a device's pair was made with count. When both
 //! are in, the device's two key objects go back to matrix-sdk-crypto together;
@@ -64,6 +67,8 @@ struct Sent {
     devices: BTreeSet<Device>,
     request: Request,
     made: Instant,
+    /// Whether the claim was handed out: it is, once.
+    handed_out: bool,
 }
 
 /// What [`Claims::receive`] makes of an answer.
@@ -179,19 +184,42 @@ impl Claims {
             devices,
             request,
             made: now,
+            handed_out: false,
         };
         self.sent.insert(second, sent);
     }
 
-    /// The second claims that a pair still waits for.
-    pub fn outgoing_requests(&self) -> Vec<(OwnedTransactionId, Request)> {
+    /// A second claim that a pair still waits for and that was not handed
+    /// out yet: each is handed out once. A claim the caller loses is not
+    /// sent again: its pairs time out and their devices are marked failed,
+    /// rather than spending one of the peer's one-time prekeys per resend.
+    pub fn next_request(&mut self) -> Option<(OwnedTransactionId, Request)> {
+        let pairs = &self.pairs;
         let waiting = |id: &TransactionId| {
-            let mut pairs = self.pairs.values().flat_map(BTreeMap::values);
+            let mut pairs = pairs.values().flat_map(BTreeMap::values);
             pairs.any(|pair| pair.second == id && pair.kem.is_none())
         };
+        let (id, sent) = self
+            .sent
+            .iter_mut()
+            .find(|(id, sent)| !sent.handed_out && waiting(id))?;
+        sent.handed_out = true;
+        Some((id.clone(), sent.request.clone()))
+    }
+
+    /// The second claims still waited for, handed out or not.
+    #[cfg(test)]
+    fn waited_for(&self) -> Vec<(OwnedTransactionId, Request)> {
+        let pairs = self.pairs.values().flat_map(BTreeMap::values);
+        let waiting = |id: &TransactionId| pairs.clone().any(|p| p.second == id && p.kem.is_none());
         let sent = self.sent.iter().filter(|(id, _)| waiting(id));
         sent.map(|(id, sent)| (id.clone(), sent.request.clone()))
             .collect()
+    }
+
+    /// Every second claim [`Claims::next_request`] would hand out.
+    pub fn outgoing_requests(&mut self) -> Vec<(OwnedTransactionId, Request)> {
+        std::iter::from_fn(|| self.next_request()).collect()
     }
 
     /// Takes a `/keys/claim` answer to `request_id`, whose `failures` named
@@ -348,7 +376,7 @@ mod tests {
         let mut claims = Claims::default();
         let first = TransactionId::new();
         claims.begin(now, Some(&first), devices.iter().cloned(), TIMEOUT);
-        let outgoing = claims.outgoing_requests();
+        let outgoing = claims.waited_for();
         assert_eq!(outgoing.len(), 1);
         let (second, request) = outgoing.into_iter().next().unwrap();
         assert_eq!(request.timeout, Some(TIMEOUT));
@@ -385,7 +413,7 @@ mod tests {
                 both.keys().collect::<Vec<_>>()
             );
             assert!(two.failed.is_empty());
-            assert!(claims.outgoing_requests().is_empty());
+            assert!(claims.waited_for().is_empty());
             assert!(!claims.waiting(&bob.0, &bob.1, now));
         }
     }
@@ -426,7 +454,7 @@ mod tests {
                 .failed
                 .is_empty()
         );
-        assert!(claims.outgoing_requests().is_empty(), "the pair is dropped");
+        assert!(claims.waited_for().is_empty(), "the pair is dropped");
     }
 
     #[test]
@@ -438,7 +466,7 @@ mod tests {
         // Marked failed by matrix-sdk-crypto, as any device left out.
         assert!(received.failed.is_empty());
         assert!(
-            claims.outgoing_requests().is_empty(),
+            claims.waited_for().is_empty(),
             "the second claim is withdrawn"
         );
         // Answered anyway: nothing comes of it.
@@ -480,7 +508,10 @@ mod tests {
         let again = TransactionId::new();
         claims.begin(now, Some(&again), [dave.clone()], TIMEOUT);
         assert!(claims.waiting(&bob.0, &bob.1, now));
+        assert_eq!(claims.waited_for().len(), 2);
+        // Each is handed out once, the new one too.
         assert_eq!(claims.outgoing_requests().len(), 2);
+        assert!(claims.outgoing_requests().is_empty());
         // The old claim's answer for Dave is not his pair's.
         let old = claims.receive(&first, &answer(&[(&dave, curve(2))]), &none);
         assert!(old.rest.one_time_keys.is_empty());
@@ -498,7 +529,7 @@ mod tests {
         let late = start + PAIR_TIMEOUT;
         assert!(!claims.waiting(&bob.0, &bob.1, late));
         assert_eq!(claims.expire(late), vec![bob.clone()]);
-        assert!(claims.outgoing_requests().is_empty());
+        assert!(claims.waited_for().is_empty());
         // Its answer, after the timeout, is still not a classical claim's...
         let after = claims.receive(&first, &answer(&[(&bob, curve(2))]), &BTreeSet::new());
         assert!(after.rest.one_time_keys.is_empty());
@@ -526,6 +557,23 @@ mod tests {
         let mut claims = Claims::default();
         claims.begin(Instant::now(), None, [device(1)], TIMEOUT);
         claims.begin(Instant::now(), Some(&TransactionId::new()), [], TIMEOUT);
-        assert!(claims.outgoing_requests().is_empty() && claims.pairs.is_empty());
+        assert!(claims.waited_for().is_empty() && claims.pairs.is_empty());
+    }
+
+    #[test]
+    fn a_second_claim_is_handed_out_once() {
+        let now = Instant::now();
+        let bob = device(1);
+        let (mut claims, first, second) = begun(now, &[bob.clone()]);
+        assert_eq!(
+            claims.next_request().map(|(id, _)| id),
+            Some(second.clone())
+        );
+        assert!(claims.next_request().is_none(), "not again, unanswered");
+        assert!(claims.outgoing_requests().is_empty());
+        // Still waited for: its answer pairs.
+        claims.receive(&first, &answer(&[(&bob, curve(1))]), &BTreeSet::new());
+        let two = claims.receive(&second, &answer(&[(&bob, kem(1))]), &BTreeSet::new());
+        assert_eq!(devices_in(&two.rest), vec![bob]);
     }
 }

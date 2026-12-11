@@ -17,6 +17,7 @@ serde = "1"
 serde_json = { version = "1", features = ["raw_value"] }
 tracing = "0.1"
 vodozemac = "=0.12.0"
+zeroize = "1"
 
 [lints.rust]
 unsafe_code = "forbid"

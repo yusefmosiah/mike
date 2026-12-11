@@ -966,6 +966,7 @@ dependencies = [
  "serde_json",
  "tracing",
  "vodozemac",
+ "zeroize",
 ]
 
 [[package]]

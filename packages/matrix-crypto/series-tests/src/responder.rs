@@ -1,0 +1,947 @@
+//! The responder: feature-on machines that accept hybrid first messages
+//! through their sync, in one store write with the generation check. Two
+//! SDK machines on both sides, real uploads and claims, the store failing
+//! at each point of the write, two machines on one store without a lock,
+//! and replays. Feature on only.
+
+use std::{collections::BTreeMap, iter, sync::Arc};
+
+use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
+use matrix_sdk_crypto::{
+    Account, CollectStrategy, DecryptionSettings, EncryptionSettings, EncryptionSyncChanges,
+    OlmMachine, OlmMachineBuilder, RoomEventDecryptionResult, TrustRequirement,
+    store::{
+        CryptoStore, IntoCryptoStore, MemoryStore,
+        types::{Changes, PendingChanges},
+    },
+    types::{
+        events::room::encrypted::EncryptedEvent,
+        requests::{AnyOutgoingRequest, ToDeviceRequest},
+    },
+};
+use matrix_sdk_sqlite::SqliteCryptoStore;
+use matrix_sdk_test::{async_test, ruma_response_from_json};
+use ruma::{
+    DeviceId, MilliSecondsSinceUnixEpoch, OneTimeKeyAlgorithm, OwnedOneTimeKeyId, RoomId,
+    TransactionId, UInt, UserId,
+    api::client::{
+        keys::{claim_keys::v3::Response as ClaimResponse, get_keys, upload_keys},
+        to_device::send_event_to_device::v3::Response as ToDeviceResponse,
+    },
+    device_id,
+    events::{AnyMessageLikeEventContent, room::message::RoomMessageEventContent},
+    room_id,
+    serde::Raw,
+    user_id,
+};
+use serde_json::{Value, json};
+
+use crate::faulty_store::{Fault, FaultyStore};
+
+const KEM: &str = pqolm::KEM_KEY_ALGORITHM;
+const CURVE: &str = pqolm::SIGNED_CURVE25519;
+/// (`LR`, `FB`): the reusable ML-KEM prekey, the fallback Curve25519 key.
+const COMBINATIONS: [(bool, bool); 4] =
+    [(false, false), (true, false), (false, true), (true, true)];
+
+type Ids = (&'static UserId, &'static DeviceId);
+
+fn alice_ids() -> Ids {
+    (user_id!("@alice:localhost"), device_id!("ALICE"))
+}
+
+fn bob_ids() -> Ids {
+    (user_id!("@bob:example.org"), device_id!("BOB"))
+}
+
+fn carol_ids() -> Ids {
+    (user_id!("@carol:localhost"), device_id!("CAROL"))
+}
+
+fn dave_ids() -> Ids {
+    (user_id!("@dave:localhost"), device_id!("DAVE"))
+}
+
+fn room() -> &'static RoomId {
+    room_id!("!room:localhost")
+}
+
+fn untrusted() -> DecryptionSettings {
+    DecryptionSettings {
+        sender_device_trust_requirement: TrustRequirement::Untrusted,
+    }
+}
+
+async fn open(ids: Ids, store: impl IntoCryptoStore) -> OlmMachine {
+    OlmMachineBuilder::new(ids.0, ids.1)
+        .with_crypto_store(store)
+        .build()
+        .await
+        .unwrap()
+}
+
+/// A device after its first key upload, which the homeserver accepted: its
+/// machine and what it uploaded.
+struct Dev {
+    ids: Ids,
+    machine: OlmMachine,
+    upload: Value,
+}
+
+impl Dev {
+    async fn new(ids: Ids) -> Dev {
+        Self::on(ids, MemoryStore::new()).await
+    }
+
+    async fn on(ids: Ids, store: impl IntoCryptoStore) -> Dev {
+        let machine = open(ids, store).await;
+        let upload = first_upload(&machine).await;
+        Dev {
+            ids,
+            machine,
+            upload,
+        }
+    }
+
+    /// The `n`th uploaded key of `kind`: one-time, or the reusable one.
+    fn key(&self, kind: &str, reusable: bool, n: usize) -> (String, Value) {
+        let section = if reusable {
+            "fallback_keys"
+        } else {
+            "one_time_keys"
+        };
+        let keys = self.upload[section].as_object().unwrap();
+        let prefix = format!("{kind}:");
+        let (id, key) = keys
+            .iter()
+            .filter(|(id, _)| id.starts_with(&prefix))
+            .nth(n)
+            .unwrap();
+        (id.clone(), key.clone())
+    }
+
+    fn curve25519(&self) -> String {
+        self.machine.identity_keys().curve25519.to_base64()
+    }
+}
+
+async fn first_upload(machine: &OlmMachine) -> Value {
+    let requests = machine.outgoing_requests().await.unwrap();
+    let (id, body) = requests
+        .into_iter()
+        .find_map(|r| match r.request() {
+            AnyOutgoingRequest::KeysUpload(u) => Some((
+                r.request_id().to_owned(),
+                json!({
+                    "device_keys": u.device_keys,
+                    "one_time_keys": u.one_time_keys,
+                    "fallback_keys": u.fallback_keys,
+                }),
+            )),
+            _ => None,
+        })
+        .unwrap();
+    let fifty = UInt::new(50).unwrap();
+    let counts = BTreeMap::from([
+        (OneTimeKeyAlgorithm::SignedCurve25519, fifty),
+        (KEM.into(), fifty),
+    ]);
+    machine
+        .mark_request_as_sent(&id, &upload_keys::v3::Response::new(counts))
+        .await
+        .unwrap();
+    body
+}
+
+/// `machine` learns the devices of `others`, all of one user (a key query
+/// answer lists every device of a user it names), as from a key query.
+async fn learn_all(machine: &OlmMachine, others: &[&Dev]) {
+    let user = others[0].ids.0;
+    let devices: serde_json::Map<String, Value> = others
+        .iter()
+        .map(|d| (d.ids.1.to_string(), d.upload["device_keys"].clone()))
+        .collect();
+    let response: get_keys::v3::Response =
+        ruma_response_from_json(&json!({ "device_keys": { user: devices } }));
+    machine
+        .mark_request_as_sent(&TransactionId::new(), &response)
+        .await
+        .unwrap();
+}
+
+async fn learn(machine: &OlmMachine, other: &Dev) {
+    learn_all(machine, &[other]).await;
+}
+
+/// `a` and `b` learn each other's devices.
+async fn introduce(a: &Dev, b: &Dev) {
+    learn(&a.machine, b).await;
+    learn(&b.machine, a).await;
+}
+
+/// `alice`'s session with `bob`, from `bob`'s uploaded keys of the
+/// combination (`n` picks the one-time keys), claimed by calling
+/// `get_missing_sessions` until it returns nothing.
+async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usize) {
+    let (user, device) = bob.ids;
+    for _ in 0..2 {
+        let Some((id, request)) = alice
+            .machine
+            .get_missing_sessions(iter::once(user))
+            .await
+            .unwrap()
+        else {
+            break;
+        };
+        let (key_id, key) = match request.one_time_keys[user][device].as_str() {
+            KEM => bob.key(KEM, lr, if lr { 0 } else { n }),
+            _ => bob.key(CURVE, fb, if fb { 0 } else { n }),
+        };
+        let key_id = OwnedOneTimeKeyId::try_from(key_id.as_str()).unwrap();
+        let key = Raw::from_json(serde_json::value::to_raw_value(&key).unwrap());
+        let keys = BTreeMap::from([(key_id, key)]);
+        let answer = ClaimResponse::new(BTreeMap::from([(
+            user.to_owned(),
+            BTreeMap::from([(device.to_owned(), keys)]),
+        )]));
+        alice
+            .machine
+            .mark_request_as_sent(&id, &answer)
+            .await
+            .unwrap();
+    }
+    assert!(
+        alice
+            .machine
+            .get_missing_sessions(iter::once(user))
+            .await
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// The to-device event `from` sends `to`: `event_type` with `content`.
+async fn send(from: &Dev, to: &Dev, event_type: &str, content: Value) -> Value {
+    let (user, device) = to.ids;
+    let device = from
+        .machine
+        .get_device(user, device, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let raw = device
+        .encrypt_event_raw(event_type, &content, CollectStrategy::AllDevices)
+        .await
+        .unwrap();
+    event(from, raw.json().get())
+}
+
+fn event(from: &Dev, content: &str) -> Value {
+    let content: Value = serde_json::from_str(content).unwrap();
+    json!({ "sender": from.ids.0, "type": "m.room.encrypted", "content": content })
+}
+
+/// `from` shares its room key for `room()` with `to`: the one event for `to`.
+async fn share(from: &Dev, to: &Dev) -> Value {
+    let settings = EncryptionSettings::default();
+    let requests = from
+        .machine
+        .share_room_key(room(), iter::once(to.ids.0), settings)
+        .await
+        .unwrap();
+    let mut events = vec![];
+    for r in requests {
+        let r: &ToDeviceRequest = &r;
+        if r.event_type.to_string() == "m.room.encrypted" {
+            let contents = r
+                .messages
+                .get(to.ids.0)
+                .into_iter()
+                .flat_map(|d| d.values());
+            events.extend(contents.map(|c| event(from, c.json().get())));
+        }
+        from.machine
+            .mark_request_as_sent(&r.txn_id, &ToDeviceResponse::new())
+            .await
+            .unwrap();
+    }
+    assert_eq!(events.len(), 1, "one room key for the device");
+    events.pop().unwrap()
+}
+
+/// A room message from `from`, encrypted with its room key.
+async fn room_message(from: &Dev, body: &str) -> Raw<EncryptedEvent> {
+    let content =
+        AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(body));
+    let encrypted = from
+        .machine
+        .encrypt_room_event(room(), content)
+        .await
+        .unwrap();
+    serde_json::from_value(json!({
+        "event_id": "$event:localhost",
+        "origin_server_ts": MilliSecondsSinceUnixEpoch::now(),
+        "sender": from.ids.0,
+        "type": "m.room.encrypted",
+        "content": encrypted.content.deserialize_as_unchecked::<Value>().unwrap(),
+    }))
+    .unwrap()
+}
+
+async fn reads(machine: &OlmMachine, event: &Raw<EncryptedEvent>, body: &str) -> bool {
+    match machine
+        .try_decrypt_room_event(event, room(), &untrusted())
+        .await
+        .unwrap()
+    {
+        RoomEventDecryptionResult::Decrypted(d) => {
+            d.event.get_field::<Value>("content").unwrap().unwrap()["body"] == body
+        }
+        RoomEventDecryptionResult::UnableToDecrypt(_) => false,
+    }
+}
+
+fn changes(events: &[Value]) -> EncryptionSyncChanges<'static> {
+    EncryptionSyncChanges {
+        to_device_events: events
+            .iter()
+            .map(|e| serde_json::from_value(e.clone()).unwrap())
+            .collect(),
+        changed_devices: Box::leak(Box::default()),
+        one_time_keys_counts: Box::leak(Box::default()),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    }
+}
+
+/// One sync of `machine` carrying `events`: what each came out as.
+async fn sync(machine: &OlmMachine, events: &[Value]) -> Vec<String> {
+    kinds(
+        &machine
+            .receive_sync_changes(changes(events), &untrusted())
+            .await
+            .unwrap()
+            .0,
+    )
+}
+
+/// Each processed event: its type once decrypted, else what it is.
+fn kinds(events: &[ProcessedToDeviceEvent]) -> Vec<String> {
+    let kind = |e: &ProcessedToDeviceEvent| match e {
+        ProcessedToDeviceEvent::Decrypted { raw, .. } => raw.get_field("type").unwrap().unwrap(),
+        ProcessedToDeviceEvent::UnableToDecrypt { .. } => "utd".to_owned(),
+        ProcessedToDeviceEvent::PlainText(_) => "plain".to_owned(),
+        ProcessedToDeviceEvent::Invalid(_) => "invalid".to_owned(),
+    };
+    events.iter().map(kind).collect()
+}
+
+async fn stored<S: CryptoStore>(store: &S) -> Account
+where
+    S::Error: std::fmt::Debug,
+{
+    store.load_account().await.unwrap().unwrap()
+}
+
+async fn generation<S: CryptoStore>(store: &S) -> u64
+where
+    S::Error: std::fmt::Debug,
+{
+    stored(store).await.hybrid_prekeys().generation()
+}
+
+async fn sessions<S: CryptoStore>(store: &S, with: &Dev) -> usize
+where
+    S::Error: std::fmt::Debug,
+{
+    store
+        .get_sessions(&with.curve25519())
+        .await
+        .unwrap()
+        .map_or(0, |s| s.len())
+}
+
+/// Whether the stored prekeys still hold the one-time ML-KEM prekey `id`.
+async fn holds_one_time_prekey<S: CryptoStore>(store: &S, id: &str) -> bool
+where
+    S::Error: std::fmt::Debug,
+{
+    let pickle = stored(store).await.pickle();
+    let account = vodozemac::olm::Account::from_pickle(pickle.pickle);
+    let prekeys = pickle.hybrid_prekeys.unwrap();
+    let mut prekeys: pqolm::PrekeyStore =
+        pqolm::PrekeyStore::from_pickle(prekeys, &account).unwrap();
+    prekeys
+        .remove_one_time_prekey(id.split_once(':').map_or(id, |(_, id)| id))
+        .unwrap()
+}
+
+/// Alice and Bob (on `store`) know each other, and Alice holds a session
+/// with Bob of the combination.
+async fn pair(store: impl IntoCryptoStore, combination: (bool, bool), n: usize) -> (Dev, Dev) {
+    let bob = Dev::on(bob_ids(), store).await;
+    let alice = Dev::new(alice_ids()).await;
+    introduce(&alice, &bob).await;
+    claim(&alice, &bob, combination, n).await;
+    (alice, bob)
+}
+
+// ---- a first message through the sync ---------------------------------------------
+
+#[async_test]
+async fn test_a_first_message_is_accepted_in_all_four_flag_combinations_and_the_session_works() {
+    for (n, combination) in COMBINATIONS.into_iter().enumerate() {
+        let store = Arc::new(MemoryStore::new());
+        let (alice, bob) = pair(store.clone(), combination, n).await;
+        let key = share(&alice, &bob).await;
+        assert_eq!(key["content"]["algorithm"], pqolm::ALGORITHM);
+        assert!(key["content"].get("x.kem").is_some());
+
+        let before = generation(&*store).await;
+        assert_eq!(
+            sync(&bob.machine, &[key]).await,
+            ["m.room_key"],
+            "{combination:?}"
+        );
+        assert_eq!(generation(&*store).await, before + 1, "one write");
+        let found = store
+            .get_sessions(&alice.curve25519())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        let record = found[0].hybrid_record().expect("a hybrid session");
+        assert_eq!(record.role, pqolm::Role::Responder);
+        assert_eq!(
+            (record.kem_last_resort, record.one_time_fallback),
+            combination
+        );
+
+        // The stock room key it carried opens Alice's room messages.
+        let message = room_message(&alice, "over a hybrid session").await;
+        assert!(reads(&bob.machine, &message, "over a hybrid session").await);
+
+        // Bob's reply; after it, what Alice sends carries no `x.kem`.
+        let reply = send(&bob, &alice, "org.example.reply", json!({ "n": n })).await;
+        assert!(reply["content"].get("x.kem").is_none());
+        assert_eq!(sync(&alice.machine, &[reply]).await, ["org.example.reply"]);
+        let next = send(&alice, &bob, "org.example.next", json!({})).await;
+        assert!(
+            next["content"].get("x.kem").is_none(),
+            "x.kem is dropped after a reply"
+        );
+        assert_eq!(sync(&bob.machine, &[next]).await, ["org.example.next"]);
+    }
+}
+
+#[async_test]
+async fn test_first_messages_of_one_sync_share_one_write_and_later_ones_wait_for_it() {
+    let store = Arc::new(MemoryStore::new());
+    let (alice, bob) = pair(store.clone(), (false, false), 0).await;
+    let carol = Dev::new(carol_ids()).await;
+    introduce(&carol, &bob).await;
+    claim(&carol, &bob, (false, false), 1).await;
+
+    // Alice's first and second message are both pre-key messages of the
+    // same new session; Carol's room key comes between them.
+    let a1 = send(&alice, &bob, "org.example.first", json!({})).await;
+    let a2 = send(&alice, &bob, "org.example.second", json!({})).await;
+    assert!(a2["content"].get("x.kem").is_some());
+    let c1 = share(&carol, &bob).await;
+    let before = generation(&*store).await;
+    let out = sync(&bob.machine, &[a1, c1, a2]).await;
+    // In the order they came: Alice's two after the write that accepted
+    // her session committed, Carol's room key in that write.
+    assert_eq!(
+        out,
+        ["org.example.first", "m.room_key", "org.example.second"]
+    );
+    assert_eq!(sessions(&*store, &alice).await, 1);
+    assert_eq!(sessions(&*store, &carol).await, 1);
+    // One write accepted both first messages; one more is the second
+    // pass's, for the message that waited for it.
+    assert_eq!(generation(&*store).await, before + 2);
+}
+
+// ---- replays ----------------------------------------------------------------------
+
+#[async_test]
+async fn test_a_repeated_first_message_is_refused_later_after_a_restart_and_in_the_same_sync() {
+    for (n, combination) in [(false, false), (true, false)].into_iter().enumerate() {
+        let store = Arc::new(MemoryStore::new());
+        let (alice, bob) = pair(store.clone(), combination, n).await;
+        let key = share(&alice, &bob).await;
+        // Twice in one sync: the second waits for the write, then fails.
+        assert_eq!(
+            sync(&bob.machine, &[key.clone(), key.clone()]).await,
+            ["m.room_key", "utd"]
+        );
+        // In a later sync, and on a restarted machine.
+        assert_eq!(sync(&bob.machine, &[key.clone()]).await, ["utd"]);
+        let restarted = open(bob_ids(), store.clone()).await;
+        assert_eq!(sync(&restarted, &[key]).await, ["utd"]);
+        assert_eq!(sessions(&*store, &alice).await, 1, "{combination:?}");
+    }
+}
+
+/// A copy of `store`'s account and devices without its sessions or message
+/// hashes: what refuses a repeat then is the stored prekey state alone.
+async fn without_sessions(store: &MemoryStore, devices: &[&Dev]) -> Arc<MemoryStore> {
+    let copy = Arc::new(MemoryStore::new());
+    let account = stored(store).await;
+    let own = matrix_sdk_crypto::DeviceData::from_account(&account);
+    let mut new = vec![own];
+    for d in devices {
+        let keys = serde_json::from_value(d.upload["device_keys"].clone()).unwrap();
+        new.push(matrix_sdk_crypto::DeviceData::try_from(&keys).unwrap());
+    }
+    let devices = matrix_sdk_crypto::store::types::DeviceChanges {
+        new,
+        ..Default::default()
+    };
+    copy.save_changes(Changes {
+        devices,
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    copy.save_pending_changes(PendingChanges {
+        account: Some(account),
+    })
+    .await
+    .unwrap();
+    copy
+}
+
+#[async_test]
+async fn test_the_stored_prekeys_refuse_a_repeat_where_the_session_is_gone() {
+    // `LR` = 0: the one-time prekey is spent; `LR` = 1: the replay record.
+    for (n, combination) in [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .enumerate()
+    {
+        let store = Arc::new(MemoryStore::new());
+        let (alice, bob) = pair(store.clone(), combination, n).await;
+        let key = share(&alice, &bob).await;
+        assert_eq!(sync(&bob.machine, &[key.clone()]).await, ["m.room_key"]);
+        let kem_id = key["content"]["x.kem"]["key_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        if combination.0 {
+            let prekeys = stored(&*store).await;
+            assert_eq!(prekeys.hybrid_prekeys().replay_record_len(&kem_id), 1);
+        }
+        let copy = without_sessions(&store, &[&alice]).await;
+        let fresh = open(bob_ids(), copy.clone()).await;
+        assert_eq!(sync(&fresh, &[key]).await, ["utd"], "{combination:?}");
+        assert_eq!(sessions(&*copy, &alice).await, 0);
+    }
+}
+
+#[async_test]
+async fn test_a_first_message_failing_its_tag_spends_nothing_and_does_not_poison_the_write() {
+    let store = Arc::new(MemoryStore::new());
+    let bob = Dev::on(bob_ids(), store.clone()).await;
+    let mut senders = vec![];
+    for (n, ids) in [alice_ids(), carol_ids(), dave_ids()]
+        .into_iter()
+        .enumerate()
+    {
+        let dev = Dev::new(ids).await;
+        introduce(&dev, &bob).await;
+        claim(&dev, &bob, (false, false), n).await;
+        senders.push(dev);
+    }
+    let keys = [
+        share(&senders[0], &bob).await,
+        share(&senders[1], &bob).await,
+        share(&senders[2], &bob).await,
+    ];
+    // Carol's `CT` altered in its last byte: the tag fails (9.10).
+    let mut altered = keys[1].clone();
+    let ct = altered["content"]["x.kem"]["ciphertext"].as_str().unwrap();
+    let mut bytes = vodozemac::base64_decode(ct).unwrap();
+    *bytes.last_mut().unwrap() ^= 1;
+    altered["content"]["x.kem"]["ciphertext"] = vodozemac::base64_encode(bytes).into();
+    let before = generation(&*store).await;
+    let out = sync(&bob.machine, &[keys[0].clone(), altered, keys[2].clone()]).await;
+    assert_eq!(out, ["m.room_key", "utd", "m.room_key"]);
+    assert_eq!(generation(&*store).await, before + 1, "one write for both");
+    assert_eq!(sessions(&*store, &senders[1]).await, 0);
+    // Nothing of Carol's was spent: her message, as sent, is accepted.
+    assert_eq!(sync(&bob.machine, &[keys[1].clone()]).await, ["m.room_key"]);
+}
+
+/// Section 10's responder rows, each through the sync: the content names
+/// another recipient; the pre-key message's identity key is not the
+/// sender's device's (9.2); an unknown `kid` (9.3); no `x.kem`; `CT` of the
+/// wrong length. (An altered `CT` failing the tag, 9.10, is the test above;
+/// a repeat, the replay tests below.) Each comes out undecryptable and
+/// alike, answers nothing, spends nothing and makes no session: Alice's
+/// and Carol's messages as sent are accepted afterwards.
+#[async_test]
+async fn test_every_refused_first_message_is_undecryptable_answers_nothing_and_spends_nothing() {
+    let store = Arc::new(MemoryStore::new());
+    let bob = Dev::on(bob_ids(), store.clone()).await;
+    let alice = Dev::new(alice_ids()).await;
+    let carol = Dev::new(carol_ids()).await;
+    introduce(&alice, &bob).await;
+    introduce(&carol, &bob).await;
+    claim(&alice, &bob, (false, false), 0).await;
+    claim(&carol, &bob, (false, false), 1).await;
+    let key = share(&alice, &bob).await;
+    let carols = share(&carol, &bob).await;
+    let kid = key["content"]["x.kem"]["key_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    let mut cases: Vec<(&str, Value)> = vec![];
+    let mut other_recipient = key.clone();
+    let message = other_recipient["content"]["ciphertext"][bob.curve25519()].take();
+    other_recipient["content"]["ciphertext"] = json!({ alice.curve25519(): message });
+    cases.push(("another recipient", other_recipient));
+    // Carol's message, presented as Alice's: Alice's device is found by
+    // the sender key, and the pre-key message's identity key is Carol's.
+    let mut not_the_device = carols.clone();
+    not_the_device["sender"] = json!(alice.ids.0);
+    not_the_device["content"]["sender_key"] = json!(alice.curve25519());
+    cases.push(("identity key not the device's", not_the_device));
+    let mut unknown_kid = key.clone();
+    unknown_kid["content"]["x.kem"]["key_id"] = json!("AAAAAAAAAAA");
+    cases.push(("unknown kid", unknown_kid));
+    let mut no_kem = key.clone();
+    no_kem["content"].as_object_mut().unwrap().remove("x.kem");
+    cases.push(("no x.kem", no_kem));
+    let mut short_ct = key.clone();
+    let ct = short_ct["content"]["x.kem"]["ciphertext"].as_str().unwrap();
+    let mut bytes = vodozemac::base64_decode(ct).unwrap();
+    bytes.pop();
+    short_ct["content"]["x.kem"]["ciphertext"] = vodozemac::base64_encode(bytes).into();
+    cases.push(("CT one byte short", short_ct));
+
+    for (case, event) in cases {
+        let out = sync(&bob.machine, &[event]).await;
+        assert!(
+            matches!(&out[..], [k] if k == "utd" || k == "invalid"),
+            "{case}: {out:?}"
+        );
+        let replies = bob.machine.outgoing_requests().await.unwrap();
+        let replied = replies
+            .iter()
+            .any(|r| matches!(r.request(), AnyOutgoingRequest::ToDeviceRequest(_)));
+        assert!(!replied, "{case}: nothing is sent back");
+        assert_eq!(sessions(&*store, &alice).await, 0, "{case}");
+        assert_eq!(sessions(&*store, &carol).await, 0, "{case}");
+        assert!(
+            holds_one_time_prekey(&*store, &kid).await,
+            "{case}: nothing spent"
+        );
+    }
+    assert_eq!(
+        sync(&bob.machine, &[key, carols]).await,
+        ["m.room_key", "m.room_key"]
+    );
+}
+
+// ---- a sender the store does not know yet -----------------------------------------
+
+#[async_test]
+async fn test_a_first_message_from_an_unknown_device_waits_for_its_keys() {
+    let bob = Dev::new(bob_ids()).await;
+    let alice = Dev::new(alice_ids()).await;
+    learn(&alice.machine, &bob).await;
+    claim(&alice, &bob, (false, false), 0).await;
+    let key = share(&alice, &bob).await;
+    // Held: nothing comes out, and Alice's devices are asked for.
+    assert!(sync(&bob.machine, &[key]).await.is_empty());
+    let queries = bob.machine.outgoing_requests().await.unwrap();
+    let asked = queries.iter().any(|r| match r.request() {
+        AnyOutgoingRequest::KeysQuery(q) => q.device_keys.contains_key(alice.ids.0),
+        _ => false,
+    });
+    assert!(asked, "the sender's devices are queried");
+    // Once they are known, the next sync processes it.
+    learn(&bob.machine, &alice).await;
+    assert_eq!(sync(&bob.machine, &[]).await, ["m.room_key"]);
+    assert!(sync(&bob.machine, &[]).await.is_empty(), "once");
+}
+
+// ---- a room key forwarded to a device without a session ---------------------------
+
+/// README item 29, beside upstream's `test_key_share_cycle_without_session`
+/// (whose single Curve25519 claim from the gossip machine a hybrid device
+/// never gets): our own second device asks for a room key; the first has
+/// no session with it, claims both keys through `get_missing_sessions`,
+/// and forwards the key in a first message the second accepts.
+#[async_test]
+async fn test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session() {
+    let first = Dev::new(alice_ids()).await;
+    let second = Dev::new((alice_ids().0, device_id!("ALICE2"))).await;
+    let bob = Dev::new(bob_ids()).await;
+    for alice in [&first, &second] {
+        learn_all(&alice.machine, &[&first, &second]).await;
+        learn(&alice.machine, &bob).await;
+    }
+    learn_all(&bob.machine, &[&first, &second]).await;
+    claim(&bob, &first, (false, false), 0).await;
+    assert_eq!(
+        sync(&first.machine, &[share(&bob, &first).await]).await,
+        ["m.room_key"]
+    );
+    let message = room_message(&bob, "forwarded").await;
+    assert!(!reads(&second.machine, &message, "forwarded").await);
+
+    let (_, request) = second
+        .machine
+        .request_room_key(&message, room())
+        .await
+        .unwrap();
+    let AnyOutgoingRequest::ToDeviceRequest(r) = request.request() else {
+        panic!("a to-device request")
+    };
+    let content = r.messages[alice_ids().0].values().next().unwrap();
+    let content: Value = serde_json::from_str(content.json().get()).unwrap();
+    let asked =
+        json!({ "sender": alice_ids().0, "type": "m.room_key_request", "content": content });
+    second
+        .machine
+        .mark_request_as_sent(request.request_id(), &ToDeviceResponse::new())
+        .await
+        .unwrap();
+    // Keys are shared with, and forwards accepted from, our own verified
+    // devices only.
+    for (machine, other) in [(&first.machine, &second), (&second.machine, &first)] {
+        let device = machine
+            .get_device(other.ids.0, other.ids.1, None)
+            .await
+            .unwrap()
+            .unwrap();
+        device
+            .set_local_trust(matrix_sdk_crypto::LocalTrust::Verified)
+            .await
+            .unwrap();
+    }
+    assert_eq!(sync(&first.machine, &[asked]).await, ["plain"]);
+    // No session yet: the hybrid pair of claims, then the forward.
+    claim(&first, &second, (false, false), 0).await;
+    assert!(sync(&first.machine, &[]).await.is_empty());
+    let requests = first.machine.outgoing_requests().await.unwrap();
+    let forwards: Vec<Value> = requests
+        .iter()
+        .filter_map(|r| match r.request() {
+            AnyOutgoingRequest::ToDeviceRequest(t)
+                if t.event_type.to_string() == "m.room.encrypted" =>
+            {
+                let c = t.messages.get(second.ids.0)?.values().next()?;
+                Some(event(&first, c.json().get()))
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(forwards.len(), 1);
+    assert!(
+        forwards[0]["content"].get("x.kem").is_some(),
+        "a hybrid first message"
+    );
+    assert_eq!(
+        sync(&second.machine, &forwards).await,
+        ["m.forwarded_room_key"]
+    );
+    assert!(reads(&second.machine, &message, "forwarded").await);
+}
+
+// ---- the store failing at each point of the sync's write --------------------------
+
+/// The store failing the sync's write before it, every time or once, and
+/// after it, on three fresh stores of a kind.
+async fn crash_cases<S>([first, second, third]: [S; 3])
+where
+    S: CryptoStore + 'static,
+    S::Error: Into<matrix_sdk_crypto::store::CryptoStoreError> + std::fmt::Debug,
+{
+    // Before the write, once: nothing was written, and the sync runs once
+    // more and is accepted.
+    let store = Arc::new(FaultyStore::new(first));
+    let (alice, bob) = pair(store.clone(), (false, false), 0).await;
+    let key = share(&alice, &bob).await;
+    let before = generation(&*store).await;
+    store.fail(Fault::Before, 1);
+    assert_eq!(sync(&bob.machine, &[key.clone()]).await, ["m.room_key"]);
+    assert_eq!(generation(&*store).await, before + 1);
+    assert_eq!(sessions(&*store, &alice).await, 1);
+    assert_eq!(sync(&bob.machine, &[key]).await, ["utd"], "and once only");
+
+    // Before the write, every time: the sync fails, nothing is written or
+    // released; when the store works again, the message is accepted.
+    let store = Arc::new(FaultyStore::new(second));
+    let (alice, bob) = pair(store.clone(), (true, true), 0).await;
+    let key = share(&alice, &bob).await;
+    let before = generation(&*store).await;
+    store.fail(Fault::Before, 2);
+    assert!(
+        bob.machine
+            .receive_sync_changes(changes(&[key.clone()]), &untrusted())
+            .await
+            .is_err()
+    );
+    assert_eq!(generation(&*store).await, before);
+    assert_eq!(sessions(&*store, &alice).await, 0);
+    assert_eq!(sync(&bob.machine, &[key]).await, ["m.room_key"]);
+
+    // After the write, before memory learned of it: the write is found in
+    // the store, so the sync is not run again, and it is released once.
+    let store = Arc::new(FaultyStore::new(third));
+    let (alice, bob) = pair(store.clone(), (false, true), 0).await;
+    let key = share(&alice, &bob).await;
+    let before = generation(&*store).await;
+    store.fail(Fault::After, 1);
+    assert_eq!(sync(&bob.machine, &[key.clone()]).await, ["m.room_key"]);
+    assert_eq!(generation(&*store).await, before + 1, "written once");
+    assert_eq!(sessions(&*store, &alice).await, 1);
+    assert_eq!(sync(&bob.machine, &[key]).await, ["utd"]);
+}
+
+#[async_test]
+async fn test_a_failing_store_write_never_spends_twice_or_releases_unwritten_memory() {
+    crash_cases([MemoryStore::new(), MemoryStore::new(), MemoryStore::new()]).await;
+}
+
+/// A SQLite store in a directory removed when the guard is dropped.
+async fn sqlite() -> (tempfile::TempDir, SqliteCryptoStore) {
+    let dir = tempfile::tempdir().unwrap();
+    let store = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+    (dir, store)
+}
+
+#[async_test]
+async fn test_a_failing_store_write_never_spends_twice_or_releases_unwritten_memory_on_sqlite() {
+    let ((_a, first), (_b, second), (_c, third)) = (sqlite().await, sqlite().await, sqlite().await);
+    crash_cases([first, second, third]).await;
+}
+
+// ---- two machines on one store, without a lock ------------------------------------
+
+/// Two machines of Bob's device on one store, with no lock between them:
+/// two processes of one device.
+async fn two_machines<S>(store: Arc<S>)
+where
+    S: CryptoStore + 'static,
+    S::Error: std::fmt::Debug,
+{
+    let bob = Dev::on(bob_ids(), store.clone()).await;
+    let other = open(bob_ids(), store.clone()).await;
+    let alice = Dev::new(alice_ids()).await;
+    let carol = Dev::new(carol_ids()).await;
+    for x in [&alice, &carol] {
+        introduce(x, &bob).await;
+    }
+    claim(&alice, &bob, (false, false), 0).await;
+    claim(&carol, &bob, (false, false), 1).await;
+    let from_alice = share(&alice, &bob).await;
+    let from_carol = share(&carol, &bob).await;
+    let alice_prekey = from_alice["content"]["x.kem"]["key_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // Both hold the account in memory; the second wrote it last.
+    assert!(sync(&bob.machine, &[]).await.is_empty());
+    assert!(sync(&other, &[]).await.is_empty());
+
+    // The same first message to both: accepted once. The first machine's
+    // memory is behind the store: its write loses the compare-and-swap, it
+    // reloads and runs the sync once more.
+    assert_eq!(
+        sync(&bob.machine, &[from_alice.clone()]).await,
+        ["m.room_key"]
+    );
+    assert_eq!(sync(&other, &[from_alice]).await, ["utd"]);
+    assert_eq!(sessions(&*store, &alice).await, 1);
+
+    // A different one to the second machine, now behind the store in turn:
+    // the same, and Alice's spent prekey stays spent.
+    assert_eq!(sync(&other, &[from_carol]).await, ["m.room_key"]);
+    assert_eq!(sessions(&*store, &carol).await, 1);
+    assert!(!holds_one_time_prekey(&*store, &alice_prekey).await);
+    // And the first machine, now behind, carries on the same way.
+    assert!(sync(&bob.machine, &[]).await.is_empty());
+}
+
+#[async_test]
+async fn test_two_machines_on_one_memory_store_accept_each_first_message_once() {
+    two_machines(Arc::new(MemoryStore::new())).await;
+}
+
+#[async_test]
+async fn test_two_machines_on_one_sqlite_store_accept_each_first_message_once() {
+    let (_dir, store) = sqlite().await;
+    two_machines(Arc::new(store)).await;
+}
+
+// ---- the compare-and-swap of each store -------------------------------------------
+
+async fn compare_and_swap<S>(store: S)
+where
+    S: CryptoStore,
+    S::Error: std::fmt::Debug,
+{
+    let (user, device) = bob_ids();
+    let account = Account::with_device_id(user, device);
+    store
+        .save_pending_changes(PendingChanges {
+            account: Some(account),
+        })
+        .await
+        .unwrap();
+    let one = store.load_account().await.unwrap().unwrap();
+    let two = store.load_account().await.unwrap().unwrap();
+    store
+        .save_pending_changes(PendingChanges { account: Some(one) })
+        .await
+        .unwrap();
+    assert_eq!(generation(&store).await, 2);
+    // A write prepared from the generation the other one replaced.
+    let stale = Changes {
+        account: Some(two.deep_clone()),
+        next_batch_token: Some("written with the stale account".to_owned()),
+        ..Default::default()
+    };
+    assert!(store.save_changes(stale).await.is_err());
+    assert_eq!(
+        store.next_batch_token().await.unwrap(),
+        None,
+        "nothing of it is written"
+    );
+    assert!(
+        store
+            .save_pending_changes(PendingChanges { account: Some(two) })
+            .await
+            .is_err()
+    );
+    assert_eq!(generation(&store).await, 2);
+    // Reloaded, it writes.
+    let fresh = store.load_account().await.unwrap().unwrap();
+    let changes = Changes {
+        account: Some(fresh),
+        next_batch_token: Some("written".to_owned()),
+        ..Default::default()
+    };
+    store.save_changes(changes).await.unwrap();
+    assert_eq!(
+        store.next_batch_token().await.unwrap().as_deref(),
+        Some("written")
+    );
+    assert_eq!(generation(&store).await, 3);
+}
+
+#[async_test]
+async fn test_the_memory_store_refuses_a_write_of_a_replaced_generation() {
+    compare_and_swap(MemoryStore::new()).await;
+}
+
+#[async_test]
+async fn test_the_sqlite_store_refuses_a_write_of_a_replaced_generation() {
+    let (_dir, store) = sqlite().await;
+    compare_and_swap(store).await;
+}

@@ -198,76 +198,32 @@ ignored_with_feature=(
 	olm::account::tests::test_fallback_key_creation
 	machine::tests::test_keys_for_upload
 )
-# Upstream tests that FAIL with the feature on, until the responder (S3.5),
-# each pinned to its cause ("name | cause": after whitespace is collapsed,
-# the test's output must contain the cause). Upstream's test helpers
-# (`build_session_for_pair`, `create_session`,
-# `Account::create_session_for_test_helper`) set up a session between two
-# feature-on machines from one Curve25519 key. A feature-on device lists only
-# the hybrid algorithm, and since S3.4 such a device gets a hybrid session or
-# none (no classical fallback), so the helper makes none (`MissingSession`,
-# `Hybrid(.., Malformed("claimed keys"))`, an empty session list, no session
-# to unwrap, or a room key withheld where one was to be sent); and the peer
-# could not accept a hybrid first message before S3.5 anyway. One more fails
-# by design: `test_key_share_cycle_without_session` expects the gossip
-# machine's own one-key claim for a device it has no session with, which a
-# hybrid device never gets (the session manager claims both of its keys).
+# Upstream tests that FAIL with the feature on, each pinned to its cause
+# ("name | cause": after whitespace is collapsed, the test's output must
+# contain the cause), and each paired with the series test that covers what
+# it meant to check. Upstream's test helpers set up hybrid sessions with the
+# feature on (since S3.5), so upstream's tests run on them; these three fail
+# by design:
+# - The first two send a first message from a device the recipient's store
+#   does not know (deleted, or never queried). Section 9.1 of the session
+#   set-up's specification holds such a first message and asks for the
+#   sender's devices instead of decrypting it without a device; the test
+#   sees no event. Series test:
+#   responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys.
+# - `test_key_share_cycle_without_session` expects the gossip machine's own
+#   one-key claim for a device it has no session with; a hybrid device's
+#   claims come only from the session manager, as a pair (README open item
+#   23). Series test:
+#   responder::test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session.
 # Each must fail, and for its pinned cause: one that passes, or fails for
 # another reason, fails the check.
 failing_with_feature=(
-	'gossiping::machine::tests::test_secret_broadcasting | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'gossiping::machine::tests::test_secret_share_cycle | Malformed("claimed keys")'
-	'machine::tests::decryption_verification_state::test_backup_imported_session_stays_legacy_after_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_decryption_trust_requirement | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_decryption_trust_with_identity_change | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_decryption_verification_state | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_cross_signed | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::interactive_verification::test_interactive_verification | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::interactive_verification::test_interactive_verification_started_from_request | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_receive_megolm_session_from_known_device | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_receive_megolm_session_from_unknown_device | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_receive_megolm_session_with_bad_device_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_update_device_info_senderdata_on_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::megolm_sender_data::test_update_unknown_device_senderdata_on_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::olm_encryption::test_decrypt_to_device_message_with_unsigned_sender_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::olm_encryption::test_getting_most_recent_session | olm_encryption.rs:131:76: called `Option::unwrap()` on a `None` value'
-	'machine::tests::olm_encryption::test_olm_encryption | We should be able to encrypt a dummy event.: MissingSession'
-	'machine::tests::olm_encryption::test_olm_encryption_with_fallback_key | We should be able to encrypt a dummy event.: MissingSession'
-	'machine::tests::olm_encryption::test_session_creation | assertion failed: !session.lock().await.is_empty()'
-	'machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_excluding_insecure_does_not_prevent_key_events_being_processed | test_helpers.rs:265:57: called `Option::unwrap()` on a `None` value'
-	'machine::tests::send_encrypted_to_device::test_excluding_insecure_means_custom_to_device_events_from_unverified_devices_are_utd | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_processed_to_device_variants | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown | test_helpers.rs:265:57: called `Option::unwrap()` on a `None` value'
-	'machine::tests::send_encrypted_to_device::test_send_encrypted_to_device | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_unverified_identity | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verification_violation | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_identity | Should have encrypted the content: MissingSession'
-	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_locally | Should have encrypted the content: MissingSession'
-	'machine::tests::test_importing_private_cross_signing_keys_verifies_the_public_identity | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_megolm_decryption_keeps_the_sticky_marker | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_megolm_encryption | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_room_key_over_megolm | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_room_key_sharing | left: "m.room_key.withheld" right: "m.room.encrypted"'
-	'machine::tests::test_room_key_with_fake_identity_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_session_encryption_info_can_be_fetched | left: "m.room_key.withheld" right: "m.room.encrypted"'
-	'machine::tests::test_to_device_messages_from_dehydrated_devices_are_ignored | left: "m.room_key.withheld" right: "m.room.encrypted"'
-	'machine::tests::test_unsigned_decryption | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_withheld_unverified | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'session_manager::group_sessions::tests::test_resend_session_after_unwedging | Malformed("claimed keys")'
-	'session_manager::group_sessions::tests::test_room_key_bundle_sharing | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'store::crypto_store_wrapper::test::test_cache_cleared_after_device_update | called `Result::unwrap()` on an `Err` value: MissingSession'
+	"machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device | Holding a hybrid first message until the sender's device is known"
+	"machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown | Holding a hybrid first message until the sender's device is known"
 )
-# The same with the bindings' feature set: these as well.
+# The same with the bindings' feature set: this one as well.
 failing_with_feature_bindings=(
-	'gossiping::machine::tests::test_key_share_cycle_megolm_v1 | Malformed("claimed keys")'
-	'gossiping::machine::tests::test_key_share_cycle_without_session | left: 0 right: 1'
-	'gossiping::machine::tests::test_reject_forward_from_another_user | Malformed("claimed keys")'
-	'gossiping::machine::tests::test_secret_push_receive | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'gossiping::machine::tests::test_secret_push_receive_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'gossiping::machine::tests::test_secret_pushing | called `Result::unwrap()` on an `Err` value: MissingSession'
-	'machine::tests::test_query_ratcheted_key | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'gossiping::machine::tests::test_key_share_cycle_without_session | machine.rs:2249:9: assertion `left == right` failed left: 0 right: 1'
 )
 # The bindings' feature set: both bindings build matrix-sdk-crypto with
 # unstable-msc3814 (dehydrated devices), and the FFI with these two as well.
@@ -316,6 +272,7 @@ series_tests_on=(
 	initiator::test_answers_no_claim_asked_for_make_no_classical_session
 	initiator::test_a_hybrid_session_that_lost_its_ct_before_a_reply_is_replaced
 	initiator::test_the_first_message_after_a_restart_carries_x_kem
+	initiator::test_calling_get_missing_sessions_until_none_claims_both_before_a_share
 	prekeys::test_the_first_upload_carries_the_signed_prekeys
 	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
 	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
@@ -338,6 +295,20 @@ series_tests_on=(
 	prekeys::test_an_upstream_format_account_is_saved_before_its_prekeys_can_be_uploaded
 	prekeys::test_sliding_sync_tops_up_a_supply_the_homeserver_leaves_out
 	prekeys::test_health_counts_reports_waiting_and_a_rotation_held_back
+	responder::test_a_first_message_is_accepted_in_all_four_flag_combinations_and_the_session_works
+	responder::test_first_messages_of_one_sync_share_one_write_and_later_ones_wait_for_it
+	responder::test_a_repeated_first_message_is_refused_later_after_a_restart_and_in_the_same_sync
+	responder::test_the_stored_prekeys_refuse_a_repeat_where_the_session_is_gone
+	responder::test_a_first_message_failing_its_tag_spends_nothing_and_does_not_poison_the_write
+	responder::test_every_refused_first_message_is_undecryptable_answers_nothing_and_spends_nothing
+	responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys
+	responder::test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session
+	responder::test_a_failing_store_write_never_spends_twice_or_releases_unwritten_memory
+	responder::test_a_failing_store_write_never_spends_twice_or_releases_unwritten_memory_on_sqlite
+	responder::test_two_machines_on_one_memory_store_accept_each_first_message_once
+	responder::test_two_machines_on_one_sqlite_store_accept_each_first_message_once
+	responder::test_the_memory_store_refuses_a_write_of_a_replaced_generation
+	responder::test_the_sqlite_store_refuses_a_write_of_a_replaced_generation
 	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
 	room::hybrid::test_a_hybrid_room_event_keeps_its_own_name
 	room::hybrid::test_a_hybrid_room_event_does_not_decrypt_with_its_megolm_session
@@ -361,10 +332,15 @@ glue_tests=(
 	claims::tests::a_new_call_supersedes_unanswered_claims_and_not_answered_ones
 	claims::tests::a_pair_whose_first_claim_was_never_answered_is_not_failed_at_the_timeout
 	claims::tests::a_pair_without_its_second_answer_fails_its_device_at_the_timeout
+	claims::tests::a_second_claim_is_handed_out_once
 	claims::tests::both_answers_pair_in_either_order
 	claims::tests::classical_devices_of_a_first_claim_pass_through
 	claims::tests::nothing_is_begun_without_a_first_claim_or_devices
 	claims::tests::repeated_and_replayed_answers_change_nothing
+	responder::tests::a_held_message_is_retried_until_its_time_runs_out
+	responder::tests::a_write_stores_the_generation_after_the_stored_one
+	responder::tests::released_events_go_back_where_they_arrived
+	responder::tests::the_sender_is_the_one_stored_device_with_its_key
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -456,7 +432,11 @@ pinned_causes "matrix-sdk-crypto, feature on" "$tmp/on.log" "${failing_with_feat
 
 run "matrix-sdk-crypto unit tests, bindings' features, feature off" crypto_tests "$tmp/b-off.log" --features "$bindings_features"
 run "matrix-sdk-crypto unit tests, bindings' features, feature on" crypto_tests_on "$tmp/b-on.log" --features "$bindings_features,x-hybrid-olm"
-[ "$(outcomes "$tmp/b-off.log" | grep -c '^ignored ')" = 1 ] ||
+# Upstream's result at the pin with the bindings' features: 498 passed, 0
+# failed, upstream's own one ignored.
+[ "$(counts "$tmp/b-off.log" | cut -d';' -f1-3)" = "498 passed; 0 failed; 1 ignored" ] ||
+	die "bindings' features, feature off: expected upstream's baseline (498 passed, 0 failed, 1 ignored), got: $(counts "$tmp/b-off.log")"
+[ "$(outcomes "$tmp/b-off.log" | grep '^ignored ')" = "ignored $baseline_ignored" ] ||
 	die "bindings' features, feature off: expected only upstream's own ignored test"
 printf '%s\n' "${failing_with_feature[@]%% | *}" "${failing_with_feature_bindings[@]%% | *}" >"$tmp/b-failing"
 same_but_listed "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-off.log" "$tmp/b-on.log" 1 "$tmp/b-failing" \

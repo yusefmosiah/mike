@@ -1,0 +1,229 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: test helpers set up hybrid sessions with the feature
+ on
+
+With `x-hybrid-olm`, the machines the tests make claim a hybrid pair (the
+other's one-time key and its last-resort ML-KEM prekey) and their sessions
+go through the hybrid set-up, so upstream's own tests run on hybrid
+sessions. `encrypt_plaintext` builds whichever content the session sends.
+---
+ .../src/machine/test_helpers.rs               | 84 ++++++++++++++++++-
+ .../src/machine/tests/megolm_sender_data.rs   |  3 +-
+ .../src/machine/tests/olm_encryption.rs       |  3 +-
+ .../src/session_manager/group_sessions/mod.rs | 20 ++++-
+ 4 files changed, 101 insertions(+), 9 deletions(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/machine/test_helpers.rs b/crates/matrix-sdk-crypto/src/machine/test_helpers.rs
+index b21ee98..5900480 100644
+--- a/crates/matrix-sdk-crypto/src/machine/test_helpers.rs
++++ b/crates/matrix-sdk-crypto/src/machine/test_helpers.rs
+@@ -20,6 +20,7 @@ use std::{collections::BTreeMap, ops::Deref, sync::Arc};
+ use as_variant::as_variant;
+ use matrix_sdk_common::deserialized_responses::ProcessedToDeviceEvent;
+ use matrix_sdk_test::{ruma_response_from_json, test_json};
++#[cfg_attr(feature = "x-hybrid-olm", allow(unused_imports))]
+ use ruma::{
+     DeviceId, OwnedOneTimeKeyId, TransactionId, UserId,
+     api::client::keys::{
+@@ -101,6 +102,8 @@ pub async fn get_prepared_machine_test_helper(
+     machine.receive_keys_upload_response(&response).await.unwrap();
+ 
+     let keys = if use_fallback_key { request.fallback_keys } else { request.one_time_keys };
++    #[cfg(feature = "x-hybrid-olm")]
++    hybrid::set_aside(&machine, &keys);
+ 
+     (machine, keys)
+ }
+@@ -275,9 +278,7 @@ pub async fn build_encrypted_to_device_content_without_sender_data(
+     }))
+     .unwrap();
+ 
+-    let ciphertext = olm_session.encrypt_helper(&plaintext).await.unwrap();
+-    let content =
+-        olm_session.build_encrypted_event(ciphertext, None).await.expect("could not encrypt");
++    let content = encrypt_plaintext(&mut olm_session, &plaintext).await;
+ 
+     sender_store
+         .save_changes(Changes { sessions: vec![olm_session], ..Default::default() })
+@@ -287,6 +288,23 @@ pub async fn build_encrypted_to_device_content_without_sender_data(
+     content
+ }
+ 
++/// Encrypts a plaintext built by hand on `session`, as the session's own
++/// algorithm does.
++pub async fn encrypt_plaintext(
++    session: &mut crate::olm::Session,
++    plaintext: &str,
++) -> ToDeviceEncryptedEventContent {
++    #[cfg(feature = "x-hybrid-olm")]
++    if let Some(record) = session.hybrid_record.as_mut() {
++        let own = session.our_device_keys.curve25519_key().unwrap();
++        let mut inner = session.inner.lock().await;
++        let c = pqolm::event::encrypt(&mut inner, record, own, plaintext.as_bytes(), None);
++        return ToDeviceEncryptedEventContent::XOlmMlkem768V3(c.unwrap().into());
++    }
++    let ciphertext = session.encrypt_helper(plaintext).await.unwrap();
++    session.build_encrypted_event(ciphertext, None).await.expect("could not encrypt")
++}
++
+ /// Create a session for the two supplied Olm machines to communicate.
+ pub async fn build_session_for_pair(
+     alice: OlmMachine,
+@@ -306,7 +324,11 @@ pub async fn build_session_for_pair(
+         )]),
+     )]);
+ 
++    #[cfg(feature = "x-hybrid-olm")]
++    hybrid::claimed(&alice, &one_time_keys).await;
++    #[cfg(not(feature = "x-hybrid-olm"))]
+     let response = claim_keys::v3::Response::new(one_time_keys);
++    #[cfg(not(feature = "x-hybrid-olm"))]
+     alice.inner.session_manager.create_sessions(&response).await.unwrap();
+ 
+     (alice, bob)
+@@ -362,10 +384,66 @@ pub async fn create_session(
+         BTreeMap::from([(device_id.to_owned(), BTreeMap::from([(key_id, one_time_key)]))]),
+     )]);
+ 
++    #[cfg(feature = "x-hybrid-olm")]
++    hybrid::claimed(machine, &one_time_keys).await;
++    #[cfg(not(feature = "x-hybrid-olm"))]
+     let response = claim_keys::v3::Response::new(one_time_keys);
++    #[cfg(not(feature = "x-hybrid-olm"))]
+     machine.inner.session_manager.create_sessions(&response).await.unwrap();
+ }
+ 
++/// With `x-hybrid-olm` a session needs a key of each kind, from two claims:
++/// the helpers pair the Curve25519 key they claim with one of the device's
++/// ML-KEM prekeys set aside at its upload, and make the session directly.
++#[cfg(feature = "x-hybrid-olm")]
++mod hybrid {
++    use std::{collections::BTreeMap, sync::Mutex};
++
++    use ruma::{OneTimeKeyAlgorithm, OwnedOneTimeKeyId, encryption::OneTimeKey, serde::Raw};
++
++    use super::OneTimeKeys;
++    use crate::OlmMachine;
++
++    /// The uploaded ML-KEM prekeys, by the device's Curve25519 key.
++    static UPLOADED: Mutex<BTreeMap<String, Vec<(OwnedOneTimeKeyId, Raw<OneTimeKey>)>>> =
++        Mutex::new(BTreeMap::new());
++
++    pub(super) fn set_aside(machine: &OlmMachine, keys: &OneTimeKeys) {
++        let kem = OneTimeKeyAlgorithm::from(pqolm::KEM_KEY_ALGORITHM);
++        let kem = keys.iter().filter(|(id, _)| id.algorithm() == kem);
++        let curve = machine.identity_keys().curve25519.to_base64();
++        UPLOADED.lock().unwrap().insert(curve, kem.map(|(i, k)| (i.clone(), k.clone())).collect());
++    }
++
++    /// For each device in a claim answer, the session from its key and one
++    /// set-aside prekey: a one-time prekey is handed out once, the
++    /// last-resort one (the only one set aside from a fallback upload)
++    /// every time.
++    pub(super) async fn claimed(
++        machine: &OlmMachine,
++        answer: &BTreeMap<
++            ruma::OwnedUserId,
++            BTreeMap<ruma::OwnedDeviceId, BTreeMap<OwnedOneTimeKeyId, Raw<OneTimeKey>>>,
++        >,
++    ) {
++        let account = machine.store().cache().await.unwrap().account().await.unwrap().deep_clone();
++        let devices = answer.iter().flat_map(|(u, d)| d.iter().map(move |(d, k)| (u, d, k)));
++        for (user_id, device_id, keys) in devices {
++            let device = machine.store().get_device_data(user_id, device_id).await.unwrap();
++            let device = device.expect("The helpers store each other's devices");
++            let curve = device.curve25519_key().unwrap().to_base64();
++            let mut key_map = keys.clone();
++            key_map.extend({
++                let mut uploaded = UPLOADED.lock().unwrap();
++                let kem = uploaded.get_mut(&curve).expect("Prepared by the helpers");
++                if kem.len() > 1 { kem.pop() } else { kem.first().cloned() }
++            });
++            let session = account.create_outbound_session(&device, &key_map, account.device_keys());
++            machine.store().save_sessions(&[session.unwrap()]).await.unwrap();
++        }
++    }
++}
++
+ /// Given a set of requests returned by `bootstrap_cross_signing` for one user,
+ /// return a `/keys/query` response which might be returned to another user/
+ pub fn bootstrap_requests_to_keys_query_response(
+diff --git a/crates/matrix-sdk-crypto/src/machine/tests/megolm_sender_data.rs b/crates/matrix-sdk-crypto/src/machine/tests/megolm_sender_data.rs
+index 3522a03..d121310 100644
+--- a/crates/matrix-sdk-crypto/src/machine/tests/megolm_sender_data.rs
++++ b/crates/matrix-sdk-crypto/src/machine/tests/megolm_sender_data.rs
+@@ -415,10 +415,9 @@ async fn create_and_share_session_with_custom_sender_data(
+     }
+     let plaintext = serde_json::to_string(&plaintext_value).unwrap();
+ 
+-    let ciphertext = olm_session.encrypt_helper(&plaintext).await.unwrap();
+     ToDeviceEvent::new(
+         alice.user_id().to_owned(),
+-        olm_session.build_encrypted_event(ciphertext, None).await.unwrap(),
++        crate::machine::test_helpers::encrypt_plaintext(&mut olm_session, &plaintext).await,
+     )
+ }
+ 
+diff --git a/crates/matrix-sdk-crypto/src/machine/tests/olm_encryption.rs b/crates/matrix-sdk-crypto/src/machine/tests/olm_encryption.rs
+index a81588d..6a71528 100644
+--- a/crates/matrix-sdk-crypto/src/machine/tests/olm_encryption.rs
++++ b/crates/matrix-sdk-crypto/src/machine/tests/olm_encryption.rs
+@@ -296,10 +296,9 @@ async fn test_decrypt_to_device_message_with_unsigned_sender_keys() {
+     }))
+     .unwrap();
+ 
+-    let ciphertext = alice_session.encrypt_helper(&plaintext).await.unwrap();
+     let event = ToDeviceEvent::new(
+         alice.user_id().to_owned(),
+-        alice_session.build_encrypted_event(ciphertext, None).await.unwrap(),
++        crate::machine::test_helpers::encrypt_plaintext(&mut alice_session, &plaintext).await,
+     );
+ 
+     let decryption_settings =
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/group_sessions/mod.rs b/crates/matrix-sdk-crypto/src/session_manager/group_sessions/mod.rs
+index 5ea8245..c60fc25 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/group_sessions/mod.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/group_sessions/mod.rs
+@@ -1688,6 +1688,14 @@ mod tests {
+         let alice_device_keys =
+             device_keys_request.device_keys.unwrap().deserialize_as::<DeviceKeys>().unwrap();
+         let mut alice_otks = device_keys_request.one_time_keys.iter();
++        // With `x-hybrid-olm` each session also takes an ML-KEM prekey.
++        #[cfg(feature = "x-hybrid-olm")]
++        let kem = device_keys_request
++            .fallback_keys
++            .iter()
++            .find(|(id, _)| id.algorithm().as_str() == pqolm::KEM_KEY_ALGORITHM);
++        #[cfg(not(feature = "x-hybrid-olm"))]
++        let kem = None;
+         let alice_device = DeviceData::new(alice_device_keys, LocalTrust::Unset);
+ 
+         {
+@@ -1697,7 +1705,11 @@ mod tests {
+             let mut session = bob_account
+                 .create_outbound_session(
+                     &alice_device,
+-                    &BTreeMap::from([(alice_otk_id.clone(), alice_otk.clone())]),
++                    &[(alice_otk_id, alice_otk)]
++                        .into_iter()
++                        .chain(kem)
++                        .map(|(i, k)| (i.clone(), k.clone()))
++                        .collect(),
+                     bob_account.device_keys(),
+                 )
+                 .unwrap();
+@@ -1767,7 +1779,11 @@ mod tests {
+             let mut session = bob_account
+                 .create_outbound_session(
+                     &alice_device,
+-                    &BTreeMap::from([(alice_otk_id.clone(), alice_otk.clone())]),
++                    &[(alice_otk_id, alice_otk)]
++                        .into_iter()
++                        .chain(kem)
++                        .map(|(i, k)| (i.clone(), k.clone()))
++                        .collect(),
+                     bob_account.device_keys(),
+                 )
+                 .unwrap();

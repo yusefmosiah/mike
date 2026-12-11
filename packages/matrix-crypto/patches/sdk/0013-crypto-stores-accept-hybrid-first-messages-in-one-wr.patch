@@ -1,0 +1,1116 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto, stores: accept hybrid first messages in one write per
+ sync
+
+A first message of the hybrid Olm session set-up (`x.olm-mlkem768.v3`) is
+accepted as section 9 of its specification says: it must name our identity
+key, its sender's one device with that key is looked up, and the session
+set-up crate verifies the device and accepts it. Every refusal looks the
+same from outside: an undecryptable event, nothing answered, nothing spent.
+A first message from a device the store does not know yet is held in memory
+while the sender's devices are fetched, and retried with each sync for up to
+a minute. Normal hybrid messages open only hybrid sessions; classical ones
+never do.
+
+Every first message a sync accepts goes into the account's one prepared
+write, which a sync's `Changes` now carries: the account, the new sessions,
+their room keys and everything else are written in one store transaction
+(memory, SQLite `BEGIN IMMEDIATE`, one IndexedDB `readwrite` transaction),
+and only if the stored prekeys' generation is the one the write was
+prepared from. No schema changes. Events a first message carries, and later
+pre-key messages on a session of the same write, are held until it
+committed and then released in the order they arrived. A write that did not
+land is checked against the store: if it landed after all, the sync goes on;
+if not, the cache is dropped and the sync is processed once more from the
+store, then the error is returned.
+
+`Account::deep_clone` is now an in-memory copy that keeps the generation (it
+used to be a write); the cache takes the written account after a commit. A
+stored session whose hybrid record does not match it is skipped with a
+warning when loading (`Session::from_stored`), and refused when saving.
+---
+ crates/matrix-sdk-crypto/src/error.rs         |   9 +-
+ crates/matrix-sdk-crypto/src/lib.rs           |   3 +
+ crates/matrix-sdk-crypto/src/machine/mod.rs   | 204 +++++++++++++++++-
+ crates/matrix-sdk-crypto/src/olm/account.rs   | 171 ++++++++++++++-
+ crates/matrix-sdk-crypto/src/olm/session.rs   |  59 ++++-
+ .../src/store/crypto_store_wrapper.rs         |  12 ++
+ .../src/store/integration_tests.rs            |   3 +
+ .../src/store/memorystore.rs                  |  38 +++-
+ crates/matrix-sdk-crypto/src/store/mod.rs     |  48 ++++-
+ crates/matrix-sdk-crypto/src/store/types.rs   |   9 +
+ .../src/crypto_store/mod.rs                   |  42 +++-
+ crates/matrix-sdk-sqlite/src/crypto_store.rs  |  34 ++-
+ 12 files changed, 603 insertions(+), 29 deletions(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/error.rs b/crates/matrix-sdk-crypto/src/error.rs
+index 1a37b22..ebfaf6f 100644
+--- a/crates/matrix-sdk-crypto/src/error.rs
++++ b/crates/matrix-sdk-crypto/src/error.rs
+@@ -65,11 +65,18 @@ pub enum OlmError {
+     #[error("decryption failed because an Olm message from {0} with sender key {1} was replayed")]
+     ReplayedMessage(OwnedUserId, Curve25519PublicKey),
+ 
+-    /// The hybrid Olm session set-up refused to send.
++    /// The hybrid Olm session set-up refused to send, or refused a first
++    /// message (whatever the step: the sender is told nothing).
+     #[cfg(feature = "x-hybrid-olm")]
+     #[error("the hybrid Olm session set-up refused: {0}")]
+     Hybrid(pqolm::Error),
+ 
++    /// A hybrid first message from a device of this user that the store does
++    /// not know yet: held while the user's devices are fetched.
++    #[cfg(feature = "x-hybrid-olm")]
++    #[error("a hybrid first message from an unknown device of {0}")]
++    HybridUnknownDevice(OwnedUserId),
++
+     /// Encryption failed because the device does not have a valid Olm session
+     /// with us.
+     #[error(
+diff --git a/crates/matrix-sdk-crypto/src/lib.rs b/crates/matrix-sdk-crypto/src/lib.rs
+index 8225553..63ffc79 100644
+--- a/crates/matrix-sdk-crypto/src/lib.rs
++++ b/crates/matrix-sdk-crypto/src/lib.rs
+@@ -122,6 +122,9 @@ pub use verification::{
+ pub use verification::{QrVerification, QrVerificationState, ScanError};
+ #[doc(no_inline)]
+ pub use vodozemac;
++/// The hybrid Olm session set-up's glue, for the stores' generation check.
++#[cfg(feature = "x-hybrid-olm")]
++pub use hybrid_olm_glue;
+ 
+ /// The version of the matrix-sdk-cypto crate being used
+ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
+index 3d6f1db..0119f88 100644
+--- a/crates/matrix-sdk-crypto/src/machine/mod.rs
++++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
+@@ -266,6 +266,9 @@ pub struct OlmMachineInner {
+     identity_manager: IdentityManager,
+     /// A state machine that handles creating room key backups.
+     backup_machine: BackupMachine,
++    /// Hybrid first messages whose sender's device is not known yet.
++    #[cfg(feature = "x-hybrid-olm")]
++    hybrid_held: std::sync::Mutex<hybrid_olm_glue::responder::Held<Raw<AnyToDeviceEvent>>>,
+ }
+ 
+ #[cfg(not(tarpaulin_include))]
+@@ -401,6 +404,8 @@ impl OlmMachine {
+             key_request_machine,
+             identity_manager,
+             backup_machine,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_held: Default::default(),
+         });
+ 
+         Self { inner }
+@@ -1080,6 +1085,25 @@ impl OlmMachine {
+         // Return early if the sending device is a dehydrated device
+         self.check_to_device_event_is_not_from_dehydrated_device(&decrypted, &event.sender).await?;
+ 
++        // A first message this sync's write accepts bumps the sender device's
++        // Olm wedging index (as `Account::decrypt_olm_message` does) in that
++        // write; only a room key it carries is handled before it committed.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let SessionType::New(s) = &decrypted.session
++            && s.hybrid_record().is_some()
++        {
++            let device = self.store().get_device_from_curve_key(&event.sender, s.sender_key);
++            if let Some(device) = device.await? {
++                let mut device = device.inner;
++                device.olm_wedging_index.increment();
++                changes.devices.changed.push(device);
++            }
++            use AnyDecryptedOlmEvent::{Dummy, RoomKey};
++            if !matches!(*decrypted.result.event, RoomKey(_) | Dummy(_)) {
++                return Err(DecryptToDeviceError::HybridHeld(Box::new(decrypted)));
++            }
++        }
++
+         // Device is not dehydrated: handle it as normal e.g. create a Megolm
+         // session
+         self.handle_decrypted_to_device_event(transaction.cache(), &mut decrypted, changes).await?;
+@@ -1766,7 +1790,7 @@ impl OlmMachine {
+         &self,
+         transaction: &mut StoreTransaction,
+         changes: &mut Changes,
+-        mut raw_event: Raw<AnyToDeviceEvent>,
++        raw_event: Raw<AnyToDeviceEvent>,
+         e: ToDeviceEvent<ToDeviceEncryptedEventContent>,
+         decryption_settings: &DecryptionSettings,
+     ) -> Option<ProcessedToDeviceEvent> {
+@@ -1775,6 +1799,25 @@ impl OlmMachine {
+             .await
+         {
+             Ok(decrypted) => decrypted,
++            #[cfg(feature = "x-hybrid-olm")]
++            Err(DecryptToDeviceError::HybridHeld(decrypted)) => {
++                changes.message_hashes.push(decrypted.message_hash.clone());
++                let held = HybridHeld::Decrypted(raw_event, decrypted);
++                transaction.hybrid_held.push((transaction.hybrid_at, held));
++                return None;
++            }
++            #[cfg(feature = "x-hybrid-olm")]
++            Err(DecryptToDeviceError::OlmError(OlmError::Hybrid(
++                pqolm::Error::SessionPendingInBatch { .. },
++            ))) => {
++                transaction.hybrid_held.push((transaction.hybrid_at, HybridHeld::Event(raw_event)));
++                return None;
++            }
++            #[cfg(feature = "x-hybrid-olm")]
++            Err(DecryptToDeviceError::OlmError(OlmError::HybridUnknownDevice(user))) => {
++                self.hybrid_hold(transaction, &user, raw_event).await;
++                return None;
++            }
+             Err(DecryptToDeviceError::OlmError(err)) => {
+                 let reason = if let OlmError::UnverifiedSenderDevice = &err {
+                     ToDeviceUnableToDecryptReason::UnverifiedSenderDevice
+@@ -1799,7 +1842,16 @@ impl OlmMachine {
+             }
+             Err(DecryptToDeviceError::FromDehydratedDevice) => return None,
+         };
++        self.release_decrypted(changes, decrypted).await
++    }
+ 
++    /// What a decrypted to-device event changes, and the event as returned.
++    async fn release_decrypted(
++        &self,
++        changes: &mut Changes,
++        decrypted: OlmDecryptionInfo,
++    ) -> Option<ProcessedToDeviceEvent> {
++        let raw_event;
+         // New sessions modify the account so we need to save that one as well.
+         match decrypted.session {
+             SessionType::New(s) | SessionType::Existing(s) => {
+@@ -1912,7 +1964,7 @@ impl OlmMachine {
+         sync_changes: EncryptionSyncChanges<'_>,
+         decryption_settings: &DecryptionSettings,
+     ) -> OlmResult<(Vec<ProcessedToDeviceEvent>, Vec<RoomKeyInfo>)> {
+-        self.receive_sync_changes_impl(sync_changes, decryption_settings, true).await
++        self.receive_sync_changes_impl(sync_changes, decryption_settings, true, true).await
+     }
+ 
+     /// Handle changes in the end-to-end-encryption state we received from a
+@@ -1940,7 +1992,7 @@ impl OlmMachine {
+         sync_changes: EncryptionSyncChanges<'_>,
+         decryption_settings: &DecryptionSettings,
+     ) -> OlmResult<(Vec<ProcessedToDeviceEvent>, Vec<RoomKeyInfo>)> {
+-        self.receive_sync_changes_impl(sync_changes, decryption_settings, false).await
++        self.receive_sync_changes_impl(sync_changes, decryption_settings, false, true).await
+     }
+ 
+     /// Body for [`OlmMachine::receive_sync_changes`] and
+@@ -1957,7 +2009,12 @@ impl OlmMachine {
+         sync_changes: EncryptionSyncChanges<'_>,
+         decryption_settings: &DecryptionSettings,
+         is_missing_count_zero: bool,
++        retry: bool,
+     ) -> OlmResult<(Vec<ProcessedToDeviceEvent>, Vec<RoomKeyInfo>)> {
++        #[cfg(not(feature = "x-hybrid-olm"))]
++        let _ = retry;
++        #[cfg(feature = "x-hybrid-olm")]
++        let (again, sync_changes, expired) = self.hybrid_held_events(sync_changes);
+         let mut store_transaction = self.inner.store.transaction().await;
+ 
+         {
+@@ -1978,8 +2035,28 @@ impl OlmMachine {
+         let room_key_updates: Vec<_> =
+             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
+ 
++        #[cfg(not(feature = "x-hybrid-olm"))]
+         self.store().save_changes(changes).await?;
++        #[cfg(not(feature = "x-hybrid-olm"))]
+         store_transaction.commit().await?;
++        #[cfg(feature = "x-hybrid-olm")]
++        let tr = store_transaction;
++        #[cfg(feature = "x-hybrid-olm")]
++        let Some((events, room_key_updates)) = Box::pin(self.hybrid_commit(
++            tr,
++            changes,
++            events.into_iter().chain(expired).collect(),
++            room_key_updates,
++            decryption_settings,
++            retry,
++        ))
++        .await?
++        else {
++            let settings = decryption_settings;
++            let again =
++                self.receive_sync_changes_impl(again, settings, is_missing_count_zero, false);
++            return Box::pin(again).await;
++        };
+ 
+         Ok((events, room_key_updates))
+     }
+@@ -2035,6 +2112,10 @@ impl OlmMachine {
+         }
+ 
+         for raw_event in sync_changes.to_device_events {
++            #[cfg(feature = "x-hybrid-olm")]
++            {
++                transaction.hybrid_at = events.len();
++            }
+             let processed_event = Box::pin(self.receive_to_device_event(
+                 transaction,
+                 &mut changes,
+@@ -3466,6 +3547,117 @@ pub enum BootstrapCrossSigningError {
+     Signature(#[from] SignatureError),
+ }
+ 
++/// A to-device event handled once the write of the sync it arrived in
++/// committed.
++#[cfg(feature = "x-hybrid-olm")]
++pub(crate) enum HybridHeld {
++    /// Processed again: a later message of a session that write accepts, or a
++    /// classical pre-key message while it accepts any.
++    Event(Raw<AnyToDeviceEvent>),
++    /// A first message that write accepts: what it carries, other than a room
++    /// key, is handled after the commit.
++    Decrypted(Raw<AnyToDeviceEvent>, Box<OlmDecryptionInfo>),
++}
++
++#[cfg(feature = "x-hybrid-olm")]
++impl OlmMachine {
++    /// The first messages held because their sender's device was not known
++    /// (section 9.1) go ahead of this sync's events; those held too long come
++    /// back undecryptable. Also a copy of the sync, for one more attempt.
++    fn hybrid_held_events<'a>(
++        &self,
++        mut sync: EncryptionSyncChanges<'a>,
++    ) -> (EncryptionSyncChanges<'a>, EncryptionSyncChanges<'a>, Vec<ProcessedToDeviceEvent>) {
++        let to_device_events = sync.to_device_events.clone();
++        let next_batch_token = sync.next_batch_token.clone();
++        let again = EncryptionSyncChanges { to_device_events, next_batch_token, ..sync };
++        let now = MilliSecondsSinceUnixEpoch::now().as_secs().into();
++        let (retry, expired) = self.inner.hybrid_held.lock().unwrap().due(now);
++        sync.to_device_events.splice(0..0, retry);
++        (again, sync, expired.into_iter().map(hybrid_failed).collect())
++    }
++
++    /// Holds a first message whose sender's device is not known, and asks for
++    /// the sender's devices.
++    async fn hybrid_hold(&self, tr: &StoreTransaction, user: &UserId, raw: Raw<AnyToDeviceEvent>) {
++        debug!(%user, "Holding a hybrid first message until the sender's device is known");
++        let manager = &self.inner.identity_manager.key_query_manager;
++        let ask = async { manager.synced(tr.cache()).await?.mark_user_as_changed(user).await };
++        if let Err(error) = ask.await {
++            warn!(?error, "Could not ask for the devices of a hybrid first message's sender");
++        }
++        let now = MilliSecondsSinceUnixEpoch::now().as_secs().into();
++        self.inner.hybrid_held.lock().unwrap().hold(raw.json().get().to_owned(), raw, now);
++    }
++
++    /// The sync's one write: the account (with the first messages it accepts),
++    /// their sessions and room keys and every other change, in one store
++    /// transaction under the stores' generation check. Then the events held
++    /// until it committed, in a write of their own. `None`: the write did not
++    /// land; process the sync once more.
++    async fn hybrid_commit(
++        &self,
++        mut tr: StoreTransaction,
++        changes: Changes,
++        mut events: Vec<ProcessedToDeviceEvent>,
++        mut keys: Vec<RoomKeyInfo>,
++        settings: &DecryptionSettings,
++        retry: bool,
++    ) -> OlmResult<Option<(Vec<ProcessedToDeviceEvent>, Vec<RoomKeyInfo>)>> {
++        let held = std::mem::take(&mut tr.hybrid_held);
++        let write = tr.account().await?.hybrid_write_id();
++        if let Err(error) = tr.commit_with(changes).await {
++            // Reloaded from the store: did the write land after all?
++            self.inner.store.crypto_store().hybrid_forget_sessions().await;
++            let stored = self.store().cache().await?;
++            let account = stored.account().await?;
++            if !write.is_some_and(|id| account.hybrid_prekeys().holds_write(&id)) {
++                warn!(?error, retry, "The sync's write did not land");
++                return if retry { Ok(None) } else { Err(error.into()) };
++            }
++        }
++        self.inner.hybrid_held.lock().unwrap().settle();
++        if held.is_empty() {
++            return Ok(Some((events, keys)));
++        }
++        let mut tr = self.inner.store.transaction().await;
++        let (mut changes, mut at, mut later) = (Changes::default(), vec![], vec![]);
++        for (pos, held) in held {
++            let released = match held {
++                HybridHeld::Event(raw) => {
++                    self.receive_to_device_event(&mut tr, &mut changes, raw, settings).await
++                }
++                HybridHeld::Decrypted(raw, mut decrypted) => {
++                    let (cache, d) = (tr.cache(), &mut decrypted);
++                    match self.handle_decrypted_to_device_event(cache, d, &mut changes).await {
++                        Ok(()) => self.release_decrypted(&mut changes, *decrypted).await,
++                        Err(error) => {
++                            warn!(?error, "Failed to handle a hybrid first message");
++                            Some(hybrid_failed(raw))
++                        }
++                    }
++                }
++            };
++            at.extend(released.is_some().then_some(pos));
++            later.extend(released);
++        }
++        let later_keys = changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
++        let later = self.hybrid_commit(tr, changes, later, later_keys, settings, false);
++        let (later, later_keys) = Box::pin(later).await?.unwrap_or_default();
++        hybrid_olm_glue::responder::release_in_order(&mut events, at, later);
++        keys.extend(later_keys);
++        Ok(Some((events, keys)))
++    }
++}
++
++/// A hybrid first message that came to nothing, as undecryptable.
++#[cfg(feature = "x-hybrid-olm")]
++fn hybrid_failed(encrypted_event: Raw<AnyToDeviceEvent>) -> ProcessedToDeviceEvent {
++    let utd_info =
++        ToDeviceUnableToDecryptInfo { reason: ToDeviceUnableToDecryptReason::DecryptionFailure };
++    ProcessedToDeviceEvent::UnableToDecrypt { encrypted_event, utd_info }
++}
++
+ /// Data contained from a sync response and that needs to be processed by the
+ /// OlmMachine.
+ #[derive(Debug)]
+@@ -3543,6 +3735,10 @@ pub(crate) enum DecryptToDeviceError {
+ 
+     #[error("The event was sent from a dehydrated device")]
+     FromDehydratedDevice,
++
++    #[cfg(feature = "x-hybrid-olm")]
++    #[error("A hybrid first message, handled once the write accepting it committed")]
++    HybridHeld(Box<OlmDecryptionInfo>),
+ }
+ 
+ impl From<CryptoStoreError> for DecryptToDeviceError {
+@@ -3561,6 +3757,8 @@ impl From<DecryptToDeviceError> for OlmError {
+             DecryptToDeviceError::FromDehydratedDevice => {
+                 panic!("Expected an OlmError but found FromDehydratedDevice")
+             }
++            #[cfg(feature = "x-hybrid-olm")]
++            DecryptToDeviceError::HybridHeld(_) => panic!("Expected an OlmError, found HybridHeld"),
+         }
+     }
+ }
+diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
+index 0c1d232..028caf0 100644
+--- a/crates/matrix-sdk-crypto/src/olm/account.rs
++++ b/crates/matrix-sdk-crypto/src/olm/account.rs
+@@ -1157,7 +1157,7 @@ impl Account {
+             let own = (&*self.user_id, &*self.device_id);
+             let outbound = hybrid_olm_glue::create_outbound(&self.inner, own, peer, key_map)
+                 .map_err(|e| SessionCreationError::Hybrid(peer.0.into(), peer.1.into(), e))?;
+-            return Ok(Session::from_hybrid(outbound, our_device_keys));
++            return Ok(Session::from_hybrid(outbound.session, outbound.record, our_device_keys));
+         }
+         let pre_key_bundle = Self::find_pre_key_bundle(device, key_map)?;
+ 
+@@ -1255,6 +1255,15 @@ impl Account {
+ 
+         other.generate_one_time_keys(1);
+         let one_time_map = other.signed_one_time_keys();
++        // With `x-hybrid-olm`, also the other's last-resort ML-KEM prekey.
++        #[cfg(feature = "x-hybrid-olm")]
++        let one_time_map = {
++            let (store, user, device) = (other.hybrid_prekeys(), &other.user_id, &other.device_id);
++            let id = store.current_last_resort_id().unwrap();
++            let kem = store.signed_prekey(&other.inner, user.as_str(), device.as_str(), id);
++            let kem: OneTimeKeys = serde_json::from_value(kem.unwrap()).unwrap();
++            one_time_map.into_iter().take(1).chain(kem).collect()
++        };
+         let device = DeviceData::from_account(other);
+ 
+         let mut our_session =
+@@ -1269,6 +1278,20 @@ impl Account {
+             .deserialize()
+             .unwrap();
+ 
++        // The other accepts it into its next write, as a sync would.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let ToDeviceEncryptedEventContent::XOlmMlkem768V3(c) = &message {
++            let OlmMessage::PreKey(m) = &c.message else { panic!("Wrong Olm message type") };
++            let ours = DeviceData::from_account(self);
++            let initiator = [(ours.device_id(), ours.as_device_keys())];
++            let initiator =
++                hybrid_olm_glue::responder::initiator_device(&self.user_id, initiator).unwrap();
++            let own = (&*other.static_data.user_id, &*other.static_data.device_id);
++            let kem = c.kem.as_ref().unwrap();
++            let a = other.hybrid.accept(&other.inner, own, &initiator.unwrap(), m, kem).unwrap();
++            return (our_session, Session::from_hybrid(a.session, a.record, other.device_keys()));
++        }
++
+         #[cfg(feature = "experimental-algorithms")]
+         let content = if let ToDeviceEncryptedEventContent::OlmV2Curve25519AesSha2(c) = message {
+             c
+@@ -1391,10 +1414,9 @@ impl Account {
+             ToDeviceEncryptedEventContent::OlmV2Curve25519AesSha2(c) => {
+                 self.decrypt_olm_v2(store, &event.sender, c, decryption_settings).await
+             }
+-            // Not accepted yet: a later patch of the series adds the hybrid arm.
+             #[cfg(feature = "x-hybrid-olm")]
+-            ToDeviceEncryptedEventContent::XOlmMlkem768V3(_) => {
+-                Err(EventError::UnsupportedAlgorithm.into())
++            ToDeviceEncryptedEventContent::XOlmMlkem768V3(c) => {
++                Box::pin(self.decrypt_hybrid(store, &event.sender, c, decryption_settings)).await
+             }
+             ToDeviceEncryptedEventContent::Unknown(_) => {
+                 warn!(
+@@ -1449,7 +1471,8 @@ impl Account {
+                 if let Some(sessions) = existing_sessions {
+                     // Try to decrypt the message using each Session we share
+                     // with the given curve25519 sender key.
+-                    for session in sessions.lock().await.iter_mut() {
++                    let mut sessions = sessions.lock().await;
++                    for session in sessions.iter_mut().filter(|s| s.opens_classical()) {
+                         match session.decrypt(message).await {
+                             Ok(p) => {
+                                 // success!
+@@ -1478,7 +1501,8 @@ impl Account {
+             OlmMessage::PreKey(prekey_message) => {
+                 // First try to decrypt using an existing session.
+                 if let Some(sessions) = existing_sessions {
+-                    for session in sessions.lock().await.iter_mut() {
++                    let mut sessions = sessions.lock().await;
++                    for session in sessions.iter_mut().filter(|s| s.opens_classical()) {
+                         if prekey_message.session_id() != session.session_id() {
+                             // wrong session
+                             continue;
+@@ -1516,6 +1540,14 @@ impl Account {
+                     }
+                 }
+ 
++                // Nothing else changes the account while this sync's write
++                // accepts a hybrid first message: wait until it committed.
++                #[cfg(feature = "x-hybrid-olm")]
++                if self.hybrid.holds_accepts() {
++                    let session_id = prekey_message.session_id();
++                    let pending = pqolm::Error::SessionPendingInBatch { session_id };
++                    return Err(OlmError::Hybrid(pending));
++                }
+                 let device_keys = store.get_own_device().await?.as_device_keys().clone();
+                 let result =
+                     match self.create_inbound_session(sender_key, device_keys, prekey_message) {
+@@ -1960,16 +1992,29 @@ impl Account {
+     pub fn deep_clone(&self) -> Self {
+         // `vodozemac::Account` isn't really cloneable, but... Don't tell
+         // anyone.
+-        #[cfg_attr(not(feature = "x-hybrid-olm"), allow(unused_mut))]
+-        let mut clone = Self::from_pickle(self.pickle()).unwrap();
++        #[cfg(not(feature = "x-hybrid-olm"))]
++        return Self::from_pickle(self.pickle()).unwrap();
++        // A copy, not a write: it stores the same generation.
+         #[cfg(feature = "x-hybrid-olm")]
+-        clone.hybrid.copy_upkeep(&self.hybrid);
+-        clone
++        {
++            let inner = Box::new(InnerAccount::from_pickle(self.inner.pickle()));
++            let hybrid = self.hybrid.copy_beside(&inner).expect("A copy of the same prekeys");
++            Self { static_data: self.static_data.clone(), inner, hybrid, ..*self }
++        }
+     }
+ }
+ 
+ #[cfg(feature = "x-hybrid-olm")]
+ impl Account {
++    /// The account as the write prepared for the next save stores it (each
++    /// accepted first message applied), loaded from the same pickles: what
++    /// memory holds once that write committed.
++    pub(crate) fn hybrid_written(&self) -> Self {
++        let mut written = Self::from_pickle(self.pickle()).unwrap();
++        written.hybrid.copy_upkeep(&self.hybrid);
++        written
++    }
++
+     /// The ML-KEM prekeys of the hybrid Olm session set-up.
+     pub fn hybrid_prekeys(&self) -> &pqolm::PrekeyStore {
+         self.hybrid.store()
+@@ -2011,6 +2056,112 @@ impl Account {
+     pub(crate) fn hybrid_prepare_write(&mut self) -> Result<(), pqolm::Error> {
+         self.hybrid.prepare_write(&self.inner)
+     }
++
++    /// The id of the write prepared for the next save.
++    pub(crate) fn hybrid_write_id(&self) -> Option<pqolm::WriteId> {
++        self.hybrid.write_id()
++    }
++
++    /// The sessions of the first messages the next save accepts.
++    pub(crate) fn hybrid_accepted_sessions(
++        &self,
++    ) -> Vec<(vodozemac::olm::Session, pqolm::SessionRecord)> {
++        self.hybrid.accepted_sessions()
++    }
++
++    /// Decrypts a to-device event of the hybrid Olm session algorithm
++    /// (section 9 of the session set-up's specification): on a stored session
++    /// whose hybrid record names its sender, or, a first message, by
++    /// accepting it into this sync's write. A first message refused at any
++    /// step is [`OlmError::Hybrid`]: nothing is spent and nothing answered.
++    async fn decrypt_hybrid(
++        &mut self,
++        store: &Store,
++        sender: &UserId,
++        content: &pqolm::event::ToDeviceContent,
++        settings: &DecryptionSettings,
++    ) -> OlmResult<OlmDecryptionInfo> {
++        if content.recipient_key != self.static_data.identity_keys.curve25519 {
++            return Err(EventError::MissingCiphertext.into());
++        }
++        let (sender_key, message) = (content.sender_key, &content.message);
++        let message_hash = OlmMessageHash::new(sender_key, message);
++        let (mut existing, mut wedged) = (None, false);
++        if let Some(sessions) = store.get_sessions(&sender_key.to_base64()).await? {
++            for session in sessions.lock().await.iter_mut() {
++                let ours = session.hybrid_record().is_some_and(|r| r.peer_user_id == *sender);
++                let id = session.session_id();
++                if !ours || matches!(message, OlmMessage::PreKey(m) if m.session_id() != id) {
++                    continue;
++                }
++                match session.decrypt(message).await {
++                    Ok(p) => existing = Some((SessionType::Existing(session.clone()), p)),
++                    Err(_) => wedged = matches!(message, OlmMessage::PreKey(_)),
++                }
++                if existing.is_some() || wedged {
++                    break;
++                }
++            }
++        }
++        let (session, plaintext) = match (existing, message) {
++            (Some(found), _) => found,
++            (None, OlmMessage::PreKey(m)) if !wedged => {
++                self.hybrid_accept(store, sender, sender_key, m, content.kem.as_ref()).await?
++            }
++            _ if store.is_message_known(&message_hash).await? => {
++                return Err(OlmError::ReplayedMessage(sender.to_owned(), sender_key));
++            }
++            _ => return Err(OlmError::SessionWedged(sender.to_owned(), sender_key)),
++        };
++        let key = sender_key;
++        match self.parse_decrypted_to_device_event(store, sender, key, plaintext, settings).await {
++            Ok(result) => {
++                Ok(OlmDecryptionInfo { session, message_hash, inbound_group_session: None, result })
++            }
++            Err(e) => {
++                // A new session is stored with the write that accepted it.
++                if let SessionType::Existing(s) = session {
++                    store.save_sessions(&[s]).await?;
++                }
++                Err(e)
++            }
++        }
++    }
++
++    /// Steps 9.1 to 9.11 of a first message: the sender's one device with
++    /// that key (`OlmError::HybridUnknownDevice` if the store has none yet),
++    /// then `pqolm`, folded into this sync's write.
++    async fn hybrid_accept(
++        &mut self,
++        store: &Store,
++        sender: &UserId,
++        sender_key: Curve25519PublicKey,
++        message: &PreKeyMessage,
++        kem: Option<&pqolm::event::KemFields>,
++    ) -> OlmResult<(SessionType, String)> {
++        let refused = |error| {
++            warn!(%error, "Refused a hybrid first message");
++            OlmError::Hybrid(error)
++        };
++        let kem = kem.ok_or(pqolm::Error::MissingKem).map_err(refused)?;
++        let devices = store.get_user_devices(sender).await?;
++        let matching: Vec<_> =
++            devices.devices().filter(|d| d.curve25519_key() == Some(sender_key)).collect();
++        let matching = matching.iter().map(|d| (d.device_id(), d.as_device_keys()));
++        let Some(initiator) =
++            hybrid_olm_glue::responder::initiator_device(sender, matching).map_err(refused)?
++        else {
++            return Err(OlmError::HybridUnknownDevice(sender.to_owned()));
++        };
++        let own = (&*self.static_data.user_id, &*self.static_data.device_id);
++        let accepted = match self.hybrid.accept(&self.inner, own, &initiator, message, kem) {
++            Err(e @ pqolm::Error::SessionPendingInBatch { .. }) => return Err(OlmError::Hybrid(e)),
++            accepted => accepted.map_err(refused)?,
++        };
++        let keys = store.get_own_device().await?.as_device_keys().clone();
++        let session = Session::from_hybrid(accepted.session, accepted.record, keys);
++        Ok((SessionType::New(session), String::from_utf8_lossy(&accepted.plaintext).into_owned()))
++    }
+ }
+ 
+ impl PartialEq for Account {
+diff --git a/crates/matrix-sdk-crypto/src/olm/session.rs b/crates/matrix-sdk-crypto/src/olm/session.rs
+index 38b38a0..8fe0ebb 100644
+--- a/crates/matrix-sdk-crypto/src/olm/session.rs
++++ b/crates/matrix-sdk-crypto/src/olm/session.rs
+@@ -118,22 +118,67 @@ impl Session {
+         self.hybrid_record.as_ref()
+     }
+ 
+-    /// The session the hybrid set-up's initiator made, created now.
++    /// A session the hybrid set-up made (either side), created now.
+     #[cfg(feature = "x-hybrid-olm")]
+-    pub(crate) fn from_hybrid(outbound: pqolm::Outbound, our_device_keys: DeviceKeys) -> Self {
++    pub(crate) fn from_hybrid(
++        session: vodozemac::olm::Session,
++        record: pqolm::SessionRecord,
++        our_device_keys: DeviceKeys,
++    ) -> Self {
+         let now = SecondsSinceUnixEpoch::now();
+         Session {
+-            session_id: outbound.session.session_id().into(),
+-            inner: Arc::new(Mutex::new(outbound.session)),
+-            sender_key: outbound.record.peer_curve25519,
++            session_id: session.session_id().into(),
++            inner: Arc::new(Mutex::new(session)),
++            sender_key: record.peer_curve25519,
+             our_device_keys,
+-            created_using_fallback_key: outbound.record.one_time_fallback,
++            created_using_fallback_key: record.one_time_fallback,
+             creation_time: now,
+             last_use_time: now,
+-            hybrid_record: Some(outbound.record),
++            hybrid_record: Some(record),
++        }
++    }
++
++    /// Refuses a session whose hybrid record does not match it (another
++    /// peer, or not an Olm v2 session), which could not be loaded again.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) async fn hybrid_check_record(&self) -> Result<(), SessionUnpickleError> {
++        match &self.hybrid_record {
++            Some(r) if r.peer_curve25519 != self.sender_key => {
++                Err(SessionUnpickleError::HybridRecordMismatch)
++            }
++            Some(_) if self.session_config().await.version() != 2 => {
++                Err(SessionUnpickleError::HybridRecordMismatch)
++            }
++            _ => Ok(()),
++        }
++    }
++
++    /// [`Session::from_pickle`], for a store loading a sender key's sessions:
++    /// one whose hybrid record is not its own is skipped (`None`) with a
++    /// warning, failing closed alone rather than failing the others.
++    pub fn from_stored(
++        our_device_keys: DeviceKeys,
++        pickle: PickledSession,
++    ) -> Result<Option<Self>, SessionUnpickleError> {
++        match Self::from_pickle(our_device_keys, pickle) {
++            #[cfg(feature = "x-hybrid-olm")]
++            Err(SessionUnpickleError::HybridRecordMismatch) => {
++                tracing::warn!("Skipped a stored session whose hybrid record is not its own");
++                Ok(None)
++            }
++            session => session.map(Some),
+         }
+     }
+ 
++    /// Whether this session may open a classical Olm message: only a session
++    /// without a hybrid record.
++    pub(crate) fn opens_classical(&self) -> bool {
++        #[cfg(feature = "x-hybrid-olm")]
++        return self.hybrid_record.is_none();
++        #[cfg(not(feature = "x-hybrid-olm"))]
++        true
++    }
++
+     /// Get the [`EventEncryptionAlgorithm`] of this [`Session`].
+     #[allow(clippy::unused_async)] // The experimental-algorithms feature uses async code.
+     pub async fn algorithm(&self) -> EventEncryptionAlgorithm {
+diff --git a/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs b/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs
+index 50b6eb8..96d9fa8 100644
+--- a/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs
++++ b/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs
+@@ -94,6 +94,13 @@ impl CryptoStoreWrapper {
+         }
+     }
+ 
++    /// Forgets the cached sessions (after a write that did not land: the
++    /// cache may hold sessions that are not stored).
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) async fn hybrid_forget_sessions(&self) {
++        self.sessions.clear().await
++    }
++
+     /// Save the set of changes to the store.
+     ///
+     /// Also responsible for sending updates to the broadcast streams such as
+@@ -103,6 +110,11 @@ impl CryptoStoreWrapper {
+     ///
+     /// - `changes` - The set of changes that should be stored.
+     pub async fn save_changes(&self, changes: Changes) -> store::Result<()> {
++        // A session whose hybrid record does not match it could not be loaded.
++        #[cfg(feature = "x-hybrid-olm")]
++        for session in &changes.sessions {
++            session.hybrid_check_record().await.map_err(CryptoStoreError::backend)?;
++        }
+         let room_key_updates: Vec<_> =
+             changes.inbound_group_sessions.iter().map(RoomKeyInfo::from).collect();
+ 
+diff --git a/crates/matrix-sdk-crypto/src/store/integration_tests.rs b/crates/matrix-sdk-crypto/src/store/integration_tests.rs
+index 9935f2d..0b5ac4d 100644
+--- a/crates/matrix-sdk-crypto/src/store/integration_tests.rs
++++ b/crates/matrix-sdk-crypto/src/store/integration_tests.rs
+@@ -203,6 +203,9 @@ macro_rules! cryptostore_integration_tests {
+                     .save_pending_changes(PendingChanges { account: Some(account.deep_clone()) })
+                     .await
+                     .expect("Can't save account");
++                // A write must find the generation it was prepared from.
++                #[cfg(feature = "x-hybrid-olm")]
++                { account = store.load_account().await.unwrap().unwrap(); }
+ 
+                 account.mark_as_shared();
+                 account.update_uploaded_key_count(50);
+diff --git a/crates/matrix-sdk-crypto/src/store/memorystore.rs b/crates/matrix-sdk-crypto/src/store/memorystore.rs
+index 340cbe7..d8fa9c4 100644
+--- a/crates/matrix-sdk-crypto/src/store/memorystore.rs
++++ b/crates/matrix-sdk-crypto/src/store/memorystore.rs
+@@ -12,6 +12,7 @@
+ // See the License for the specific language governing permissions and
+ // limitations under the License.
+ 
++#[cfg_attr(feature = "x-hybrid-olm", allow(unused_imports))]
+ use std::{
+     collections::{BTreeMap, HashMap, HashSet},
+     convert::Infallible,
+@@ -119,6 +120,20 @@ pub struct MemoryStore {
+ }
+ 
+ impl MemoryStore {
++    /// Writes the account if the stored one is at the generation it was
++    /// prepared from (the caller holds the save lock).
++    #[cfg(feature = "x-hybrid-olm")]
++    fn hybrid_save_account(&self, account: &Account) -> Result<()> {
++        let pickle = account.pickle();
++        let stored = self.account.read().as_deref().map(serde_json::from_str).transpose()?;
++        let (stored, written) = (stored.as_ref(), pickle.hybrid_prekeys.as_ref());
++        hybrid_olm_glue::responder::check_generation(stored, written)
++            .map_err(crate::CryptoStoreError::backend)?;
++        *self.static_account.write() = Some(account.static_data().clone());
++        *self.account.write() = Some(serde_json::to_string(&pickle)?);
++        Ok(())
++    }
++
+     /// Create a new empty `MemoryStore`.
+     pub fn new() -> Self {
+         Self::default()
+@@ -190,12 +205,18 @@ impl MemoryStore {
+     }
+ }
+ 
+-type Result<T> = std::result::Result<T, Infallible>;
++// With the hybrid set-up a write of the account can be refused (another
++// writer moved the stored generation).
++#[cfg(not(feature = "x-hybrid-olm"))]
++type MemoryStoreError = Infallible;
++#[cfg(feature = "x-hybrid-olm")]
++type MemoryStoreError = crate::CryptoStoreError;
++type Result<T> = std::result::Result<T, MemoryStoreError>;
+ 
+ #[cfg_attr(target_family = "wasm", async_trait(?Send))]
+ #[cfg_attr(not(target_family = "wasm"), async_trait)]
+ impl CryptoStore for MemoryStore {
+-    type Error = Infallible;
++    type Error = MemoryStoreError;
+ 
+     async fn close(&self) -> Result<()> {
+         Ok(())
+@@ -238,6 +259,10 @@ impl CryptoStore for MemoryStore {
+ 
+     async fn save_pending_changes(&self, changes: PendingChanges) -> Result<()> {
+         let _guard = self.save_changes_lock.lock().await;
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some(account) = &changes.account {
++            return self.hybrid_save_account(account);
++        }
+ 
+         let pickled_account = if let Some(account) = changes.account {
+             *self.static_account.write() = Some(account.static_data().clone());
+@@ -256,6 +281,11 @@ impl CryptoStore for MemoryStore {
+ 
+     async fn save_changes(&self, changes: Changes) -> Result<()> {
+         let _guard = self.save_changes_lock.lock().await;
++        // Checked before anything else is written.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some(account) = &changes.account {
++            self.hybrid_save_account(account)?;
++        }
+ 
+         let mut pickled_session: Vec<(String, PickledSession)> = Vec::new();
+         for session in changes.sessions {
+@@ -433,9 +463,9 @@ impl CryptoStore for MemoryStore {
+             for serialized_pickle in pickles.values() {
+                 let pickle: PickledSession = serde_json::from_str(serialized_pickle.as_str())
+                     .expect("Pickle pickle deserialization should work");
+-                let session = Session::from_pickle(device_keys.clone(), pickle)
++                let session = Session::from_stored(device_keys.clone(), pickle)
+                     .expect("Expect from pickle to always work");
+-                sessions.push(session);
++                sessions.extend(session);
+             }
+             Ok(Some(sessions))
+         } else {
+diff --git a/crates/matrix-sdk-crypto/src/store/mod.rs b/crates/matrix-sdk-crypto/src/store/mod.rs
+index 8f39824..7d15299 100644
+--- a/crates/matrix-sdk-crypto/src/store/mod.rs
++++ b/crates/matrix-sdk-crypto/src/store/mod.rs
+@@ -433,6 +433,13 @@ pub struct StoreTransaction {
+     changes: PendingChanges,
+     // TODO hold onto the cross-process crypto store lock + cache.
+     cache: OwnedRwLockWriteGuard<StoreCache>,
++    /// To-device events to handle once this transaction's write committed,
++    /// each with the number of events released before it (`hybrid_at`, when
++    /// it was held): where it is released.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) hybrid_held: Vec<(usize, crate::machine::HybridHeld)>,
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) hybrid_at: usize,
+ }
+ 
+ impl StoreTransaction {
+@@ -440,7 +447,15 @@ impl StoreTransaction {
+     async fn new(store: Store) -> Self {
+         let cache = store.inner.cache.clone();
+ 
+-        Self { store, changes: PendingChanges::default(), cache: cache.clone().write_owned().await }
++        Self {
++            store,
++            changes: PendingChanges::default(),
++            cache: cache.clone().write_owned().await,
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_held: Vec::new(),
++            #[cfg(feature = "x-hybrid-olm")]
++            hybrid_at: usize::MAX,
++        }
+     }
+ 
+     pub(crate) fn cache(&self) -> &StoreCache {
+@@ -483,7 +498,10 @@ impl StoreTransaction {
+         }
+ 
+         // Save changes in the database.
++        #[cfg(not(feature = "x-hybrid-olm"))]
+         let account = self.changes.account.as_ref().map(|acc| acc.deep_clone());
++        #[cfg(feature = "x-hybrid-olm")]
++        let account = self.changes.account.as_ref().map(Account::hybrid_written);
+ 
+         self.store.save_pending_changes(self.changes).await?;
+ 
+@@ -494,6 +512,34 @@ impl StoreTransaction {
+ 
+         Ok(())
+     }
++
++    /// Commits the account and `changes` in one store transaction, with the
++    /// sessions of the first messages the account's write accepted, under the
++    /// stores' generation check. On failure nothing is written and the cache
++    /// has no account: the next use loads the stored one.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) async fn commit_with(mut self, mut changes: Changes) -> Result<()> {
++        let Some(mut account) = self.changes.account.take() else {
++            return self.store.save_changes(changes).await;
++        };
++        account.hybrid_prepare_write().map_err(|e| CryptoStoreError::Backend(Box::new(e)))?;
++        let accepted = account.hybrid_accepted_sessions();
++        let keys = match accepted.is_empty() {
++            true => None,
++            false => Some(self.store.get_own_device().await?.as_device_keys().clone()),
++        };
++        for (session, record) in accepted {
++            let session = Session::from_hybrid(session, record, keys.clone().unwrap());
++            if !changes.sessions.iter().any(|s| s.session_id() == session.session_id()) {
++                changes.sessions.push(session);
++            }
++        }
++        let cached = account.hybrid_written();
++        changes.account = Some(account);
++        self.store.save_changes(changes).await?;
++        *self.cache.account.lock().await = Some(cached);
++        Ok(())
++    }
+ }
+ 
+ #[derive(Debug)]
+diff --git a/crates/matrix-sdk-crypto/src/store/types.rs b/crates/matrix-sdk-crypto/src/store/types.rs
+index 7b9e4af..b689f76 100644
+--- a/crates/matrix-sdk-crypto/src/store/types.rs
++++ b/crates/matrix-sdk-crypto/src/store/types.rs
+@@ -104,6 +104,11 @@ pub struct Changes {
+     /// Updates to the list of rooms where we have recently accepted invites
+     /// (and should now accept a key bundle, if one arrives soon).
+     pub rooms_pending_key_bundle: HashMap<OwnedRoomId, Option<RoomPendingKeyBundleDetails>>,
++
++    /// The account, written in the same store transaction as the rest, if the
++    /// stored hybrid prekeys' generation is the one it was prepared from.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub account: Option<Account>,
+ }
+ 
+ /// A secret that was received via an `m.secret.send` or
+@@ -169,6 +174,10 @@ pub struct TrackedUser {
+ impl Changes {
+     /// Are there any changes stored or is this an empty `Changes` struct?
+     pub fn is_empty(&self) -> bool {
++        #[cfg(feature = "x-hybrid-olm")]
++        if self.account.is_some() {
++            return false;
++        }
+         self.private_identity.is_none()
+             && self.backup_version.is_none()
+             && self.backup_decryption_key.is_none()
+diff --git a/crates/matrix-sdk-indexeddb/src/crypto_store/mod.rs b/crates/matrix-sdk-indexeddb/src/crypto_store/mod.rs
+index 039205d..cb1f421 100644
+--- a/crates/matrix-sdk-indexeddb/src/crypto_store/mod.rs
++++ b/crates/matrix-sdk-indexeddb/src/crypto_store/mod.rs
+@@ -564,6 +564,22 @@ impl IndexeddbCryptoStore {
+         Ok(self.serializer.deserialize_value_from_bytes(&idb_object.request)?)
+     }
+ 
++    /// The compare-and-swap of a write of the account, in the transaction
++    /// that writes it (see `hybrid_olm_glue::responder::check_generation`).
++    #[cfg(feature = "x-hybrid-olm")]
++    async fn hybrid_check_generation(
++        &self,
++        tx: &Transaction<'_>,
++        pickle: &matrix_sdk_crypto::olm::PickledAccount,
++    ) -> Result<()> {
++        use matrix_sdk_crypto::hybrid_olm_glue::responder::{StoredGeneration, check_generation};
++        let stored = tx.object_store(keys::CORE)?.get(&JsValue::from_str(keys::ACCOUNT)).await?;
++        let stored: Option<StoredGeneration> =
++            stored.map(|v| self.serializer.deserialize_value(v)).transpose()?;
++        check_generation(stored.as_ref(), pickle.hybrid_prekeys.as_ref())
++            .map_err(|e| CryptoStoreError::backend(e).into())
++    }
++
+     /// Process all the changes and do all encryption/serialization before the
+     /// actual transaction.
+     ///
+@@ -855,6 +871,8 @@ impl_crypto_store! {
+         };
+ 
+         if let Some(a) = &account_pickle {
++            #[cfg(feature = "x-hybrid-olm")]
++            self.hybrid_check_generation(&tx, a).await?;
+             tx.object_store(keys::CORE)?
+                 .put(&self.serializer.serialize_value(&a)?)
+                 .with_key(JsValue::from_str(keys::ACCOUNT))
+@@ -873,7 +891,20 @@ impl_crypto_store! {
+         // TODO: #2000 should make this lock go away, or change its shape.
+         let _guard = self.save_changes_lock.lock().await;
+ 
+-        let indexeddb_changes = self.prepare_for_transaction(&changes).await?;
++        #[cfg_attr(not(feature = "x-hybrid-olm"), allow(unused_mut))]
++        let mut indexeddb_changes = self.prepare_for_transaction(&changes).await?;
++
++        #[cfg(feature = "x-hybrid-olm")]
++        let account_pickle = match &changes.account {
++            Some(account) => {
++                *self.static_account.write().unwrap() = Some(account.static_data().clone());
++                let pickle = account.pickle();
++                let value = self.serializer.serialize_value(&pickle)?;
++                indexeddb_changes.get(keys::CORE).put(JsValue::from_str(keys::ACCOUNT), value);
++                Some(pickle)
++            }
++            None => None,
++        };
+ 
+         let stores = indexeddb_changes.touched_stores();
+ 
+@@ -884,6 +915,12 @@ impl_crypto_store! {
+ 
+         let tx = self.inner.transaction(stores).readwrite_durable().build()?;
+ 
++        // Checked in the same transaction, before anything is written.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some(pickle) = &account_pickle {
++            self.hybrid_check_generation(&tx, pickle).await?;
++        }
++
+         indexeddb_changes.apply(&tx).await?;
+ 
+         tx.commit().await?;
+@@ -1065,11 +1102,12 @@ impl_crypto_store! {
+             .filter_map(Result::ok)
+             .filter_map(|f| {
+                 self.serializer.deserialize_value(f).ok().map(|p| {
+-                    Session::from_pickle(device_keys.clone(), p).map_err(|_| {
++                    Session::from_stored(device_keys.clone(), p).map_err(|_| {
+                         IndexeddbCryptoStoreError::CryptoStoreError(CryptoStoreError::AccountUnset)
+                     })
+                 })
+             })
++            .filter_map(Result::transpose)
+             .collect::<Result<Vec<Session>>>()?;
+ 
+         if sessions.is_empty() {
+diff --git a/crates/matrix-sdk-sqlite/src/crypto_store.rs b/crates/matrix-sdk-sqlite/src/crypto_store.rs
+index d47586a..9e12675 100644
+--- a/crates/matrix-sdk-sqlite/src/crypto_store.rs
++++ b/crates/matrix-sdk-sqlite/src/crypto_store.rs
+@@ -230,6 +230,22 @@ impl SqliteCryptoStore {
+         self.static_account.read().unwrap().clone()
+     }
+ 
++    /// The account write's generation check, inside its transaction.
++    #[cfg(feature = "x-hybrid-olm")]
++    fn hybrid_check_generation(
++        &self,
++        txn: &rusqlite::Transaction<'_>,
++        pickle: &matrix_sdk_crypto::olm::PickledAccount,
++    ) -> Result<()> {
++        let stored: Option<Vec<u8>> = txn
++            .query_row("SELECT value FROM kv WHERE key = 'account'", (), |row| row.get(0))
++            .optional()?;
++        let stored = stored.map(|value| self.deserialize_value(&value)).transpose()?;
++        let written = pickle.hybrid_prekeys.as_ref();
++        matrix_sdk_crypto::hybrid_olm_glue::responder::check_generation(stored.as_ref(), written)
++            .map_err(|e| Error::InvalidData { details: e.to_string() })
++    }
++
+     /// Acquire a connection for executing read operations.
+     #[instrument(skip_all)]
+     async fn read(&self) -> Result<SqliteAsyncConn> {
+@@ -1188,6 +1204,8 @@ impl CryptoStore for SqliteCryptoStore {
+             .await?
+             .with_immediate_transaction(move |txn| {
+                 if let Some(pickled_account) = pickled_account {
++                    #[cfg(feature = "x-hybrid-olm")]
++                    this.hybrid_check_generation(txn, &pickled_account)?;
+                     let serialized_account = this.serialize_value(&pickled_account)?;
+                     txn.set_kv("account", &serialized_account)?;
+                 }
+@@ -1235,10 +1253,23 @@ impl CryptoStore for SqliteCryptoStore {
+             outbound_session_changes.push((room_id, pickle));
+         }
+ 
++        #[cfg(feature = "x-hybrid-olm")]
++        let pickled_account = changes.account.as_ref().map(|account| {
++            *self.static_account.write().unwrap() = Some(account.static_data().clone());
++            account.pickle()
++        });
++
+         let this = self.clone();
+         self.write()
+             .await?
+             .with_immediate_transaction(move |txn| {
++                // Checked before anything else is written.
++                #[cfg(feature = "x-hybrid-olm")]
++                if let Some(pickled_account) = &pickled_account {
++                    this.hybrid_check_generation(txn, pickled_account)?;
++                    txn.set_kv("account", &this.serialize_value(pickled_account)?)?;
++                }
++
+                 if let Some(pickled_private_identity) = &pickled_private_identity {
+                     let serialized_private_identity =
+                         this.serialize_value(pickled_private_identity)?;
+@@ -1405,8 +1436,9 @@ impl CryptoStore for SqliteCryptoStore {
+             .into_iter()
+             .map(|bytes| {
+                 let pickle = self.deserialize_value(&bytes)?;
+-                Session::from_pickle(device_keys.clone(), pickle).map_err(|_| Error::AccountUnset)
++                Session::from_stored(device_keys.clone(), pickle).map_err(|_| Error::AccountUnset)
+             })
++            .filter_map(Result::transpose)
+             .collect::<Result<_>>()?;
+ 
+         if sessions.is_empty() { Ok(None) } else { Ok(Some(sessions)) }

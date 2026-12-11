@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: hand each hybrid pair's second claim out once
+
+The `x.mlkem768` claim of a hybrid pair is handed out once, and
+`get_missing_sessions` returns a pending one before anything else: a caller
+that calls it until `None` (as before a room key share) sends both claims of
+every pair before it shares. `outgoing_requests` still hands out what is
+left, once.
+---
+ crates/matrix-sdk-crypto/src/session_manager/sessions.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
+index 2a8f8e6..4953c15 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
+@@ -215,6 +215,12 @@ impl SessionManager {
+         let mut timed_out_devices_by_user: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
+         #[cfg(feature = "x-hybrid-olm")]
+         self.hybrid_fail(self.hybrid_claims.write().expire(ruma::time::Instant::now()));
++        // The second claims of the last call first: a caller that calls until
++        // `None` sends both claims of a pair before it shares a room key.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some((id, request)) = self.hybrid_claims.write().next_request() {
++            return Ok(Some((id, request)));
++        }
+ 
+         let unfailed_users = users.filter(|u| !self.failures.contains(u.server_name()));
+ 
+@@ -374,7 +380,7 @@ impl SessionManager {
+     /// The hybrid set-up's second claims still waited for.
+     #[cfg(feature = "x-hybrid-olm")]
+     pub(crate) fn hybrid_outgoing_requests(&self) -> Vec<OutgoingRequest> {
+-        let requests = self.hybrid_claims.read().outgoing_requests().into_iter();
++        let requests = self.hybrid_claims.write().outgoing_requests().into_iter();
+         let request = |(request_id, r): (_, KeysClaimRequest)| OutgoingRequest {
+             request_id,
+             request: Arc::new(r.into()),

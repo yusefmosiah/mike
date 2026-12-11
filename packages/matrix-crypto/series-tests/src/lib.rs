@@ -10,9 +10,13 @@ mod classical;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod dehydration;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
+mod faulty_store;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
 mod initiator;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod prekeys;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
+mod responder;
 #[cfg(test)]
 mod room;
 #[cfg(all(test, feature = "x-hybrid-olm"))]

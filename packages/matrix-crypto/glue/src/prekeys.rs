@@ -33,8 +33,8 @@ struct Upkeep {
 /// its upkeep could not do.
 #[derive(Debug)]
 pub struct Prekeys {
-    store: PrekeyStore,
-    write: Option<PreparedBatch>,
+    pub(crate) store: PrekeyStore,
+    pub(crate) write: Option<PreparedBatch>,
     upkeep: Upkeep,
 }
 
@@ -102,6 +102,18 @@ impl Prekeys {
     /// saved since.
     pub fn adopted(&self) -> bool {
         self.upkeep.adopted
+    }
+
+    /// A copy in memory beside `account`, a copy of this value's account:
+    /// not a write ([`PrekeyStore::copy_beside`]); the copy stores the same
+    /// generation and its own write. A write this value prepared is not
+    /// copied: a copy never carries another's accepted first messages.
+    pub fn copy_beside(&self, account: &Account) -> Result<Self, Error> {
+        Ok(Self {
+            store: self.store.copy_beside(account)?,
+            write: None,
+            upkeep: self.upkeep.clone(),
+        })
     }
 
     /// Takes over what `other`'s upkeep could not do: for a copy of an
@@ -193,10 +205,19 @@ impl Prekeys {
     }
 
     /// Prepares the write of `account` and the prekeys for the next save;
-    /// every pickle comes from it until either changes.
+    /// every pickle comes from it until either changes. A write that still
+    /// matches memory is kept, with the first messages it accepted; one that
+    /// accepted any and no longer matches is refused ([`Error::Stale`]):
+    /// nothing may be written for it.
     pub fn prepare_write(&mut self, account: &Account) -> Result<(), Error> {
-        self.write = Some(PreparedBatch::new(account, &self.store)?);
-        Ok(())
+        match &self.write {
+            Some(write) if write.is_current(account, &self.store) => Ok(()),
+            Some(write) if !write.entries().is_empty() => Err(Error::Stale),
+            _ => {
+                self.write = Some(PreparedBatch::new(account, &self.store)?);
+                Ok(())
+            }
+        }
     }
 
     /// The pickles of the write prepared for the next save, or of one

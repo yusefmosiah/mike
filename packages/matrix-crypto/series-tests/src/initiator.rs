@@ -372,11 +372,52 @@ async fn test_a_hybrid_device_gets_a_claim_of_each_kind() {
     let alice = Initiator::new(&peer).await;
     assert!(peer.data().supports_olm());
     let (_, second) = alice.claims().await;
-    // The second claim is handed out until it is answered.
-    assert_eq!(alice.second_claims().await[0].0, second);
+    // The second claim is handed out once, answered or not.
+    assert!(alice.second_claims().await.is_empty());
     let (_, kem) = one_time(&peer);
     alice.answer(&second, &answer(&[kem])).await;
     assert!(alice.second_claims().await.is_empty());
+}
+
+/// README item 21: a caller that calls `get_missing_sessions` until it
+/// returns nothing gets the second claim from the second call, and so has
+/// the session before it shares a room key: the key goes to the new device
+/// at once, and no `m.no_olm` notice does.
+#[async_test]
+async fn test_calling_get_missing_sessions_until_none_claims_both_before_a_share() {
+    let peer = Peer::new().await;
+    let alice = Initiator::new(&peer).await;
+    let (user, device) = bob();
+    let (curve, kem) = one_time(&peer);
+    let (first, request) = alice.first_claim().await.expect("the first claim");
+    assert_eq!(
+        request.one_time_keys[user][device],
+        OneTimeKeyAlgorithm::SignedCurve25519
+    );
+    alice.answer(&first, &answer(&[curve])).await;
+    let (second, request) = alice.first_claim().await.expect("the second claim, next");
+    assert_eq!(request.one_time_keys[user][device].as_str(), KEM);
+    alice.answer(&second, &answer(&[kem])).await;
+    assert!(alice.first_claim().await.is_none());
+    assert!(alice.second_claims().await.is_empty(), "handed out once");
+    assert_eq!(alice.sessions(&peer).await.len(), 1);
+
+    let room = ruma::room_id!("!room:localhost");
+    let settings = matrix_sdk_crypto::EncryptionSettings::default();
+    let requests = alice
+        .machine
+        .share_room_key(room, iter::once(user), settings)
+        .await
+        .unwrap();
+    let to_bob = |event_type: &str| {
+        let sent = requests
+            .iter()
+            .filter(|r| r.event_type.to_string() == event_type);
+        sent.filter(|r| r.messages.get(user).is_some_and(|d| !d.is_empty()))
+            .count()
+    };
+    assert_eq!(to_bob("m.room.encrypted"), 1);
+    assert_eq!(to_bob("m.room_key.withheld"), 0);
 }
 
 #[async_test]
@@ -666,8 +707,9 @@ async fn test_a_device_waiting_for_its_second_answer_is_not_claimed_again() {
     let (first, second) = alice.claims().await;
     alice.answer(&first, &answer(&[one_time(&peer).0])).await;
     assert!(alice.first_claim().await.is_none());
-    // The pair survives that call, and its second claim is still handed out.
-    assert_eq!(alice.second_claims().await[0].0, second);
+    // The pair survives that call; its second claim, handed out once, is
+    // not handed out again but still pairs.
+    assert!(alice.second_claims().await.is_empty());
     alice.answer(&second, &answer(&[one_time(&peer).1])).await;
     assert_eq!(alice.sessions(&peer).await.len(), 1);
 }
