@@ -333,6 +333,11 @@ decisions_for_the_owner:
     why: "The binding design (docs/reports/mission-21-s3-bindings-design-2026-12-11.md) read matrix-js-sdk 45.3 against our crypto build: it ignores the hybrid room setting so nothing sends, hardcodes the stock algorithm name, claims keys once per share, and advances the sync position before crypto processing. And the mobile web view must not run the WASM crypto (D-MOBILE-STORE), so client logic must sit on an interface a native plugin can also implement."
     options: "Thin client of our own (about 2,250 lines of TypeScript, estimated) over a crypto interface; fork and patch matrix-js-sdk"
     default: "Thin client of our own. One owner tab holds the crypto store at a time, with hand-over; other tabs say the chat is open elsewhere. The built WASM is checked in with a reproducibility check, so the frontend image needs no Rust toolchain."
+  - id: D-EMAIL-SENDER
+    question: "Which outbound email sender, if any, does this app use for the notice that accompanies a chat identity reset?"
+    why: "The reset (D-IDENTITY-RESET default: allowed) refuses to proceed unless an email notice to the account's address is accepted. The repository has no outbound email of its own today, so every reset is refused (fails closed). Configuring a provider means an external account and possibly spend, which need the owner's word."
+    options: "Choose and configure a provider (an unused mail library is already a backend dependency); keep resets unavailable (people who lose every device start a new account); drop the email requirement (not recommended: it is the only signal to the person)"
+    default: "No sender is configured and none is signed up for: resets stay unavailable until the owner chooses. Nothing else in the mission depends on it."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
