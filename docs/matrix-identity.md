@@ -52,8 +52,8 @@ no-store`.
 |---|---|---|
 | `POST /matrix/session` | 10 a minute (`RATE_LIMIT_MATRIX_SESSION_MAX`) | a confirmed email |
 | `GET /matrix/devices` | 30 a minute | |
-| `DELETE /matrix/devices/:deviceId`, `POST /matrix/devices/remove-all` | 20 an hour, together | a sign-in in the last five minutes |
-| `POST /matrix/identity-reset` | 10 an hour, and 3 resets in any rolling 24 hours (the times are kept on the row, in database time, so the limit holds across processes and restarts) | a sign-in in the last five minutes, a confirmed email |
+| `DELETE /matrix/devices/:deviceId`, `POST /matrix/devices/remove-all` | 20 an hour, together | a sign-in in the last five minutes; no credential change in the last 24 hours |
+| `POST /matrix/identity-reset` | 10 an hour, and 3 resets in any rolling 24 hours (the times are kept on the row, in database time, so the limit holds across processes and restarts) | a sign-in in the last five minutes; no credential change in the last 24 hours; a confirmed email |
 | `POST /matrix/identity-reset/finish` | 30 an hour | |
 | `POST /matrix/contacts/resolve` | 30 a minute | a confirmed email |
 
@@ -100,11 +100,12 @@ hour later fails; that old session after enrolling and verifying a new TOTP
 factor fails; an MFA user passes only after password and TOTP, and fails an
 hour later; a session from a password-recovery link fails.
 
-**What it cannot stop is someone who can sign in afresh.** With the default
-GoTrue settings, a stolen session can change the account's password (no
-current password is asked), then sign in with the new password, and, if MFA
-is enrolled, with a TOTP factor it enrolled itself. Two GoTrue settings
-bear on this:
+**On its own it cannot stop someone who can sign in afresh.** With the
+default GoTrue settings, a stolen session can change the account's password
+(no current password is asked), then sign in with the new password, and, if
+MFA is enrolled, with a TOTP factor it enrolled itself. The cooling-off
+period below makes that attacker wait a day. Two GoTrue settings bear on it
+as well:
 
 - `GOTRUE_SECURITY_UPDATE_PASSWORD_REQUIRE_CURRENT_PASSWORD=true` asks for
   the current password on a password change. It closes this path for
@@ -121,9 +122,77 @@ bear on this:
 
 Neither is set in `docker-compose.yml` or the staging override today.
 Installs that switch the bridge on should set the first once the password
-form sends the current password; until then, the fresh-sign-in step defends
-against a copied or left-behind session, not against an attacker who changes
-the password with it.
+form sends the current password.
+
+### Cooling-off after a credential change
+
+Removing devices and resetting an identity are also refused for a period
+after the person's password or sign-in methods change: 24 hours by default,
+`MATRIX_CREDENTIAL_CHANGE_COOLDOWN_HOURS` (1 to 720). The route answers
+`403 recent_credential_change`, "For your safety, this is unavailable for a
+while after your password or sign-in methods change." Both stolen-session
+paths above end in a change of this kind, so the attacker gains nothing at
+once, and the person has a day to notice the change (GoTrue's own emails, or
+the account's sign-in methods) and act.
+
+The time is read from GoTrue's own records through one database function,
+`public.auth_latest_credential_change(user id)`. It is `security definer`
+with `search_path = ''`, executable by the service role only (not `anon` or
+`authenticated`), and returns one timestamp and nothing else, the way the
+backend already reads `auth.users` (`sync_user_password_set`). No role is
+given read access to the auth tables. It takes the latest of:
+
+| Source on GoTrue v2.189.0 | What it records |
+|---|---|
+| `auth.audit_log_entries`, action `user_updated_password`, actor the person | a password change, including the one that completes a password recovery |
+| the same, `user_modified`, actor the person | an email (or phone) change requested or confirmed, or a password change; the app calls GoTrue's user update for nothing else |
+| the same, `factor_unenrolled`, `factor_deleted` | an MFA factor removed |
+| the same, `identity_unlinked` | a sign-in method unlinked |
+| the same, `passkey_created`, `passkey_updated`, `passkey_deleted` | a passkey added, renamed or removed |
+| the same, `user_modified` or `factor_updated` with the person as `traits.user_id` | an administrator changed the person or one of their factors |
+| `auth.mfa_factors.created_at` | an MFA factor added (enrolled, verified or not) |
+| `auth.identities.created_at`, more than a minute after the account was created | a sign-in method linked after sign-up |
+
+Not counted:
+
+- a password-recovery **request** (`user_recovery_requested`): anyone can
+  make one for any address, so counting it would let a stranger lock a
+  person out of these routes. The password change that completes a recovery
+  does count;
+- signing in with a recovery link, and each MFA verification at sign-in
+  (`verification_attempted`): neither changes a credential.
+
+If the time cannot be read, the route fails closed with the generic `500`.
+The check runs before anything else touches the homeserver.
+
+It depends on GoTrue writing its audit log to Postgres, which it does unless
+`GOTRUE_AUDIT_LOG_DISABLE_POSTGRES` is set; `docker-compose.yml` does not set
+it, and an install that does loses the password, email and unlink sources
+(factor and identity creation still count). The audit table has no index on
+the person, so each check scans it; on a large install, add an expression
+index on `(payload ->> 'actor_id')` or prune the log.
+
+The stack suite (`credentialCooldown.stack.test.ts`) shows, against the real
+GoTrue: a stolen session that changes the password and signs in again passes
+the fresh-sign-in rule and is refused here; so is one that enrols its own
+TOTP factor, changes the password, signs in and verifies (and the new factor
+alone still holds it once the password change is a day old); a person whose
+credentials have not changed is let through at once; both are allowed again
+after the period; an administrator's password change and a removed factor
+count, an MFA sign-in and a recovery request do not; and only the service
+role may call the function.
+
+What remains:
+
+- **A session stolen and held longer than the period.** An attacker who
+  changes the password, waits a day without the person noticing, and then
+  signs in afresh passes both checks. The change emails GoTrue sends are the
+  person's warning.
+- **A method this version of GoTrue adds later** and records under another
+  audit action. Recheck the list on every GoTrue upgrade.
+- **Only these chat routes are protected.** The app's own account routes
+  (changing the email or password, enrolling MFA, deleting the account) have
+  no recency or cooling-off check of their own; that is outside this bridge.
 
 `POST /matrix/session` also has these rules:
 
@@ -151,8 +220,9 @@ the password with it.
 The other routes answer `404 chat_identity_unavailable` while the bridge is
 off, `404 chat_account_not_found` when the caller has no active chat account
 yet (they never create one), `409 chat_identity_blocked` and `403
-chat_account_closed` as above, `403 recent_sign_in_required`, `429`, and the
-generic `500` for a homeserver or database failure. The identity reset's own
+chat_account_closed` as above, `403 recent_sign_in_required`, `403
+recent_credential_change` (removing devices and identity reset, see
+"Cooling-off after a credential change"), `429`, and the generic `500` for a homeserver or database failure. The identity reset's own
 answers are under "Identity reset".
 
 ## Switching it on
@@ -171,8 +241,9 @@ still open.
 > - **The app's "log out everywhere" does not remove chat devices**: the
 >   client must call `POST /matrix/devices/remove-all` itself.
 > - **No client** uses these routes yet.
-> - The fresh-sign-in step does not stop a stolen session that changes the
->   password (see "Fresh sign-in"); the GoTrue setting that would needs the
+> - A stolen session that changes the password is held off by the
+>   cooling-off period only, a day by default (see "Cooling-off after a
+>   credential change"); the GoTrue setting that would stop it needs the
 >   app's password form to send the current password.
 
 > **Identity reset is refused until an email sender is wired.** Each reset
@@ -203,6 +274,7 @@ homeserver URL ever reach a browser, and only in API responses.
 | `MATRIX_REAUTH_ENCRYPTION_SECRET` | while `allowed` | At least 32 characters, used only for this. Generate it with `openssl rand -hex 32`. Only the length is checked, so it must be random: a long guessable phrase passes the check and protects nothing. |
 | `MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL` | no | `true` allows a plain-http, non-loopback `MATRIX_HOMESERVER_URL` in production. Set it only for a private network. |
 | `MATRIX_HOMESERVER_TIMEOUT_MS` | no | The deadline for each homeserver request: 10,000 by default, clamped to 1,000–60,000. |
+| `MATRIX_CREDENTIAL_CHANGE_COOLDOWN_HOURS` | no | How long after a password or sign-in-method change removing devices and identity reset are refused: 24 by default, clamped to 1–720. |
 | `RATE_LIMIT_MATRIX_SESSION_MAX` | no | Sessions per account per minute. The default is 10. |
 
 If the bridge is switched on with a setting missing or invalid, the backend
@@ -661,6 +733,7 @@ Other limits:
 | `409 identity_reset_session_used` | The session was already completed and is not this account's reset on record. Start again. |
 | `409 chat_identity_busy` | Another reset for this account is being recorded at the same moment. |
 | `429 identity_reset_rate_limited` | Three resets in the last 24 hours. |
+| `403 recent_credential_change` | The account's password or sign-in methods changed in the last 24 hours (see "Cooling-off after a credential change"). Nothing was read or recorded. |
 | `403 recent_sign_in_required`, `403 mfa_verification_required`, `403 email_unconfirmed` | As for the other routes. |
 | `500 internal_error` | The homeserver failed, the deadline could not be queued, the audit row could not be written, the notice was not accepted, or the homeserver refused the stored password (logged as `ALERT stored re-authentication password was refused`, with the row id only). In each case the session is closed. |
 

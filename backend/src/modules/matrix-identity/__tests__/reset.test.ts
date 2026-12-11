@@ -57,6 +57,22 @@ const personRetry = (t: ReturnType<typeof testBridge>, session: string, row: Par
   t.hs.sessions.get(session)?.completedFor === userIdOf(row);
 
 describe("authorizeIdentityReset", () => {
+  it("is refused for 24 hours after a password or sign-in-method change, and fails closed when that cannot be read", async () => {
+    const { t, alice, sent, reset } = await setup();
+    const before = t.hs.calls.length;
+    t.credentialsChanged(new Date(t.now().getTime() - 60_000));
+    expect(await reset()).toMatchObject({ ok: false, kind: "forbidden", code: "recent_credential_change" });
+    t.credentialsChanged("fails");
+    expect(await reset()).toMatchObject({ ok: false, kind: "error" });
+    // Nothing touched: no stage read or completed, no sink, no notice, no slot, no audit.
+    expect(t.hs.calls.slice(before)).toEqual([]);
+    expect(sent).toEqual([]);
+    expect(t.audits).toEqual([]);
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_times).toEqual([]);
+    t.credentialsChanged(new Date(t.now().getTime() - 24 * 3_600_000 - 1));
+    expect(await reset()).toEqual({ ok: true, data: { status: "authorized" } });
+  });
+
   it("completes the password stage of the caller's session for the caller's own account", async () => {
     const { t, alice, sent, reset } = await setup();
     expect(await reset()).toEqual({ ok: true, data: { status: "authorized" } });

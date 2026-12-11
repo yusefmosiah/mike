@@ -53,6 +53,7 @@ import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serv
 import {
   activeAccountOf,
   bridge,
+  credentialCooldown,
   homeserverFailure,
   UNAVAILABLE,
   type Bridge,
@@ -180,6 +181,8 @@ export async function authorizeIdentityReset(
   const notice = overrides.notice ?? resetNoticeSender();
   if (!notice.configured) return NOT_CONFIGURED();
   const scheduleClose = overrides.scheduleClose ?? defaultScheduleClose(db);
+  const cooled = await credentialCooldown(b, args.userId);
+  if (!cooled.ok) return cooled;
 
   const account = await activeAccountOf(b, args.userId);
   if (!account.ok) return account;

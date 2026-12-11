@@ -129,3 +129,40 @@ describe("coarseNetwork", () => {
     expect(coarseNetwork("not an address")).toBeNull();
   });
 });
+
+describe("the cooling-off period after a credential change", () => {
+  const HOUR = 3_600_000;
+  const refused = { ok: false, kind: "forbidden", code: "recent_credential_change" };
+
+  it("refuses removing a device or all devices within 24 hours of a change, and allows them after", async () => {
+    const { t } = await twoPeople();
+    t.credentialsChanged(new Date(t.now().getTime() - 23 * HOUR));
+    expect(await removeMatrixDevice(db, { userId: ALICE, deviceId: "APHONE", network: null }, t.overrides)).toMatchObject(refused);
+    expect(await removeAllMatrixDevices(db, { userId: ALICE, network: null }, t.overrides)).toMatchObject(refused);
+    // Nothing reached the homeserver, nothing was audited.
+    expect(t.hs.calls.filter((c) => c.op === "deleteDevices" || c.op === "listDevices")).toEqual([]);
+    expect(t.audits).toEqual([]);
+
+    t.advance(HOUR);
+    expect(await removeMatrixDevice(db, { userId: ALICE, deviceId: "APHONE", network: null }, t.overrides)).toEqual({ ok: true, data: null });
+    expect(await removeAllMatrixDevices(db, { userId: ALICE, network: null }, t.overrides)).toMatchObject({ ok: true });
+  });
+
+  it("allows them when nothing has changed, and honours a configured period", async () => {
+    const { t } = await twoPeople();
+    expect(await removeMatrixDevice(db, { userId: ALICE, deviceId: "APHONE", network: null }, t.overrides)).toEqual({ ok: true, data: null });
+    t.credentialsChanged(new Date(t.now().getTime() - 2 * HOUR));
+    const shorter = { ...t.overrides, config: { ...t.config!, credentialChangeCooldownHours: 1 } };
+    expect(await removeAllMatrixDevices(db, { userId: ALICE, network: null }, shorter)).toMatchObject({ ok: true });
+    const longer = { ...t.overrides, config: { ...t.config!, credentialChangeCooldownHours: 3 } };
+    expect(await removeAllMatrixDevices(db, { userId: ALICE, network: null }, longer)).toMatchObject(refused);
+  });
+
+  it("fails closed when the change time cannot be read", async () => {
+    const { t } = await twoPeople();
+    t.credentialsChanged("fails");
+    expect(await removeMatrixDevice(db, { userId: ALICE, deviceId: "APHONE", network: null }, t.overrides)).toMatchObject({ ok: false, kind: "error" });
+    expect(await removeAllMatrixDevices(db, { userId: ALICE, network: null }, t.overrides)).toMatchObject({ ok: false, kind: "error" });
+    expect(t.hs.calls.filter((c) => c.op === "deleteDevices")).toEqual([]);
+  });
+});

@@ -20,6 +20,7 @@ import { failure, ok, type ServiceResult } from "../../lib/serviceResult";
 import {
   activeAccountOf,
   bridge,
+  credentialCooldown,
   homeserverFailure,
   UNAVAILABLE,
   type BridgeOverrides,
@@ -64,6 +65,8 @@ export async function removeMatrixDevice(
   const b = bridge(db, overrides);
   if (!b) return UNAVAILABLE();
   if (!DEVICE_ID.test(args.deviceId)) return failure("validation", "That is not a device id.", "invalid_device_id");
+  const cooled = await credentialCooldown(b, args.userId);
+  if (!cooled.ok) return cooled;
   const account = await activeAccountOf(b, args.userId);
   if (!account.ok) return account;
   const userId = matrixUserId(account.data.localpart, account.data.server_name);
@@ -90,6 +93,8 @@ export async function removeAllMatrixDevices(
 ): Promise<ServiceResult<MatrixDevicesRemovedResponse>> {
   const b = bridge(db, overrides);
   if (!b) return UNAVAILABLE();
+  const cooled = await credentialCooldown(b, args.userId);
+  if (!cooled.ok) return cooled;
   const account = await activeAccountOf(b, args.userId);
   if (!account.ok) return account;
   const userId = matrixUserId(account.data.localpart, account.data.server_name);

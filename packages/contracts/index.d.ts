@@ -1048,7 +1048,9 @@ export interface MatrixDevicesResponse {
  * POST /matrix/devices/remove-all ("sign out of chat everywhere") and
  * DELETE /matrix/devices/:deviceId (204, no body). Both need a sign-in in the
  * last five minutes (`403 recent_sign_in_required` otherwise) and MFA when
- * enrolled. Every removed device loses its session, and with it the messages
+ * enrolled, and are refused for a while (24 hours by default) after the
+ * account's password or sign-in methods change (`403
+ * recent_credential_change`; the person can only wait). Every removed device loses its session, and with it the messages
  * only it could read.
  */
 export interface MatrixDevicesRemovedResponse {
@@ -1070,7 +1072,9 @@ export interface MatrixDevicesRemovedResponse {
  * identity_reset_not_configured` (the server cannot send the notice email,
  * so it allows no reset), `400 identity_reset_session_invalid`, `409
  * identity_reset_session_used` (the session was already completed; start
- * again), `429 identity_reset_rate_limited`.
+ * again), `429 identity_reset_rate_limited`, `403 recent_credential_change`
+ * (the account's password or sign-in methods changed recently, 24 hours by
+ * default; the person can only wait).
  */
 export interface MatrixIdentityResetRequest {
   session: string;

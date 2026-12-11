@@ -306,6 +306,10 @@ Optional settings:
   non-loopback `MATRIX_HOMESERVER_URL` in production;
 - `MATRIX_HOMESERVER_TIMEOUT_MS`: the deadline for each homeserver request,
   10,000 by default;
+- `MATRIX_CREDENTIAL_CHANGE_COOLDOWN_HOURS`: how long after a password or
+  sign-in-method change removing chat devices and identity reset are
+  refused, 24 hours by default (1 to 720). It reads GoTrue's audit log, so
+  `GOTRUE_AUDIT_LOG_DISABLE_POSTGRES` must stay unset;
 - `RATE_LIMIT_MATRIX_SESSION_MAX`: sessions per account per minute, 10 by
   default.
 

@@ -247,3 +247,60 @@ revoke all on function public.matrix_take_identity_reset_slot(uuid, integer, int
   from public, anon, authenticated;
 grant execute on function public.matrix_take_identity_reset_slot(uuid, integer, interval, interval, text, text, text)
   to service_role;
+
+-- When this person's sign-in credentials last changed, read from GoTrue's
+-- own records (v2.189.0), for the chat bridge's cooling-off rule
+-- (docs/matrix-identity.md, "Fresh sign-in"): removing chat devices and
+-- resetting a chat identity are refused for a while after any of these, so a
+-- stolen session that changes the password and signs in again with it gains
+-- nothing at once. Only the one time is returned; nothing of the records.
+--
+--   auth.audit_log_entries, actor = this person:
+--     user_updated_password   a password change (recovery included)
+--     user_modified           an email (or phone) change requested or
+--                             confirmed, or a password change; this app calls
+--                             GoTrue's user update for nothing else
+--     factor_unenrolled, factor_deleted   an MFA factor removed
+--     identity_unlinked       a sign-in method unlinked
+--     passkey_created, passkey_updated, passkey_deleted
+--   auth.audit_log_entries, an admin acting on this person
+--   (traits.user_id): user_modified, factor_updated
+--   auth.mfa_factors.created_at   an MFA factor added (any status)
+--   auth.identities.created_at    a sign-in method linked after sign-up
+--
+-- Not counted: a password-recovery REQUEST (anyone can make one for any
+-- address, so counting it would let a stranger block these routes) and a
+-- sign-in with a recovery link (it changes nothing; the password change that
+-- usually follows does count). GoTrue writes the audit rows only while
+-- GOTRUE_AUDIT_LOG_DISABLE_POSTGRES is unset (the default).
+create or replace function public.auth_latest_credential_change(p_user_id uuid)
+returns timestamptz
+language sql
+stable
+security definer
+set search_path = ''
+as $$
+  select greatest(
+    (select max(e.created_at)
+       from auth.audit_log_entries as e
+      where e.payload ->> 'actor_id' = p_user_id::text
+        and e.payload ->> 'action' in (
+          'user_updated_password', 'user_modified', 'factor_unenrolled', 'factor_deleted',
+          'identity_unlinked', 'passkey_created', 'passkey_updated', 'passkey_deleted')),
+    (select max(e.created_at)
+       from auth.audit_log_entries as e
+      where e.payload -> 'traits' ->> 'user_id' = p_user_id::text
+        and e.payload ->> 'action' in ('user_modified', 'factor_updated')),
+    (select max(f.created_at) from auth.mfa_factors as f where f.user_id = p_user_id),
+    (select max(i.created_at)
+       from auth.identities as i
+       join auth.users as u on u.id = i.user_id
+      where i.user_id = p_user_id
+        and i.created_at > u.created_at + interval '1 minute')
+  );
+$$;
+
+revoke all on function public.auth_latest_credential_change(uuid)
+  from public, anon, authenticated;
+grant execute on function public.auth_latest_credential_change(uuid)
+  to service_role;

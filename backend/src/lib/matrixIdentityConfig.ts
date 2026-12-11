@@ -42,6 +42,12 @@ export interface MatrixIdentityConfig {
   reauthEncryptionSecret: string | null;
   /** Deadline for one homeserver request. */
   requestTimeoutMs: number;
+  /**
+   * How long after a password or sign-in-method change the destructive chat
+   * routes (removing devices, identity reset) are refused, in hours.
+   * MATRIX_CREDENTIAL_CHANGE_COOLDOWN_HOURS, default 24, clamped to 1-720.
+   */
+  credentialChangeCooldownHours: number;
 }
 
 export type MatrixIdentityConfiguration =
@@ -193,6 +199,8 @@ export function matrixIdentityConfiguration(
 
   const timeoutRaw = Number.parseInt(value(env, "MATRIX_HOMESERVER_TIMEOUT_MS"), 10);
   const requestTimeoutMs = Number.isFinite(timeoutRaw) ? Math.min(Math.max(timeoutRaw, 1_000), 60_000) : 10_000;
+  const cooldownRaw = Number.parseInt(value(env, "MATRIX_CREDENTIAL_CHANGE_COOLDOWN_HOURS"), 10);
+  const credentialChangeCooldownHours = Number.isFinite(cooldownRaw) ? Math.min(Math.max(cooldownRaw, 1), 720) : 24;
 
   if (errors.length > 0 || !loginSigningKey) return { status: "invalid", errors };
   return {
@@ -208,6 +216,7 @@ export function matrixIdentityConfiguration(
       identityReset,
       reauthEncryptionSecret: identityReset === "allowed" ? reauthEncryptionSecret : null,
       requestTimeoutMs,
+      credentialChangeCooldownHours,
     },
   };
 }

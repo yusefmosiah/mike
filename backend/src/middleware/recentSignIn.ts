@@ -45,10 +45,12 @@
 // entry: both factors, in this session, recently. A session that enrols a new
 // factor therefore gains nothing, because its first-factor time stays old.
 //
-// What this cannot stop: whoever can sign in afresh. A stolen session can
-// change the password (GoTrue asks for no current password by default) and
-// then sign in with the new one; see "Fresh sign-in" in
-// docs/matrix-identity.md for the GoTrue settings that close that.
+// What this cannot stop on its own: whoever can sign in afresh. A stolen
+// session can change the password (GoTrue asks for no current password by
+// default) and then sign in with the new one. The chat bridge's routes add a
+// cooling-off period after any credential change for that
+// (matrixIdentity.context.ts, credentialCooldown); see "Fresh sign-in" in
+// docs/matrix-identity.md for it and for the GoTrue settings that bear on it.
 import type { NextFunction, Request, Response } from "express";
 
 /** Five minutes, as the design asks for identity reset. */

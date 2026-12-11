@@ -13,7 +13,7 @@ import {
   type HomeserverFailure,
 } from "./matrixIdentity.homeserver";
 import type { MatrixAccountRow } from "./matrixIdentity.shared";
-import { dbAccountStore, type AccountStore } from "./matrixIdentity.store";
+import { dbAccountStore, type AccountStore, type StoreResult } from "./matrixIdentity.store";
 
 /** The bridge's configuration, or null while it is switched off or not fully configured (inert). */
 export function readyMatrixIdentityConfig(env: NodeJS.ProcessEnv = process.env): MatrixIdentityConfig | null {
@@ -38,6 +38,8 @@ export interface BridgeOverrides {
   now?: () => Date;
   audit?: (event: AuditEventInput) => Promise<void>;
   log?: (message: string, fields: Record<string, unknown>) => void;
+  /** When the person's sign-in credentials last changed (public.auth_latest_credential_change). */
+  credentialChangedAt?: (userId: string) => Promise<StoreResult<Date | null>>;
 }
 
 export interface Bridge {
@@ -50,6 +52,7 @@ export interface Bridge {
   /** Records an event or throws: for a step that must not happen unrecorded. */
   auditRequired: (event: AuditEventInput) => Promise<void>;
   log: (message: string, fields: Record<string, unknown>) => void;
+  credentialChangedAt: (userId: string) => Promise<StoreResult<Date | null>>;
 }
 
 export const UNAVAILABLE = () =>
@@ -76,7 +79,49 @@ export function bridge(db: Db, overrides: BridgeOverrides = {}): Bridge | null {
     },
     auditRequired: overrides.audit ?? ((event) => insertAuditEvent(db, event)),
     log: overrides.log ?? defaultLog,
+    credentialChangedAt: overrides.credentialChangedAt ?? ((userId) => latestCredentialChange(db, userId)),
   };
+}
+
+/**
+ * When this person's password or sign-in methods last changed, as GoTrue
+ * recorded it, through the narrow security-definer function
+ * public.auth_latest_credential_change (service role only; it returns one
+ * time and nothing else). Null when nothing has changed since sign-up.
+ */
+async function latestCredentialChange(db: Db, userId: string): Promise<StoreResult<Date | null>> {
+  const { data, error } = await db.rpc("auth_latest_credential_change", { p_user_id: userId });
+  if (error) return { ok: false, error };
+  if (data === null || data === undefined) return { ok: true, data: null };
+  const at = new Date(data as string | Date);
+  if (Number.isNaN(at.getTime())) return { ok: false, error: new Error("unexpected answer from auth_latest_credential_change") };
+  return { ok: true, data: at };
+}
+
+export const RECENT_CREDENTIAL_CHANGE = "recent_credential_change";
+
+/**
+ * The cooling-off rule. Removing chat devices and resetting a chat identity
+ * are refused for `credentialChangeCooldownHours` (default 24) after the
+ * person's password or sign-in methods changed: a stolen session can change
+ * the password, or enrol its own second factor, and then pass the fresh
+ * sign-in check with the new credentials; this makes it wait a day first,
+ * while the person can notice the change emails and act. Fails closed: when
+ * the time cannot be read, the action is refused as an internal error.
+ */
+export async function credentialCooldown(b: Bridge, userId: string): Promise<ServiceResult<null>> {
+  const changed = await b.credentialChangedAt(userId);
+  if (!changed.ok) return internalFailure(changed.error);
+  if (changed.data === null) return ok(null);
+  const until = changed.data.getTime() + b.config.credentialChangeCooldownHours * 3_600_000;
+  if (b.now().getTime() < until) {
+    return failure(
+      "forbidden",
+      "For your safety, this is unavailable for a while after your password or sign-in methods change.",
+      RECENT_CREDENTIAL_CHANGE,
+    );
+  }
+  return ok(null);
 }
 
 export const describeFailure = (failure: HomeserverFailure) =>

@@ -290,6 +290,36 @@ describe("while the bridge is off", () => {
   });
 });
 
+describe("the cooling-off period after a credential change", () => {
+  it("answers 403 recent_credential_change on every destructive route, and touches nothing", async () => {
+    enable();
+    const user = newUser();
+    const { localpart } = await onChat(user, ["LAPTOP"]);
+    tables.credential_changes = [{ user_id: user, at: new Date(Date.now() - 60_000).toISOString() }];
+    requests = [];
+    const responses = [
+      await as(user).del("/matrix/devices/LAPTOP"),
+      await as(user).post("/matrix/devices/remove-all"),
+      await as(user).post("/matrix/identity-reset", { session: "S" }),
+    ];
+    for (const res of responses) {
+      expect(res.status).toBe(403);
+      expect(res.body).toEqual({
+        code: "recent_credential_change",
+        detail: "For your safety, this is unavailable for a while after your password or sign-in methods change.",
+      });
+    }
+    expect(requests).toEqual([]);
+    expect(notices).toEqual([]);
+    expect(accounts.get(localpart)!.devices).toContain("LAPTOP");
+    // Listing is not destructive and stays available.
+    expect((await as(user).get("/matrix/devices")).status).toBe(200);
+    // A change more than 24 hours ago no longer counts.
+    tables.credential_changes = [{ user_id: user, at: new Date(Date.now() - 25 * 3_600_000).toISOString() }];
+    expect((await as(user).del("/matrix/devices/LAPTOP")).status).toBe(204);
+  });
+});
+
 describe("devices", () => {
   it("need a signed-in caller", async () => {
     enable();

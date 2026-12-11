@@ -42,6 +42,7 @@ describe("matrixIdentityConfiguration", () => {
       identityReset: "allowed",
       reauthEncryptionSecret: "e".repeat(40),
       requestTimeoutMs: 10_000,
+      credentialChangeCooldownHours: 24,
     });
     expect(result.config.loginSigningKey.asymmetricKeyType).toBe("ec");
   });
@@ -144,6 +145,18 @@ describe("matrixIdentityConfiguration", () => {
     expect(at("999999")).toBe(60_000);
     expect(at("2500")).toBe(2_500);
     expect(at("soon")).toBe(10_000);
+  });
+
+  it("reads the credential-change cooling-off period, 24 hours by default, clamped to 1-720", () => {
+    const at = (value: string | undefined) => {
+      const result = matrixIdentityConfiguration({ ...complete, MATRIX_CREDENTIAL_CHANGE_COOLDOWN_HOURS: value });
+      return result.status === "ready" ? result.config.credentialChangeCooldownHours : null;
+    };
+    expect(at(undefined)).toBe(24);
+    expect(at("soon")).toBe(24);
+    expect(at("0")).toBe(1);
+    expect(at("48")).toBe(48);
+    expect(at("100000")).toBe(720);
   });
 
   it("stops startup when switched on but incomplete, and only then", () => {

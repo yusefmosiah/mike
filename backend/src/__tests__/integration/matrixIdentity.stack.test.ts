@@ -58,6 +58,7 @@ const config = (): MatrixIdentityConfig => ({
   identityReset: "allowed",
   reauthEncryptionSecret: "e".repeat(40),
   requestTimeoutMs: 1_000,
+  credentialChangeCooldownHours: 24,
 });
 
 maybeDescribe("matrix_accounts on Postgres", () => {

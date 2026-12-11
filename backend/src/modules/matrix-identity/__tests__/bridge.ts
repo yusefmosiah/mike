@@ -26,6 +26,7 @@ export function testConfig(overrides: Partial<MatrixIdentityConfig> = {}): Matri
     identityReset: "allowed",
     reauthEncryptionSecret: ENCRYPTION_SECRET,
     requestTimeoutMs: 2_000,
+    credentialChangeCooldownHours: 24,
     ...overrides,
   };
 }
@@ -38,6 +39,7 @@ export function testBridge(options: { config?: Partial<MatrixIdentityConfig> | n
   const audits: AuditEventInput[] = [];
   const logs: Array<{ message: string; fields: Record<string, unknown> }> = [];
   let auditFails = false;
+  let credentialChange: Date | null | "fails" = null;
   const config = options.config === null ? null : testConfig(options.config ?? {});
   const overrides: BridgeOverrides = {
     config,
@@ -49,6 +51,8 @@ export function testBridge(options: { config?: Partial<MatrixIdentityConfig> | n
       audits.push(event);
     },
     log: (message, fields) => logs.push({ message, fields }),
+    credentialChangedAt: async () =>
+      credentialChange === "fails" ? { ok: false, error: new Error("lookup failed") } : { ok: true, data: credentialChange },
   };
   return {
     overrides,
@@ -63,6 +67,11 @@ export function testBridge(options: { config?: Partial<MatrixIdentityConfig> | n
     failAudit(value = true) {
       auditFails = value;
     },
+    /** What the credential-change lookup answers: a time, null (never changed) or a failure. */
+    credentialsChanged(value: Date | null | "fails") {
+      credentialChange = value;
+    },
+    now: clock,
     /** Provision `owner` as the session route would (reset default unless the config says off). */
     async provision(owner: string): Promise<MatrixAccountRow> {
       const cfg = config ?? testConfig();
@@ -135,5 +144,12 @@ export function tablesDb(tables: Record<string, Array<Record<string, unknown>>>)
     };
     return builder;
   };
-  return { db: { from } as unknown as import("../../../lib/db").Db, reads };
+  // public.auth_latest_credential_change, answered from a pseudo-table
+  // `credential_changes` of { user_id, at } rows.
+  const rpc = async (name: string, args: Record<string, unknown>) => {
+    if (name !== "auth_latest_credential_change") return { data: null, error: { message: `unexpected rpc ${name}` } };
+    const times = (tables.credential_changes ?? []).filter((row) => row.user_id === args.p_user_id).map((row) => String(row.at));
+    return { data: times.sort().at(-1) ?? null, error: null };
+  };
+  return { db: { from, rpc } as unknown as import("../../../lib/db").Db, reads };
 }
