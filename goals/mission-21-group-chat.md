@@ -337,8 +337,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 scaffold, S3.1 and S3.1b (handshake-crate persistence, atomic accept, batching), S3.2 names and records, S3.3 hybrid prekey upload, counts and paired rotation (931f4bf8; first review found a reachable panic on dehydrated-device rehydration, second independent review passed; real upload accepted and claimed back over federation on Synapse 1.167.0), S4a local two-home federation harness. Series is 594 lines inside upstream (582 production) against 2,000, with the three largest packages still to come. In motion: S3.4 (initiator: two key claims, session creation, sending) in an Opus 5.5 lane. A feature-on build is still a classical client except that hybrid rooms and dehydrated devices fail closed; nothing classical is refused until S3.6. Nothing is pushed."
-  source_ref: "main 931f4bf8 (local; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 scaffold, S3.1 and S3.1b (handshake-crate persistence, atomic accept, batching), S3.2 names and records, S3.3 prekeys, S3.4 initiator (fac85caa: two key claims paired per device, hybrid session creation through the handshake crate, sending with x.kem; first review found an unbounded key-claim storm, second independent review passed; state machines moved into our glue crate), S4a local two-home federation harness. Series is 604 lines inside upstream (592 production) against 2,000. With the feature on, 43 upstream tests (50 under the bindings' features) are expected failures until the responder exists. In motion: S3.5 (responder, one durable transaction with compare-and-swap on memory, SQLite and IndexedDB, restoring that coverage) in an Opus 5.5 lane; this is the GC-1 containment test. Nothing classical is refused until S3.6. Nothing is pushed."
+  source_ref: "main fac85caa (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
@@ -369,7 +369,7 @@ now:
   belief:
     believed_state: "S1 (connector fence, d14047c4) and S2 (packages/pqolm at spec revision 3, e6a897ce) are on local main, each reviewed by one independent seat and re-verified by the orchestrator; neither is pushed, so no CI or deploy receipt exists. The crate keeps prekey seeds, replay sets and the fallback-key record in memory only; persistence is S3 work."
     main_uncertainty: "Sizing (read and a dependency build, not an implementation) says contained with conditions: a feature-gated patch set of an estimated 1,150-1,850 lines inside upstream. Unproved: that account, session, seed erasure and replay record commit in one transaction on IndexedDB with no store schema change, and that two tabs cannot undo each other's writes."
-    next_observation: "S3.1b review, then S3.2 (names and records) and S3.3 (prekeys) inside upstream, then S3.5's single-transaction probe on IndexedDB, the first of the escalation triggers."
+    next_observation: "S3.5: whether account, sessions, record and room keys commit in one transaction with a generation compare-and-swap on IndexedDB and SQLite with no schema migration, proved by crash and two-writer tests that are run, not only compiled."
   blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
   next_action: "Review and land S3.0 and S3.1, then S3.2-S3.9 in order with two independent review seats on the S3 whole. Escalate per GC-1 if: more than about 2,000 lines inside upstream files, any upstream store schema change, a rebase onto one release taking more than about a day, or no atomic transaction on IndexedDB. Push of main (CI + staging app deploy) awaits the owner's word."
 
