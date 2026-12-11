@@ -148,7 +148,7 @@ pub(crate) mod replay {
 
     pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
         let s = String::deserialize(d)?;
-        let bytes = vodozemac::base64_decode(&s).map_err(de::Error::custom)?;
+        let bytes = strict_b64(&s).ok_or_else(|| de::Error::custom("replay record encoding"))?;
         if !bytes.len().is_multiple_of(32) || bytes.len() / 32 > MAX_REPLAY_RECORD {
             return Err(de::Error::custom("replay record length"));
         }
@@ -186,9 +186,17 @@ pub(crate) mod replay_opt {
     }
 }
 
-fn fixed_b64<const N: usize, E: de::Error>(s: &str) -> Result<[u8; N], E> {
+/// Unpadded base64 in its one canonical spelling: vodozemac's decoder also
+/// takes `=` padding, which the stored form never has, so the value must
+/// encode back to exactly the input.
+fn strict_b64(s: &str) -> Option<Vec<u8>> {
     vodozemac::base64_decode(s)
         .ok()
+        .filter(|b| vodozemac::base64_encode(b) == s)
+}
+
+fn fixed_b64<const N: usize, E: de::Error>(s: &str) -> Result<[u8; N], E> {
+    strict_b64(s)
         .and_then(|b| <[u8; N]>::try_from(b.as_slice()).ok())
         .ok_or_else(|| E::custom(format_args!("{N}-byte value")))
 }

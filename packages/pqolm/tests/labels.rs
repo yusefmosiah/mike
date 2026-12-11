@@ -58,31 +58,48 @@ fn the_guard_rejects_a_branded_label() {
     }
 }
 
-/// String constants in src/ that are not wire names: the known-answer
-/// build's test message and test point. Checked by the guard like the rest.
-const NOT_ON_THE_WIRE: &[&str] = &["END_TO_END_MESSAGE", "LOW_ORDER_POINT"];
+/// String constants in src/ that are not wire names, public or private:
+/// the known-answer build's test message and test point, the salt of the
+/// replay digest's key (a stored-format label, pinned in store.rs's unit
+/// tests), and an error detail. Checked by the guard like the rest.
+const NOT_ON_THE_WIRE: &[&str] = &[
+    "END_TO_END_MESSAGE",
+    "LOW_ORDER_POINT",
+    "REPLAY_DIGEST_LABEL",
+    "WHAT",
+];
 
 #[test]
 fn the_guard_covers_every_label_constant() {
     // Every `pub const ...: &str` in lib.rs is a wire name and must be in
-    // WIRE_NAMES; one anywhere else in src/ must be named in NOT_ON_THE_WIRE.
+    // WIRE_NAMES; any other string constant in src/, public or not, must be
+    // named in NOT_ON_THE_WIRE.
     let mut forbidden: Vec<String> = FORBIDDEN.iter().map(|s| s.to_string()).collect();
     forbidden.extend(installed_brand_names());
     let dir = format!("{}/src", env!("CARGO_MANIFEST_DIR"));
     let mut in_lib = 0;
+    let mut elsewhere = Vec::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().is_none_or(|e| e != "rs") {
             continue;
         }
         let src = std::fs::read_to_string(&path).unwrap();
-        for line in src
-            .lines()
-            .map(str::trim_start)
-            .filter(|l| l.starts_with("pub const ") && l.contains(": &str"))
-        {
-            let name = line["pub const ".len()..].split(':').next().unwrap();
-            if path.ends_with("lib.rs") {
+        for line in src.lines().map(str::trim_start).filter(|l| {
+            ["pub const ", "pub(crate) const ", "const "]
+                .iter()
+                .any(|p| l.starts_with(p))
+                && (l.contains(": &str") || l.contains(": &'static str"))
+        }) {
+            let public = line.starts_with("pub const ");
+            let name = line
+                .split("const ")
+                .nth(1)
+                .unwrap()
+                .split(':')
+                .next()
+                .unwrap();
+            if public && path.ends_with("lib.rs") {
                 in_lib += 1;
                 let value = line.split('"').nth(1).unwrap();
                 assert!(
@@ -90,6 +107,7 @@ fn the_guard_covers_every_label_constant() {
                     "{value:?} is not in WIRE_NAMES"
                 );
             } else {
+                elsewhere.push(name.to_owned());
                 assert!(
                     NOT_ON_THE_WIRE.contains(&name),
                     "{}: {name} is a new string constant",
@@ -102,6 +120,10 @@ fn the_guard_covers_every_label_constant() {
         }
     }
     assert!(in_lib >= 6, "{in_lib}");
+    assert!(
+        elsewhere.iter().any(|n| n == "REPLAY_DIGEST_LABEL"),
+        "the scan sees private constants: {elsewhere:?}"
+    );
 }
 
 #[test]

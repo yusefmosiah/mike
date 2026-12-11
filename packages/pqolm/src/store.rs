@@ -20,6 +20,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
@@ -395,7 +396,20 @@ pub struct PrekeyStore<K: Kem = DefaultKem> {
     /// Last-resort prekeys absent from the pickle whose replay rows were
     /// passed in at load: rows to delete.
     replay_rows_to_delete: Vec<String>,
+    /// This value in memory, as against another load of the same stored
+    /// state ([`next_instance`]); never stored.
+    instance: u64,
     kem: PhantomData<K>,
+}
+
+/// A number no other [`PrekeyStore`] made by this process holds, so that a
+/// prepared write is tied to the memory it was made from and not to a
+/// second load that looks the same. A counter, not random bytes: it is
+/// never stored or sent, only compared within the process, and it cannot
+/// fail. 2^64 loads do not happen.
+fn next_instance() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl<K: Kem> fmt::Debug for PrekeyStore<K> {
@@ -422,6 +436,7 @@ impl<K: Kem> PrekeyStore<K> {
             writes: Vec::new(),
             needs_retirement: false,
             replay_rows_to_delete: Vec::new(),
+            instance: next_instance(),
             kem: PhantomData,
         }
     }
@@ -454,6 +469,11 @@ impl<K: Kem> PrekeyStore<K> {
         self.unwritten
     }
 
+    /// Which value in memory this is (see [`next_instance`]).
+    pub(crate) fn instance(&self) -> u64 {
+        self.instance
+    }
+
     /// Records a change in memory.
     fn touch(&mut self) {
         self.unwritten = self.unwritten.wrapping_add(1);
@@ -462,8 +482,13 @@ impl<K: Kem> PrekeyStore<K> {
     /// Last-resort prekeys that are not in the stored pickle but whose
     /// replay rows were passed to [`PrekeyStore::from_pickle_with_replay`]:
     /// the rows a rotation erased with their prekey and the caller's write
-    /// left behind. They were ignored at load; the caller deletes them.
-    /// Sorted; empty unless the store was loaded with separate rows.
+    /// left behind. They were ignored at load; the caller deletes them in
+    /// its next write (every write is a [`crate::PreparedBatch`], step 5 of
+    /// the protocol), and the list is emptied when that write is committed
+    /// to memory. Deleting a row that is already gone is harmless, so a
+    /// write that lands without `commit` (settled by `recover` and a
+    /// reload) needs nothing more. Sorted; empty unless the store was
+    /// loaded with separate rows.
     pub fn replay_rows_to_delete(&self) -> &[String] {
         &self.replay_rows_to_delete
     }
@@ -1097,6 +1122,8 @@ impl<K: Kem> PrekeyStore<K> {
         self.generation = delta.generation;
         self.writes = with_write(&self.writes, delta.write_id);
         self.unwritten = 0;
+        // The write deleted them (step 5 of the protocol).
+        self.replay_rows_to_delete.clear();
     }
 
     // ---- the pickles ----------------------------------------------------------------
@@ -1352,6 +1379,7 @@ impl<K: Kem> PrekeyStore<K> {
             writes,
             needs_retirement: false,
             replay_rows_to_delete,
+            instance: next_instance(),
             kem: PhantomData,
         };
         // A fallback key changed behind the store's back is recoverable:
@@ -1556,4 +1584,49 @@ pub(crate) fn account_digest(account: &Account) -> Option<[u8; 32]> {
     let mut w = pickle::DigestWriter(sha2::Sha256::new());
     serde_json::to_writer(&mut w, &account.pickle()).ok()?;
     Some(w.0.finalize().into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The replay digest is stored (`replay_digest` in each last-resort
+    /// prekey's pickle entry), so its bytes are a format: pinned here for
+    /// a fixed seed and set of entries, in two orders.
+    #[test]
+    fn the_replay_digest_is_pinned() {
+        let mut seed = [0u8; crate::kem::SEED_LEN];
+        for (i, b) in seed.iter_mut().enumerate() {
+            *b = i as u8;
+        }
+        let tags = [[0x11u8; 32], [0x22u8; 32], [0xffu8; 32]];
+        let digest = replay_digest(&seed, &tags);
+        assert_eq!(hex(&replay_digest(&seed, [])), "00".repeat(32));
+        // Computed independently (Python's hmac: PRK = HMAC(label, seed);
+        // term = HMAC(PRK, tag || 0x01); sum mod 2^256, big-endian).
+        assert_eq!(
+            hex(&digest),
+            "e2d699a6917af13797f2df9709e317e16fab2a30d45c6e7ee680bb34b205a169"
+        );
+        let reversed: Vec<_> = tags.iter().rev().collect();
+        assert_eq!(replay_digest(&seed, reversed), digest);
+        // Incremental: the sum of the parts.
+        let mut acc = replay_digest(&seed, &tags[..1]);
+        add_mod_2_256(&mut acc, &replay_digest(&seed, &tags[1..]));
+        assert_eq!(acc, digest);
+        assert_eq!(REPLAY_DIGEST_LABEL, "x.mlkem768 replay record digest");
+    }
+
+    #[test]
+    fn the_sum_wraps_modulo_2_256() {
+        let mut acc = [0xffu8; 32];
+        let mut one = [0u8; 32];
+        one[31] = 1;
+        add_mod_2_256(&mut acc, &one);
+        assert_eq!(acc, [0u8; 32]);
+    }
+
+    fn hex(b: &[u8]) -> String {
+        b.iter().map(|x| format!("{x:02x}")).collect()
+    }
 }

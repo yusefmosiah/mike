@@ -15,7 +15,7 @@ mod common;
 
 use common::*;
 use pqolm::*;
-use vodozemac::olm::{OlmMessage, PreKeyMessage, Session};
+use vodozemac::olm::{Account, OlmMessage, PreKeyMessage, Session};
 use zeroize::Zeroizing;
 
 const COMBINATIONS: [(bool, bool); 4] =
@@ -44,12 +44,12 @@ struct Write {
     entries: Vec<(String, SessionRecord, InboundChanges, Zeroizing<Vec<u8>>)>,
 }
 
-fn of_batch(b: &PreparedBatch, store: &PrekeyStore) -> Write {
+fn of_batch(b: &PreparedBatch, acct: &Account, store: &PrekeyStore) -> Write {
     Write {
         base: b.base_generation(),
         generation: b.generation(),
         device: b
-            .device_pickle_without_replay(store)
+            .device_pickle_without_replay(acct, store)
             .unwrap()
             .to_json()
             .unwrap()
@@ -69,12 +69,12 @@ fn of_batch(b: &PreparedBatch, store: &PrekeyStore) -> Write {
     }
 }
 
-fn of_one(p: &PreparedInbound, store: &PrekeyStore) -> Write {
+fn of_one(p: &PreparedInbound, acct: &Account, store: &PrekeyStore) -> Write {
     Write {
         base: p.base_generation(),
         generation: p.generation(),
         device: p
-            .device_pickle_without_replay(store)
+            .device_pickle_without_replay(acct, store)
             .unwrap()
             .to_json()
             .unwrap()
@@ -118,19 +118,11 @@ impl Disk {
         }
         Ok(())
     }
-    fn write_batch(
-        &mut self,
-        b: &PreparedBatch,
-        store: &PrekeyStore,
-    ) -> Result<(), GenerationMoved> {
-        self.write(of_batch(b, store))
+    fn write_batch(&mut self, b: &PreparedBatch, dev: &Dev) -> Result<(), GenerationMoved> {
+        self.write(of_batch(b, &dev.acct, &dev.store))
     }
-    fn write_one(
-        &mut self,
-        p: &PreparedInbound,
-        store: &PrekeyStore,
-    ) -> Result<(), GenerationMoved> {
-        self.write(of_one(p, store))
+    fn write_one(&mut self, p: &PreparedInbound, dev: &Dev) -> Result<(), GenerationMoved> {
+        self.write(of_one(p, &dev.acct, &dev.store))
     }
     /// A process (re)loading the stored state.
     fn load(&self) -> Dev {
@@ -220,9 +212,7 @@ fn accept_following_the_protocol(
             Ok(p) => p,
             Err((e, _)) => return Err(e),
         };
-        if !prepared.is_current(&bob.acct, &bob.store)
-            || disk.write_one(&prepared, &bob.store).is_err()
-        {
+        if !prepared.is_current(&bob.acct, &bob.store) || disk.write_one(&prepared, bob).is_err() {
             pending = prepared.into_pending();
             *bob = disk.load();
             continue;
@@ -278,9 +268,13 @@ fn two_exchanges_from_one_state_in_one_process_are_each_accepted_once() {
         // B's prepared write is now stale: the check before the write says
         // so, its state can no longer be had, and its compare-and-swap fails.
         assert!(!pb.is_current(&bob.acct, &bob.store), "LR={lr} FB={fb}");
-        assert_eq!(pb.device_pickle(&bob.store).unwrap_err(), Error::Stale);
         assert_eq!(
-            pb.device_pickle_without_replay(&bob.store).unwrap_err(),
+            pb.device_pickle(&bob.acct, &bob.store).unwrap_err(),
+            Error::Stale
+        );
+        assert_eq!(
+            pb.device_pickle_without_replay(&bob.acct, &bob.store)
+                .unwrap_err(),
             Error::Stale
         );
         let pb = match pb.commit(&mut bob.acct, &mut bob.store) {
@@ -328,14 +322,14 @@ fn two_exchanges_from_one_stored_state_in_two_processes_are_each_accepted_once()
         let pb = b.prepared(&two).unwrap();
         let pa2 = a.prepared(&two).unwrap();
 
-        disk.write_one(&pa, &one.store).unwrap();
+        disk.write_one(&pa, &one).unwrap();
         pa.commit(&mut one.acct, &mut one.store)
             .map_err(|(e, _)| e)
             .unwrap();
 
         assert!(pb.is_current(&two.acct, &two.store));
-        assert_eq!(disk.write_one(&pb, &two.store), Err(GenerationMoved));
-        assert_eq!(disk.write_one(&pa2, &two.store), Err(GenerationMoved));
+        assert_eq!(disk.write_one(&pb, &two), Err(GenerationMoved));
+        assert_eq!(disk.write_one(&pa2, &two), Err(GenerationMoved));
         two = disk.load();
         let ib = {
             let pending = b.pending(&two).unwrap();
@@ -394,7 +388,7 @@ fn nothing_is_spent_until_the_commit_and_the_prepared_state_is_exactly_step_11()
 
         // The state to persist is step 11's.
         let (acct, store): (vodozemac::olm::Account, PrekeyStore) =
-            unpickle_device(p.device_pickle(&bob.store).unwrap()).unwrap();
+            unpickle_device(p.device_pickle(&bob.acct, &bob.store).unwrap()).unwrap();
         assert_eq!(acct.stored_one_time_key_count(), otks - usize::from(!fb));
         assert_eq!(store.len(), held - usize::from(!lr));
         assert_eq!(store.replay_record_len(&id), usize::from(lr));
@@ -422,7 +416,7 @@ fn nothing_is_spent_until_the_commit_and_the_prepared_state_is_exactly_step_11()
             *store.pickle_without_replay().to_json().unwrap()
         );
         assert_eq!(
-            serde_json::to_string(&p.account_pickle()).unwrap(),
+            serde_json::to_string(&p.account_pickle(&bob.acct).unwrap()).unwrap(),
             serde_json::to_string(&acct.pickle()).unwrap()
         );
         let persisted = pickle_device(&acct, &store).to_json().unwrap();
@@ -577,7 +571,10 @@ fn each_kind_of_change_makes_a_prepared_exchange_stale() {
                 Error::Stale,
                 "{name}"
             );
-            assert_eq!(batch.device_pickle(&bob.store).unwrap_err(), Error::Stale);
+            assert_eq!(
+                batch.device_pickle(&bob.acct, &bob.store).unwrap_err(),
+                Error::Stale
+            );
         }
         let before = spendable(&bob, &id);
         let (e, p) = p.commit(&mut bob.acct, &mut bob.store).unwrap_err();
@@ -633,9 +630,9 @@ fn the_room_key_is_stored_with_the_spent_keys_at_every_crash_point() {
             let p = a.prepared(&one).unwrap();
             match crash {
                 Crash::BeforeTheWrite => {}
-                Crash::AfterTheWrite => disk.write_one(&p, &one.store).unwrap(),
+                Crash::AfterTheWrite => disk.write_one(&p, &one).unwrap(),
                 Crash::AfterTheCommit => {
-                    disk.write_one(&p, &one.store).unwrap();
+                    disk.write_one(&p, &one).unwrap();
                     p.commit(&mut one.acct, &mut one.store)
                         .map_err(|(e, _)| e)
                         .unwrap();
@@ -700,7 +697,7 @@ fn an_unknown_write_outcome_is_settled_by_reloading() {
             let one = disk.load();
             let p = a.prepared(&one).unwrap();
             if landed {
-                disk.write_one(&p, &one.store).unwrap();
+                disk.write_one(&p, &one).unwrap();
             }
             // "error: outcome unknown". Reload, then decide.
             let mut reloaded = disk.load();
@@ -733,7 +730,7 @@ fn a_landed_write_is_recognised_after_other_writers_moved_the_generation() {
         let mut disk = Disk::of(&bob);
         let mut one = disk.load();
         let p = a.prepared(&one).unwrap();
-        disk.write_one(&p, &one.store).unwrap();
+        disk.write_one(&p, &one).unwrap();
         one.store.generate_one_time_prekey(NOW).unwrap(); // memory moves on
         let (e, p) = p.commit(&mut one.acct, &mut one.store).unwrap_err();
         assert_eq!(e, Error::Stale);
@@ -741,7 +738,7 @@ fn a_landed_write_is_recognised_after_other_writers_moved_the_generation() {
         let mut two = disk.load();
         two.store.generate_one_time_prekey(NOW).unwrap();
         let b = PreparedBatch::new(&two.acct, &two.store).unwrap();
-        disk.write_batch(&b, &two.store).unwrap();
+        disk.write_batch(&b, &two).unwrap();
         let reloaded = disk.load();
         assert_eq!(reloaded.store.generation(), p.generation() + 1);
         let i = p.recover(&reloaded.store).map_err(|_| "not found").unwrap();
@@ -760,12 +757,12 @@ fn a_landed_write_is_recognised_after_other_writers_moved_the_generation() {
     let mut disk = Disk::of(&bob);
     let one = disk.load();
     let p = a.prepared(&one).unwrap();
-    disk.write_one(&p, &one.store).unwrap();
+    disk.write_one(&p, &one).unwrap();
     for _ in 0..WRITE_HISTORY {
         let mut two = disk.load();
         two.store.generate_one_time_prekey(NOW).unwrap();
         let b = PreparedBatch::new(&two.acct, &two.store).unwrap();
-        disk.write_batch(&b, &two.store).unwrap();
+        disk.write_batch(&b, &two).unwrap();
     }
     let reloaded = disk.load();
     let pending = p.recover(&reloaded.store).unwrap_err();
@@ -787,11 +784,11 @@ fn the_in_memory_commit_cannot_see_a_failed_write_and_recover_can() {
     let mut two = disk.load();
     let pa = a.prepared(&one).unwrap();
     let pa2 = a.prepared(&two).unwrap();
-    disk.write_one(&pa, &one.store).unwrap();
+    disk.write_one(&pa, &one).unwrap();
     pa.commit(&mut one.acct, &mut one.store)
         .map_err(|(e, _)| e)
         .unwrap();
-    assert_eq!(disk.write_one(&pa2, &two.store), Err(GenerationMoved));
+    assert_eq!(disk.write_one(&pa2, &two), Err(GenerationMoved));
     // The right path: reload, recover. Not this write: the exchange comes
     // back pending and prepares as the duplicate it is.
     let reloaded = disk.load();
@@ -843,7 +840,7 @@ fn a_batch_accepts_several_first_messages_in_one_write() {
     assert_eq!(added.len(), 3);
     assert!(added.iter().all(|r| &r.kem_key_id == lr_kid));
     assert!(batch.is_current(&one.acct, &one.store));
-    disk.write_batch(&batch, &one.store).unwrap();
+    disk.write_batch(&batch, &one).unwrap();
     let inbound = batch
         .commit(&mut one.acct, &mut one.store)
         .map_err(|(e, _)| e)
@@ -883,19 +880,20 @@ fn two_copies_of_one_message_in_a_batch_give_one_accept_and_one_refusal() {
         let mut one = disk.load();
         let (batch, refused) = batch_of(&one, &[&a, &a]);
         assert_eq!(batch.entries().len(), 1, "LR={lr} FB={fb}");
+        // The second copy is refused, named as belonging to the session the
+        // batch is accepting (it would be `Replay` for LR = 1 and
+        // `UnknownKemPrekey` for LR = 0 outside the batch, as below).
         assert_eq!(
             refused,
             [(
                 1,
-                if lr {
-                    Error::Replay
-                } else {
-                    Error::UnknownKemPrekey
+                Error::SessionPendingInBatch {
+                    session_id: batch.entries()[0].session_id()
                 }
             )],
             "LR={lr} FB={fb}"
         );
-        disk.write_batch(&batch, &one.store).unwrap();
+        disk.write_batch(&batch, &one).unwrap();
         assert_eq!(
             batch
                 .commit(&mut one.acct, &mut one.store)
@@ -908,6 +906,16 @@ fn two_copies_of_one_message_in_a_batch_give_one_accept_and_one_refusal() {
         if lr {
             assert_eq!(disk.load().store.replay_record_len(&a.kid), 1);
         }
+        let e = a.pending(&disk.load()).unwrap_err();
+        assert_eq!(
+            e,
+            if lr {
+                Error::Replay
+            } else {
+                Error::UnknownKemPrekey
+            },
+            "LR={lr} FB={fb}"
+        );
     }
 }
 
@@ -932,7 +940,7 @@ fn a_refused_message_in_a_batch_spends_nothing_and_does_not_poison_it() {
         let (batch, refused) = batch_of(&one, &[&first, &bad, &last]);
         assert_eq!(refused, [(1, Error::FirstMessage)], "{what}");
         assert_eq!(batch.entries().len(), 2, "{what}");
-        disk.write_batch(&batch, &one.store).unwrap();
+        disk.write_batch(&batch, &one).unwrap();
         batch
             .commit(&mut one.acct, &mut one.store)
             .map_err(|(e, _)| e)
@@ -981,7 +989,7 @@ fn a_refused_message_in_a_batch_spends_nothing_and_does_not_poison_it() {
     let (e, _) = batch.add(&one.store, second).unwrap_err();
     assert_eq!(e, Error::UnknownOneTimeKey);
     assert_eq!(batch.entries().len(), 1);
-    disk.write_batch(&batch, &one.store).unwrap();
+    disk.write_batch(&batch, &one).unwrap();
     batch
         .commit(&mut one.acct, &mut one.store)
         .map_err(|(e, _)| e)
@@ -1019,7 +1027,7 @@ fn a_batch_beside_a_concurrent_writer_loses_nothing() {
         assert_eq!(ia.plaintext.as_slice(), a.text().as_bytes());
         // One's write is stale: refused, nothing written.
         assert_eq!(
-            disk.write_batch(&batch, &one.store),
+            disk.write_batch(&batch, &one),
             Err(GenerationMoved),
             "{what}"
         );
@@ -1039,7 +1047,7 @@ fn a_batch_beside_a_concurrent_writer_loses_nothing() {
             "{what}: {:?}",
             refusals[0]
         );
-        disk.write_batch(&retry, &one.store).unwrap();
+        disk.write_batch(&retry, &one).unwrap();
         let ib = retry
             .commit(&mut one.acct, &mut one.store)
             .map_err(|(e, _)| e)
@@ -1078,18 +1086,14 @@ fn account_changes_from_another_process_survive_an_accept() {
         let uploaded = two.acct.generate_one_time_keys(10).created;
         two.acct.mark_keys_as_published();
         let w = PreparedBatch::new(&two.acct, &two.store).unwrap();
-        disk.write_batch(&w, &two.store).unwrap();
+        disk.write_batch(&w, &two).unwrap();
         w.commit(&mut two.acct, &mut two.store).unwrap();
 
         assert!(
             p.is_current(&one.acct, &one.store),
             "one's memory cannot see it"
         );
-        assert_eq!(
-            disk.write_one(&p, &one.store),
-            Err(GenerationMoved),
-            "{what}"
-        );
+        assert_eq!(disk.write_one(&p, &one), Err(GenerationMoved), "{what}");
         one = disk.load();
         let i = accept_following_the_protocol(&mut one, &mut disk, p.into_pending()).unwrap();
         assert_eq!(i.plaintext.as_slice(), a.text().as_bytes());
@@ -1147,11 +1151,15 @@ fn the_per_accept_pickle_leaves_the_replay_record_out() {
         let entry = p.changes().replay_entry.clone().unwrap();
         assert_eq!(entry.kem_key_id, id);
         let lean = p
-            .device_pickle_without_replay(&bob.store)
+            .device_pickle_without_replay(&bob.acct, &bob.store)
             .unwrap()
             .to_json()
             .unwrap();
-        let full = p.device_pickle(&bob.store).unwrap().to_json().unwrap();
+        let full = p
+            .device_pickle(&bob.acct, &bob.store)
+            .unwrap()
+            .to_json()
+            .unwrap();
         // `null` in the lean pickle, a quoted base64 string in the full one.
         assert_eq!(full.len() - lean.len(), b64(n) + 2 - 4, "exchange {n}");
         p.commit(&mut bob.acct, &mut bob.store)
@@ -1160,4 +1168,231 @@ fn the_per_accept_pickle_leaves_the_replay_record_out() {
         assert!(bob.store.replay_entries().contains(&entry));
     }
     assert_eq!(bob.store.replay_record_len(&id), 4);
+}
+
+// ---- the review's follow-up probes ----------------------------------------------------
+
+/// A later pre-key message of a session the batch is accepting (the sender
+/// wrote twice before any reply) carries the same session, base key and KEM
+/// ciphertext. `add` refuses it, naming the batch's session, and after the
+/// commit it opens on that session: the integration's second pass.
+#[test]
+fn a_later_message_on_a_session_in_the_batch_is_named_and_opens_after_the_commit() {
+    for (lr, fb) in COMBINATIONS {
+        let what = format!("LR={lr} FB={fb}");
+        let mut bob = Dev::new("@b:y", "B");
+        let mut a = Msg::new(&mut bob, "A", lr, fb);
+        let OlmMessage::PreKey(later) = a.next() else {
+            panic!("{what}: not a pre-key message")
+        };
+        let mut disk = Disk::of(&bob);
+        let mut one = disk.load();
+        let mut batch = PreparedBatch::new(&one.acct, &one.store).unwrap();
+        batch.add(&one.store, a.pending(&one).unwrap()).unwrap();
+        let session_id = batch.entries()[0].session_id();
+        // Against the state in memory (the batch not yet written), the later
+        // message is a valid first message in its own right.
+        let p = pending(&a.from, &one, &later, &a.kid, &a.out.kem_ciphertext).unwrap();
+        assert_eq!(p.session_id(), session_id, "{what}");
+        let (e, _) = batch.add(&one.store, p).unwrap_err();
+        assert_eq!(
+            e,
+            Error::SessionPendingInBatch {
+                session_id: session_id.clone()
+            },
+            "{what}"
+        );
+        assert_eq!(batch.entries().len(), 1, "{what}");
+        disk.write_batch(&batch, &one).unwrap();
+        let mut inbound = batch
+            .commit(&mut one.acct, &mut one.store)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        assert_eq!(inbound.len(), 1);
+        let session = &mut inbound[0].session;
+        assert_eq!(session.session_id(), session_id);
+        assert_eq!(
+            session.decrypt(&OlmMessage::PreKey(later.clone())).unwrap(),
+            b"second",
+            "{what}"
+        );
+        assert_eq!(disk.room_keys, [a.text()], "{what}");
+        // Outside a batch holding its session, the same message is refused as
+        // already accepted, with the ordinary error.
+        let e = pending(&a.from, &disk.load(), &later, &a.kid, &a.out.kem_ciphertext).unwrap_err();
+        assert!(refused_as_duplicate(&e), "{what}: {e:?}");
+    }
+}
+
+/// The account changed after the batch was made (keys generated and
+/// published): the account pickle and the device pickles are refused, so a
+/// caller that skips `is_current` cannot store an account missing them.
+#[test]
+fn the_account_pickle_of_a_batch_is_refused_after_the_account_changed() {
+    for (lr, fb) in COMBINATIONS {
+        let what = format!("LR={lr} FB={fb}");
+        let mut bob = Dev::new("@b:y", "B");
+        let a = Msg::new(&mut bob, "A", lr, fb);
+        let mut one = Disk::of(&bob).load();
+        let (batch, refused) = batch_of(&one, &[&a]);
+        assert!(refused.is_empty(), "{what}");
+        assert!(batch.account_pickle(&one.acct).is_ok());
+        let made = one.acct.generate_one_time_keys(10).created;
+        one.acct.mark_keys_as_published();
+        assert!(!batch.is_current(&one.acct, &one.store), "{what}");
+        assert!(matches!(batch.account_pickle(&one.acct), Err(Error::Stale)));
+        assert_eq!(
+            batch.device_pickle(&one.acct, &one.store).unwrap_err(),
+            Error::Stale
+        );
+        assert_eq!(
+            batch
+                .device_pickle_without_replay(&one.acct, &one.store)
+                .unwrap_err(),
+            Error::Stale
+        );
+        // The store did not change, so its pickle alone is still the batch's;
+        // it is the account that a write must not take from here.
+        assert!(batch.prekey_store_pickle_without_replay(&one.store).is_ok());
+        // Made again on the changed account, the write carries the keys.
+        let pending = batch.into_pending();
+        let mut again = PreparedBatch::new(&one.acct, &one.store).unwrap();
+        for p in pending {
+            again.add(&one.store, p).map_err(|(e, _)| e).unwrap();
+        }
+        let written = Account::from_pickle(again.account_pickle(&one.acct).unwrap());
+        assert!(
+            made.iter().all(|k| written.find_one_time_key(k).is_some()),
+            "{what}"
+        );
+    }
+}
+
+/// A write that did not land, then `commit` on a reload of the stored
+/// state (instead of `recover`): refused, because a reload is not the
+/// memory the batch was made from. Nothing is released.
+#[test]
+fn a_commit_on_a_reloaded_store_is_refused() {
+    for (lr, fb) in COMBINATIONS {
+        let what = format!("LR={lr} FB={fb}");
+        let mut bob = Dev::new("@b:y", "B");
+        let a = Msg::new(&mut bob, "A", lr, fb);
+        let mut disk = Disk::of(&bob);
+        let one = disk.load();
+        let (batch, _) = batch_of(&one, &[&a]);
+        // The write is lost (it never reaches the disk).
+        let mut reloaded = disk.load();
+        assert!(!batch.is_current(&reloaded.acct, &reloaded.store), "{what}");
+        let batch = match batch.commit(&mut reloaded.acct, &mut reloaded.store) {
+            Err((Error::Stale, b)) => b,
+            other => panic!("{what}: {:?}", other.map(|_| ())),
+        };
+        assert!(disk.room_keys.is_empty());
+        // The right path: recover says it did not land; the exchange is
+        // accepted from the reload.
+        let pending = batch.recover(&reloaded.store).unwrap_err();
+        let (again, refused) = {
+            let mut b = PreparedBatch::new(&reloaded.acct, &reloaded.store).unwrap();
+            let mut refused = Vec::new();
+            for p in pending {
+                if let Err((e, _)) = b.add(&reloaded.store, p) {
+                    refused.push(e);
+                }
+            }
+            (b, refused)
+        };
+        assert!(refused.is_empty(), "{what}: {refused:?}");
+        disk.write_batch(&again, &reloaded).unwrap();
+        let inbound = again
+            .commit(&mut reloaded.acct, &mut reloaded.store)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        assert_eq!(inbound.len(), 1);
+        assert_eq!(disk.room_keys, [a.text()], "{what}");
+    }
+}
+
+/// Two loads of one stored state look the same (same generation, no change
+/// in memory, equal accounts). A batch made on the first is refused on the
+/// second at every step, and still good on the first.
+#[test]
+fn a_batch_is_tied_to_the_memory_it_was_made_from() {
+    let mut bob = Dev::new("@b:y", "B");
+    let a = Msg::new(&mut bob, "A", true, false);
+    let mut disk = Disk::of(&bob);
+    let mut m1 = disk.load();
+    let mut m2 = disk.load();
+    assert_eq!(m1.store.generation(), m2.store.generation());
+    let (batch, _) = batch_of(&m1, &[&a]);
+    assert!(!batch.is_current(&m2.acct, &m2.store));
+    assert_eq!(
+        batch.prekey_store_pickle(&m2.store).unwrap_err(),
+        Error::Stale
+    );
+    assert_eq!(
+        batch.device_pickle(&m2.acct, &m2.store).unwrap_err(),
+        Error::Stale
+    );
+    let mut b2 = PreparedBatch::new(&m2.acct, &m2.store).unwrap();
+    let (e, _) = {
+        let mut batch = batch;
+        let r = batch.add(&m2.store, a.pending(&m2).unwrap()).unwrap_err();
+        // The pending value goes into a batch of m2's own instead.
+        b2.add(&m2.store, r.1).map_err(|(e, _)| e).unwrap();
+        let batch = match batch.commit(&mut m2.acct, &mut m2.store) {
+            Err((Error::Stale, b)) => b,
+            other => panic!("{:?}", other.map(|_| ())),
+        };
+        // On its own memory the batch is current and commits.
+        assert!(batch.is_current(&m1.acct, &m1.store));
+        disk.write_batch(&batch, &m1).unwrap();
+        batch
+            .commit(&mut m1.acct, &mut m1.store)
+            .map_err(|(e, _)| e)
+            .unwrap();
+        (r.0, ())
+    };
+    assert_eq!(e, Error::Stale);
+    // m2's batch, prepared from the old state, loses its compare-and-swap.
+    assert_eq!(disk.write_batch(&b2, &m2), Err(GenerationMoved));
+    assert_eq!(disk.room_keys, [a.text()]);
+}
+
+/// Rows left behind for an erased prekey are reported at load and emptied
+/// once the write that deletes them is committed.
+#[test]
+fn rows_to_delete_are_emptied_by_the_write_that_deletes_them() {
+    let mut bob = Dev::new("@b:y", "B");
+    let a = Msg::new(&mut bob, "A", true, false);
+    let mut one = Disk::of(&bob).load();
+    a.accept(&mut one).unwrap();
+    let rows = one.store.replay_entries();
+    assert_eq!(rows.len(), 1);
+    // Rotations erase the prekey the row is under; the caller's write
+    // leaves the row behind.
+    for now in 0..3 {
+        one.store.rotate_reusable_keys(&mut one.acct, now).unwrap();
+    }
+    assert!(!one.store.last_resort_ids().contains(&a.kid));
+    let batch = PreparedBatch::new(&one.acct, &one.store).unwrap();
+    let lean = batch
+        .device_pickle_without_replay(&one.acct, &one.store)
+        .unwrap();
+    let (acct, store): (_, PrekeyStore) = unpickle_device_with_replay(lean, rows.clone()).unwrap();
+    let mut loaded = Dev {
+        acct,
+        store,
+        user: "@b:y".into(),
+        device: "B".into(),
+    };
+    assert_eq!(
+        loaded.store.replay_rows_to_delete(),
+        std::slice::from_ref(&a.kid)
+    );
+    let write = PreparedBatch::new(&loaded.acct, &loaded.store).unwrap();
+    write
+        .commit(&mut loaded.acct, &mut loaded.store)
+        .map_err(|(e, _)| e)
+        .unwrap();
+    assert!(loaded.store.replay_rows_to_delete().is_empty());
 }

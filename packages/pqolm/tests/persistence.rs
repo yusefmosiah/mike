@@ -401,6 +401,26 @@ fn malformed_store_pickles_are_refused() {
             }),
         ),
         (
+            "a write id with base64 padding",
+            edit(&good, |v| v["writes"][0] = json!(padded(&v["writes"][0]))),
+        ),
+        (
+            "a replay digest with base64 padding",
+            edit(&good, |v| {
+                let i = lr_index(v, true);
+                let d = padded(&v["prekeys"][i]["last_resort"]["replay_digest"]);
+                v["prekeys"][i]["last_resort"]["replay_digest"] = json!(d);
+            }),
+        ),
+        (
+            "an inline replay record with base64 padding",
+            edit(&good, |v| {
+                let i = lr_index(v, true);
+                let r = padded(&v["prekeys"][i]["last_resort"]["replay"]);
+                v["prekeys"][i]["last_resort"]["replay"] = json!(r);
+            }),
+        ),
+        (
             "no replay digest",
             edit(&good, |v| {
                 let i = lr_index(v, true);
@@ -426,6 +446,19 @@ fn malformed_store_pickles_are_refused() {
         );
     }
     assert!(parse(&good).is_ok());
+}
+
+/// The stored unpadded base64 with `=` padding added: the same bytes to a
+/// lenient decoder (checked), another spelling to the strict pickle.
+fn padded(v: &Value) -> String {
+    let s = v.as_str().unwrap();
+    assert!(!s.is_empty() && !s.len().is_multiple_of(4), "{s}");
+    let p = format!("{s}{}", "=".repeat(4 - s.len() % 4));
+    assert_eq!(
+        vodozemac::base64_decode(&p).unwrap(),
+        vodozemac::base64_decode(s).unwrap()
+    );
+    p
 }
 
 #[test]
@@ -964,7 +997,7 @@ fn replay_records_can_be_kept_outside_the_pickle() {
     let row = p.changes().replay_entry.clone().unwrap();
     assert_eq!(row.kem_key_id, id);
     let lean_after = p
-        .device_pickle_without_replay(&bob.store)
+        .device_pickle_without_replay(&bob.acct, &bob.store)
         .unwrap()
         .to_json()
         .unwrap();
@@ -973,7 +1006,11 @@ fn replay_records_can_be_kept_outside_the_pickle() {
     let (acct, store): (_, PrekeyStore) =
         unpickle_device_with_replay(DevicePickle::from_json(&lean_after).unwrap(), rows_after)
             .unwrap();
-    let full_after = p.device_pickle(&bob.store).unwrap().to_json().unwrap();
+    let full_after = p
+        .device_pickle(&bob.acct, &bob.store)
+        .unwrap()
+        .to_json()
+        .unwrap();
     assert_eq!(
         *pickle_device(&acct, &store).to_json().unwrap(),
         *full_after
@@ -1072,7 +1109,7 @@ fn a_write_moves_the_generation_and_a_change_in_memory_does_not() {
     let new_key = bob.acct.generate_one_time_keys(1).created[0];
     assert!(!before.is_current(&bob.acct, &bob.store));
     let batch: PreparedBatch = PreparedBatch::new(&bob.acct, &bob.store).unwrap();
-    let written = Account::from_pickle(batch.account_pickle());
+    let written = Account::from_pickle(batch.account_pickle(&bob.acct).unwrap());
     assert!(written.find_one_time_key(&new_key).is_some());
     let g = bob.store.generation();
     batch.commit(&mut bob.acct, &mut bob.store).unwrap();
@@ -1265,7 +1302,7 @@ fn mutated_pickles_never_panic() {
                     let _ = st.retire_after_restore(&mut a, now);
                     let _ = st.check_consistency(&a);
                     if let Ok(b) = PreparedBatch::new(&a, &st) {
-                        let _ = b.device_pickle(&st).map(|p| p.to_json());
+                        let _ = b.device_pickle(&a, &st).map(|p| p.to_json());
                         let _ = b.commit(&mut a, &mut st);
                     }
                 }
