@@ -332,8 +332,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration), work packages S3.0 (patch scaffolding against pinned upstream) and S3.1 (pqolm prekey-store persistence) in parallel Opus 5.5 lanes. S1 and S2 landed on local main, awaiting push + CI."
-  source_ref: "main e6a897ce (local; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration). S3.0 (patch scaffold) landed on local main at 9815d91c: 39 lines inside upstream against the 2,000 limit, upstream tests 474 off / 475 on, verify.sh exit 0 on the orchestrator's clean rerun. S3.1 (pqolm persistence, branch feat/pqolm-persistence) was sent back by its independent review (stale check ran after the durable write) and is with its builder. S1 and S2 landed on local main, awaiting push + CI."
+  source_ref: "main 9815d91c (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
