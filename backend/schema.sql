@@ -8278,16 +8278,24 @@ grant select, insert, update, delete on public.computer_devices to service_role;
 --   below): a changed localpart would make the bridge sign in as someone else.
 -- state: provisioning -> active; conflict when the localpart was found taken
 --   by an account the bridge did not create (refused, never adopted, needs an
---   operator); deactivating -> deactivated are reserved for account deletion
---   (no behaviour yet).
+--   operator); deactivating -> deactivated when account deletion closes the
+--   chat account (20261211_02_matrix_account_lifecycle.sql). A closing or
+--   closed row is never reopened.
+-- owner_user_id: `on delete set null`, but the trigger and the tombstone
+--   check refuse that update unless the row is already `deactivated`, so an
+--   auth user cannot be deleted while their chat account is live. A closed
+--   row whose owner is gone stays as a tombstone (localpart, server name,
+--   state, timestamps; no owner, no secret), keeping the localpart reserved.
 -- reauth_secret_*: the account's re-authentication password, AES-256-GCM
 --   encrypted by the backend (iv and tag beside it, as user_api_keys stores
 --   keys). Kept only under the identity-reset default (D-IDENTITY-RESET);
---   null in no-reset mode once the account is active.
+--   null in no-reset mode once the account is active, and when closed.
+-- identity_reset_window_*: identity resets taken in the current 24-hour
+--   window (compare-and-set by the backend).
 create table if not exists public.matrix_accounts (
   id uuid primary key default gen_random_uuid(),
   kind text not null default 'person',
-  owner_user_id uuid not null references auth.users(id) on delete cascade,
+  owner_user_id uuid references auth.users(id) on delete set null,
   server_name text not null,
   localpart text not null,
   state text not null default 'provisioning',
@@ -8302,6 +8310,8 @@ create table if not exists public.matrix_accounts (
   conflict_detected_at timestamptz,
   deactivation_requested_at timestamptz,
   deactivated_at timestamptz,
+  identity_reset_window_started_at timestamptz,
+  identity_reset_window_count integer not null default 0,
   constraint matrix_accounts_kind_check check (kind in ('person')),
   constraint matrix_accounts_state_check
     check (state in ('provisioning', 'active', 'conflict', 'deactivating', 'deactivated')),
@@ -8312,7 +8322,15 @@ create table if not exists public.matrix_accounts (
     (reauth_secret_ciphertext is null and reauth_secret_iv is null and reauth_secret_tag is null)
     or (reauth_secret_ciphertext is not null and reauth_secret_iv is not null and reauth_secret_tag is not null)
   ),
-  constraint matrix_accounts_home_localpart_key unique (server_name, localpart)
+  constraint matrix_accounts_home_localpart_key unique (server_name, localpart),
+  constraint matrix_accounts_tombstone_check check (
+    owner_user_id is not null
+    or (state = 'deactivated' and reauth_secret_ciphertext is null)
+  ),
+  constraint matrix_accounts_deactivated_at_check check (
+    state <> 'deactivated' or deactivated_at is not null
+  ),
+  constraint matrix_accounts_reset_window_check check (identity_reset_window_count >= 0)
 );
 
 -- One person account per person per home. Partial so that agent principals
@@ -8327,11 +8345,28 @@ language plpgsql
 set search_path = ''
 as $$
 begin
+  -- The owner may only be cleared, and only on a closed row: that is the
+  -- `on delete set null` of a deleted auth user reaching a tombstone.
   if new.owner_user_id is distinct from old.owner_user_id
-     or new.server_name is distinct from old.server_name
+     and not (old.owner_user_id is not null
+              and new.owner_user_id is null
+              and old.state = 'deactivated'
+              and new.state = 'deactivated') then
+    raise exception 'matrix_accounts identity columns are immutable; close the chat account before deleting its owner'
+      using errcode = '23514';
+  end if;
+  if new.server_name is distinct from old.server_name
      or new.localpart is distinct from old.localpart
      or new.kind is distinct from old.kind then
     raise exception 'matrix_accounts identity columns are immutable'
+      using errcode = '23514';
+  end if;
+  if old.state = 'deactivated' and new.state <> 'deactivated' then
+    raise exception 'a closed chat account cannot be reopened'
+      using errcode = '23514';
+  end if;
+  if old.state = 'deactivating' and new.state not in ('deactivating', 'deactivated') then
+    raise exception 'a closing chat account cannot be reopened'
       using errcode = '23514';
   end if;
   return new;
@@ -8346,6 +8381,34 @@ create trigger matrix_accounts_identity_immutable
   before update on public.matrix_accounts
   for each row
   execute function public.matrix_accounts_identity_immutable();
+
+-- A row that is, was, or is becoming a real account is never deleted: a live
+-- one would lose the only record of which person it belongs to, and a closed
+-- one is the tombstone that keeps its localpart from being reused.
+-- `provisioning` and `conflict` rows stay deletable for the operator
+-- procedures in docs/matrix-identity.md.
+create or replace function public.matrix_accounts_keep_accounts()
+returns trigger
+language plpgsql
+set search_path = ''
+as $$
+begin
+  if old.state in ('active', 'deactivating', 'deactivated') then
+    raise exception 'matrix_accounts rows in state % are not deleted', old.state
+      using errcode = '23514';
+  end if;
+  return old;
+end;
+$$;
+
+revoke all on function public.matrix_accounts_keep_accounts()
+  from public, anon, authenticated;
+
+drop trigger if exists matrix_accounts_keep_accounts on public.matrix_accounts;
+create trigger matrix_accounts_keep_accounts
+  before delete on public.matrix_accounts
+  for each row
+  execute function public.matrix_accounts_keep_accounts();
 
 alter table public.matrix_accounts enable row level security;
 revoke all on table public.matrix_accounts from public, anon, authenticated;
@@ -8516,5 +8579,6 @@ insert into public.schema_migrations (filename) values
   ('20261027_03_sweep_index.sql'),
   ('20261028_01_generated_version_numbering.sql'),
   ('20261028_02_remove_doc_confidential.sql'),
-  ('20261211_01_matrix_accounts.sql')
+  ('20261211_01_matrix_accounts.sql'),
+  ('20261211_02_matrix_account_lifecycle.sql')
 on conflict (filename) do nothing;
