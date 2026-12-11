@@ -1,0 +1,585 @@
+[
+  {
+    "expect": "refused:encapsulation_key_invalid",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "initiator_sees_kem_public",
+      "value": "ffaf00b0e1bc892c97d3720980e632d6c5b9aec58de23c03c87b87dcb7a9b308abdc1834cbc470f9e38f1d365775cb88cd53a04635149ef752c46b753df4b240ca657db29d93d56d99d87097325b989257bf47a18374645244233755b8f3e85885c9af247cc0ffe74ce37b049f5a9e9b474510fb0f568b7d3635555d64cc010b84c9b0c1ff3084c7c049cd51bcb544c4fd4250bce3baf0142c9ce44f244537ea16851c40ce86a982af172d3f536be465afeaaac9a84516b7db8b91e695779bb8a289cbc1641904f8c51f40379762168aa7b084da1316a1a070056ce4b92edfa87d507b70f3cb39a9da8efb71169ce535cfcb875c3c994a378716a40d055c9d4419190961bb244926ed624bd7f158a33137c453a73493046fc911c86675acd9aeeb9b66055269c99bcbf5638657735b5df53bca6212516cc215f65c8c7a90a56cb626fab865ebb3b1b65e6e28a496f5c830cacb6c335500f788a67747869c795a6321f104ac2814a493f4bd79829938170776823a6232aeafd094855582d2650fec388941b59e56f999071483a1284c537ab8a9142cb7602e007a00d3d245b3b07b002d6d55e56de09157f50caf173aa0a0a27876d151313554a47ba69e39200b51a1ae28bccfda50de1a4fa6124cd2a8b4bb513bbb792512848d40660862cb38a36168bb1b8fe902066746b25e5436fb24780bba26dfe752a46bc5273892fb7723b5144b9b6c2d27b09e700576055c4b82b5bcecbaa92af4189ea049873815d6000d12111ccbfa55ca484473f882a326c349b97ee327980373a813c91e3bf1b7f772be78c249e7e60cbe59a1d5bc16b8b4798beab63832b3edd5254a01298357a3db4a5be276aa2c870a1431c9e391418a0924b150c62ff893f4bc06e2d9795c60513a4335df25a95686a0dad9aac586225a719fee80531d4c810769017567bc79138857318cd0485a37eb7c03e2bd339b5fcff4810b668faf74b041c443e6a56b51582297c847f1718d33e6b941a8a632f774e20a80ef2b7a1f71a238a876a1ac560459b75a3c9b6afb80b847c054527387d17e9acc3912e59b6d7c7b1c0c5e360482f86b8b52508dab21106b1517a472170c06b15f529fccdbbc515b82386634391ab34600a244609f2d7cb0f9f940bbfb3ea4d2cc839731116c2efe277a0f52c63eb2b91fc7b4c353a2b66725be1b573ef90c0a62a038b48024788a5b078364ec27b2c31d3b8066f4d60f69da2d027ca7a4e68a8ac49503886756d8a6627c1f224715e69c59e6b572c1a391e5d351a5e26e5f5b87a8fa23e1c892f95a9af4bab23f2b3ac242a046d09b32584697534ca0054a75501d7b913109b93b06f3a75f7029af3056a9191ef49088cca07f576b4c1cf5bcfac4cf7fa566ccd12663c87113f21ec9f05142703c7d8c858ee5b2c4b704a7927d58f723290a3a83da2da01b9607dc2b40e31d10d68097a979477cabdea8a066a91237b371697595a7d9b916b1034a555549c6944de390a63a7cea336d76454cf1274188e49547e73111c05241e4be66076ead1a5d3d8928912bb9192acf5f4118de8bc02377724f96a27ef35cbd5334ee761742d8ac9bf3b4e2c8a1148875679924002a9bc2f8c86e443f101556c96ad3e1fb6d60f6aa79dce53202c0dfbae3374ab5016a07048e0f0758"
+    },
+    "name": "kem public key fails the modulus check",
+    "step": "6.8"
+  },
+  {
+    "expect": "refused:encapsulation_key_invalid",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "initiator_sees_kem_public",
+      "value": "a4a000b0e1bc892c97d3720980e632d6c5b9aec58de23c03c87b87dcb7a9b308abdc1834cbc470f9e38f1d365775cb88cd53a04635149ef752c46b753df4b240ca657db29d93d56d99d87097325b989257bf47a18374645244233755b8f3e85885c9af247cc0ffe74ce37b049f5a9e9b474510fb0f568b7d3635555d64cc010b84c9b0c1ff3084c7c049cd51bcb544c4fd4250bce3baf0142c9ce44f244537ea16851c40ce86a982af172d3f536be465afeaaac9a84516b7db8b91e695779bb8a289cbc1641904f8c51f40379762168aa7b084da1316a1a070056ce4b92edfa87d507b70f3cb39a9da8efb71169ce535cfcb875c3c994a378716a40d055c9d4419190961bb244926ed624bd7f158a33137c453a73493046fc911c86675acd9aeeb9b66055269c99bcbf5638657735b5df53bca6212516cc215f65c8c7a90a56cb626fab865ebb3b1b65e6e28a496f5c830cacb6c335500f788a67747869c795a6321f104ac2814a493f4bd79829938170776823a6232aeafd094855582d2650fec388941b59e56f999071483a1284c537ab8a9142cb7602e007a00d3d245b3b07b002d6d55e56de09157f50caf173aa0a0a27876d151313554a47ba69e39200b51a1ae28bccfda50de1a4fa6124cd2a8b4bb513bbb792512848d40660862cb38a36168bb1b8fe902066746b25e5436fb24780bba26dfe752a46bc5273892fb7723b5144b9b6c2d27b09e700576055c4b82b5bcecbaa92af4189ea049873815d6000d12111ccbfa55ca484473f882a326c349b97ee327980373a813c91e3bf1b7f772be78c249e7e60cbe59a1d5bc16b8b4798beab63832b3edd5254a01298357a3db4a5be276aa2c870a1431c9e391418a0924b150c62ff893f4bc06e2d9795c60513a4335df25a95686a0dad9aac586225a719fee80531d4c810769017567bc79138857318cd0485a37eb7c03e2bd339b5fcff4810b668faf74b041c443e6a56b51582297c847f1718d33e6b941a8a632f774e20a80ef2b7a1f71a238a876a1ac560459b75a3c9b6afb80b847c054527387d17e9acc3912e59b6d7c7b1c0c5e360482f86b8b52508dab21106b1517a472170c06b15f529fccdbbc515b82386634391ab34600a244609f2d7cb0f9f940bbfb3ea4d2cc839731116c2efe277a0f52c63eb2b91fc7b4c353a2b66725be1b573ef90c0a62a038b48024788a5b078364ec27b2c31d3b8066f4d60f69da2d027ca7a4e68a8ac49503886756d8a6627c1f224715e69c59e6b572c1a391e5d351a5e26e5f5b87a8fa23e1c892f95a9af4bab23f2b3ac242a046d09b32584697534ca0054a75501d7b913109b93b06f3a75f7029af3056a9191ef49088cca07f576b4c1cf5bcfac4cf7fa566ccd12663c87113f21ec9f05142703c7d8c858ee5b2c4b704a7927d58f723290a3a83da2da01b9607dc2b40e31d10d68097a979477cabdea8a066a91237b371697595a7d9b916b1034a555549c6944de390a63a7cea336d76454cf1274188e49547e73111c05241e4be66076ead1a5d3d8928912bb9192acf5f4118de8bc02377724f96a27ef35cbd5334ee761742d8ac9bf3b4e2c8a1148875679924002a9bc2f8c86e443f101556c96ad3e1fb6d60f6aa79dce53202c0dfbae3374ab5016a07048e0f07"
+    },
+    "name": "kem public key one byte short",
+    "step": "6.8"
+  },
+  {
+    "expect": "refused:encapsulation_key_invalid",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "initiator_sees_kem_public",
+      "value": "a4a000b0e1bc892c97d3720980e632d6c5b9aec58de23c03c87b87dcb7a9b308abdc1834cbc470f9e38f1d365775cb88cd53a04635149ef752c46b753df4b240ca657db29d93d56d99d87097325b989257bf47a18374645244233755b8f3e85885c9af247cc0ffe74ce37b049f5a9e9b474510fb0f568b7d3635555d64cc010b84c9b0c1ff3084c7c049cd51bcb544c4fd4250bce3baf0142c9ce44f244537ea16851c40ce86a982af172d3f536be465afeaaac9a84516b7db8b91e695779bb8a289cbc1641904f8c51f40379762168aa7b084da1316a1a070056ce4b92edfa87d507b70f3cb39a9da8efb71169ce535cfcb875c3c994a378716a40d055c9d4419190961bb244926ed624bd7f158a33137c453a73493046fc911c86675acd9aeeb9b66055269c99bcbf5638657735b5df53bca6212516cc215f65c8c7a90a56cb626fab865ebb3b1b65e6e28a496f5c830cacb6c335500f788a67747869c795a6321f104ac2814a493f4bd79829938170776823a6232aeafd094855582d2650fec388941b59e56f999071483a1284c537ab8a9142cb7602e007a00d3d245b3b07b002d6d55e56de09157f50caf173aa0a0a27876d151313554a47ba69e39200b51a1ae28bccfda50de1a4fa6124cd2a8b4bb513bbb792512848d40660862cb38a36168bb1b8fe902066746b25e5436fb24780bba26dfe752a46bc5273892fb7723b5144b9b6c2d27b09e700576055c4b82b5bcecbaa92af4189ea049873815d6000d12111ccbfa55ca484473f882a326c349b97ee327980373a813c91e3bf1b7f772be78c249e7e60cbe59a1d5bc16b8b4798beab63832b3edd5254a01298357a3db4a5be276aa2c870a1431c9e391418a0924b150c62ff893f4bc06e2d9795c60513a4335df25a95686a0dad9aac586225a719fee80531d4c810769017567bc79138857318cd0485a37eb7c03e2bd339b5fcff4810b668faf74b041c443e6a56b51582297c847f1718d33e6b941a8a632f774e20a80ef2b7a1f71a238a876a1ac560459b75a3c9b6afb80b847c054527387d17e9acc3912e59b6d7c7b1c0c5e360482f86b8b52508dab21106b1517a472170c06b15f529fccdbbc515b82386634391ab34600a244609f2d7cb0f9f940bbfb3ea4d2cc839731116c2efe277a0f52c63eb2b91fc7b4c353a2b66725be1b573ef90c0a62a038b48024788a5b078364ec27b2c31d3b8066f4d60f69da2d027ca7a4e68a8ac49503886756d8a6627c1f224715e69c59e6b572c1a391e5d351a5e26e5f5b87a8fa23e1c892f95a9af4bab23f2b3ac242a046d09b32584697534ca0054a75501d7b913109b93b06f3a75f7029af3056a9191ef49088cca07f576b4c1cf5bcfac4cf7fa566ccd12663c87113f21ec9f05142703c7d8c858ee5b2c4b704a7927d58f723290a3a83da2da01b9607dc2b40e31d10d68097a979477cabdea8a066a91237b371697595a7d9b916b1034a555549c6944de390a63a7cea336d76454cf1274188e49547e73111c05241e4be66076ead1a5d3d8928912bb9192acf5f4118de8bc02377724f96a27ef35cbd5334ee761742d8ac9bf3b4e2c8a1148875679924002a9bc2f8c86e443f101556c96ad3e1fb6d60f6aa79dce53202c0dfbae3374ab5016a07048e0f075800"
+    },
+    "name": "kem public key one byte long",
+    "step": "6.8"
+  },
+  {
+    "expect": "refused:x25519_all_zero",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "initiator_sees_one_time_key",
+      "value": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    },
+    "name": "one-time key is a low-order point",
+    "step": "6.9"
+  },
+  {
+    "expect": "refused:x25519_all_zero",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "initiator_sees_one_time_key",
+      "value": "0000000000000000000000000000000000000000000000000000000000000000"
+    },
+    "name": "one-time key is all zero",
+    "step": "6.9"
+  },
+  {
+    "expect": "refused:x25519_all_zero",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "initiator_sees_responder_identity",
+      "value": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    },
+    "name": "responder identity key is a low-order point",
+    "step": "6.9"
+  },
+  {
+    "expect": "refused:x25519_all_zero",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "responder_sees_base_key",
+      "value": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    },
+    "name": "base key is a low-order point",
+    "step": "9.7"
+  },
+  {
+    "expect": "refused:x25519_all_zero",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "responder_sees_initiator_identity",
+      "value": "e0eb7a7c3b41b8ae1656e3faf19fc46ada098deb9c32b1fd866205165f49b800"
+    },
+    "name": "initiator identity key is a low-order point",
+    "step": "9.7"
+  },
+  {
+    "expect": "refused:ciphertext_length",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "ciphertext_length",
+      "length": 1087
+    },
+    "name": "ciphertext one byte short",
+    "step": "9.3"
+  },
+  {
+    "expect": "refused:ciphertext_length",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "ciphertext_length",
+      "length": 1089
+    },
+    "name": "ciphertext one byte long",
+    "step": "9.3"
+  },
+  {
+    "expect": "refused:ciphertext_length",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "kind": "ciphertext_length",
+      "length": 0
+    },
+    "name": "ciphertext empty",
+    "step": "9.3"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "byte": 0,
+      "kind": "ciphertext_flip",
+      "mask": 1
+    },
+    "name": "ciphertext first byte altered",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "byte": 1087,
+      "kind": "ciphertext_flip",
+      "mask": 128
+    },
+    "name": "ciphertext last byte altered",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "kem_last_resort",
+      "kind": "responder_view",
+      "value": true
+    },
+    "name": "last-resort flag disagrees",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "one_time_fallback",
+      "kind": "responder_view",
+      "value": true
+    },
+    "name": "fallback flag disagrees",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "kem_key_id",
+      "kind": "responder_view",
+      "value": "AAAAAAAAAA101"
+    },
+    "name": "prekey id altered",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "initiator_user_id",
+      "kind": "responder_view",
+      "value": "@alice101:a.example"
+    },
+    "name": "initiator user id differs",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "initiator_device_id",
+      "kind": "responder_view",
+      "value": "ADEVICE101"
+    },
+    "name": "initiator device id differs",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "initiator_ed25519_public",
+      "kind": "responder_view",
+      "value": "12443f98020ce87201b89fa916e366aed67e97496a0de5c56dcdaf66783d7d43"
+    },
+    "name": "initiator signing key differs",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "responder_user_id",
+      "kind": "responder_view",
+      "value": "@bob101:b.example"
+    },
+    "name": "responder user id differs",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "responder_device_id",
+      "kind": "responder_view",
+      "value": "BDEVICE101"
+    },
+    "name": "responder device id differs",
+    "step": "9.10"
+  },
+  {
+    "expect": "keys_differ",
+    "input": {
+      "base_secret": "62ee8c1d2ea22718c9f8249bbbe74de4ac286066971583a4b4d5204369a0ec6c",
+      "initiator_device_id": "ADEVICE100",
+      "initiator_ed25519_public": "18f5bb08d5d85195ac50bd0ddd52c6906e873888b45efc6bfb11fa009713d963",
+      "initiator_identity_secret": "cc7e60957da872645b19e1b4a9bf9b8e52814995b437e9d0e6ebba19eb5649cb",
+      "initiator_user_id": "@alice100:a.example",
+      "kem_key_id": "AAAAAAAAAA100",
+      "kem_last_resort": false,
+      "kem_m": "a73bfa67d9a428b8a58ac818707834aa38d0cb57b6776315101c8848d9c387a7",
+      "kem_seed": "db568237e65b3033095be9e751012248fe269eb9394e9aaff7b02730876cf0a08d2b2c8881425f8279938fb4206920c6ba3a6f1ea7d55ee44e7bf755142ead12",
+      "one_time_fallback": false,
+      "one_time_secret": "5664f17b923e9945989df4d0562f75e8b40034cc8bfa09bf615405443468164e",
+      "responder_device_id": "BDEVICE100",
+      "responder_ed25519_public": "e0f1c248cb9de004e7b169b39d22d53dd359414acbca3d218a6da0683da05fc8",
+      "responder_identity_secret": "6ac29c2514413ec908bc154812e50647407037588aa48771a563b1c55e2aef4e",
+      "responder_user_id": "@bob100:b.example"
+    },
+    "mutation": {
+      "field": "responder_ed25519_public",
+      "kind": "responder_view",
+      "value": "fcfe9d5dd02f7de7c3aa6539fea7ab35dfb0bafa1c678141bdb23ffe28ba3b6e"
+    },
+    "name": "responder signing key differs",
+    "step": "9.10"
+  }
+]

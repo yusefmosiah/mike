@@ -1,0 +1,49 @@
+[package]
+name = "pqolm"
+version = "0.3.0"
+edition = "2021"
+rust-version = "1.99"
+publish = false
+description = "Hybrid X25519 + ML-KEM-768 session set-up for Olm (x.olm-mlkem768.v3). Unaudited."
+license = "AGPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# Known-answer entry points: raw secrets in, every derived value out, and the
+# ML-KEM operations with caller-chosen randomness or an imported expanded
+# decapsulation key. They exist for the standard's vectors and the handshake
+# vectors only. A shipped build leaves this off (see README "Builds").
+kat = []
+
+[dependencies]
+vodozemac = { version = "=0.12.0", features = ["low-level-api", "wasm_js", "experimental-session-config"] }
+ml-kem = { version = "=0.3.7", features = ["getrandom", "zeroize"] }
+hkdf = "0.13"
+sha2 = "0.11"
+getrandom = { version = "0.4", features = ["wasm_js"] }
+serde_json = "1"
+zeroize = "1"
+wasm-bindgen = "=0.2.130"
+
+[dev-dependencies]
+# The integration tests need the known-answer entry points.
+pqolm = { path = ".", features = ["kat"] }
+
+[[bin]]
+name = "vectors"
+required-features = ["kat"]
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[profile.release]
+opt-level = "s"
+
+# wasm-pack: no wasm-opt pass (it would download a binary at build time and
+# is not needed for the tests).
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
+[package.metadata.wasm-pack.profile.dev]
+wasm-opt = false

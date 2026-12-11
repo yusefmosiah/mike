@@ -1,0 +1,6 @@
+/target/
+/pkg/
+/pkg-*/
+node_modules/
+*.log
+/gocross/pqolmcross
