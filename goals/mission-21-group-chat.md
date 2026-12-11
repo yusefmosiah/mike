@@ -338,6 +338,11 @@ decisions_for_the_owner:
     why: "The reset (D-IDENTITY-RESET default: allowed) refuses to proceed unless an email notice to the account's address is accepted. The repository has no outbound email of its own today, so every reset is refused (fails closed). Configuring a provider means an external account and possibly spend, which need the owner's word."
     options: "Choose and configure a provider (an unused mail library is already a backend dependency); keep resets unavailable (people who lose every device start a new account); drop the email requirement (not recommended: it is the only signal to the person)"
     default: "No sender is configured and none is signed up for: resets stay unavailable until the owner chooses. Nothing else in the mission depends on it."
+  - id: D-FRESH-SIGNIN
+    question: "How strong must 'a fresh sign-in' be before a destructive chat action (removing chat devices, resetting a chat identity)?"
+    why: "Reviews of the identity bridge showed on the pinned auth server that a stolen session can change the password without knowing the old one and then sign in fresh; with MFA, a stolen fully-authenticated session can also enrol its own second factor first. The existing app's own sensitive routes (account deletion, password change, MFA changes) have no recency check at all; that predates this mission and is unchanged by it."
+    options: "Refuse destructive chat actions for a cooling-off period after any password or sign-in-method change; additionally require the current password for password changes (needs a change to the app's password form and an auth-server setting); accept the gap"
+    default: "Cooling-off period of 24 hours after a password or sign-in-method change, inside the chat module only. The wider question of recency checks on the app's own account routes is reported to the owner and not changed here."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
