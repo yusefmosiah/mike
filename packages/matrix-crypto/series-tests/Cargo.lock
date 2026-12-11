@@ -770,6 +770,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hybrid-olm-glue"
+version = "0.0.0"
+dependencies = [
+ "pqolm",
+ "ruma",
+ "serde",
+ "serde_json",
+ "tracing",
+ "vodozemac",
+]
+
+[[package]]
 name = "hyper"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1108,6 +1120,7 @@ name = "matrix-crypto-series-tests"
 version = "0.0.0"
 dependencies = [
  "async-trait",
+ "hybrid-olm-glue",
  "matrix-sdk-common",
  "matrix-sdk-crypto",
  "matrix-sdk-test",
@@ -1178,6 +1191,7 @@ dependencies = [
  "futures-util",
  "hkdf",
  "hmac",
+ "hybrid-olm-glue",
  "itertools",
  "js_option",
  "matrix-sdk-common",

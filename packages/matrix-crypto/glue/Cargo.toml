@@ -1,0 +1,19 @@
+# The hybrid Olm session set-up's glue to matrix-sdk-crypto, kept out of the
+# upstream tree so that the patch series stays small: the patched
+# matrix-sdk-crypto depends on it by path behind its `x-hybrid-olm` feature,
+# and calls it from thin call sites. It never depends on matrix-sdk-crypto
+# (no cycle). It has no dev-dependencies, so `series-tests/` runs its unit
+# tests (`cargo test -p hybrid-olm-glue`) on its lockfile.
+[package]
+name = "hybrid-olm-glue"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+pqolm = { path = "../../pqolm" }
+ruma = { version = "0.18.0", features = ["client-api-c"] }
+serde = "1"
+serde_json = { version = "1", features = ["raw_value"] }
+tracing = "0.1"
+vodozemac = "=0.12.0"

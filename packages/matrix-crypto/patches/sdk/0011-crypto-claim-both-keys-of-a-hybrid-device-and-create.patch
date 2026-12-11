@@ -4,36 +4,30 @@ Date: Fri, 11 Dec 2026 00:00:00 +0000
 Subject: [PATCH] crypto: claim both keys of a hybrid device and create its
  session
 
-A device that lists the hybrid session algorithm is one a session can be set
-up with (`supports_olm`), and it lacks a session until it has one with a
-hybrid record. `/keys/claim` names one algorithm per device, so it gets two
-claims: its `signed_curve25519` key in the request `get_missing_sessions`
-returns, beside any classical claims, and its `x.mlkem768` prekey in a
-second request that `outgoing_requests` hands out until it is answered.
-`session_manager/hybrid.rs` pairs the two answers per device, in either
-order, from the two requests the pair was made with only; a repeated answer
-changes nothing. A device left out of the second answer is marked failed as
-upstream marks one left out of its answer (unless its server failed), and its
-pair is dropped; answers of claims superseded by a newer call, or of pairs
-that are gone, are dropped too. A pair whose second answer is outstanding
-keeps its device out of new claims for at most two minutes.
+A device that lists the hybrid algorithm counts as able to receive Olm, and
+gets two key claims: a `signed_curve25519` claim in the request
+`get_missing_sessions` returns, and an `x.mlkem768` claim handed out by
+`outgoing_requests`. The series' glue crate pairs the two answers per device
+(`hybrid_olm_glue::claims`); the session is made from both objects together,
+through the session set-up crate (`SessionCreationError::Hybrid` on a
+refusal, and the device is marked failed).
 
-With both objects in, `Account::create_outbound_session` hands a device that
-lists the hybrid algorithm to `olm/account/hybrid.rs`, which has the
-session set-up crate verify the device store's device object and the two
-claimed objects and create the session with its record; any refusal is
-`SessionCreationError::Hybrid` and no session, and the device is marked
-failed, as for upstream's invalid signatures. No classical session is made
-for such a device.
+Every path that asks for a claim goes through the pairing for such a device:
+the devices queued for a claim (a wedged session, a key or secret request we
+could not serve) are taken out of the gossip machine's own claim and routed
+by `get_missing_sessions`, with the same back-off as any other device. A
+device whose second claim is never answered is marked failed when its pair
+times out.
 ---
- crates/matrix-sdk-crypto/src/error.rs         |   5 +
- .../src/identities/device.rs                  |   6 +
- crates/matrix-sdk-crypto/src/machine/mod.rs   |   2 +
- crates/matrix-sdk-crypto/src/olm/account.rs   |   5 +
- .../src/olm/account/hybrid.rs                 |  50 +++-
- .../src/session_manager/hybrid.rs             | 233 +++++++++++++++++-
- .../src/session_manager/sessions.rs           |  37 ++-
- 7 files changed, 332 insertions(+), 6 deletions(-)
+ crates/matrix-sdk-crypto/src/error.rs         |  5 ++
+ .../src/gossiping/machine.rs                  |  5 ++
+ .../src/identities/device.rs                  |  6 ++
+ crates/matrix-sdk-crypto/src/machine/mod.rs   |  2 +
+ crates/matrix-sdk-crypto/src/olm/account.rs   |  9 +++
+ crates/matrix-sdk-crypto/src/olm/session.rs   | 16 ++++
+ .../src/session_manager/hybrid.rs             | 40 +++++++++-
+ .../src/session_manager/sessions.rs           | 80 ++++++++++++++++++-
+ 8 files changed, 159 insertions(+), 4 deletions(-)
 
 diff --git a/crates/matrix-sdk-crypto/src/error.rs b/crates/matrix-sdk-crypto/src/error.rs
 index 43e72c2..1a37b22 100644
@@ -51,8 +45,24 @@ index 43e72c2..1a37b22 100644
      /// The user's device is missing a curve25519 key.
      #[error(
          "Tried to create an Olm session for {0} {1}, but the device is missing \
+diff --git a/crates/matrix-sdk-crypto/src/gossiping/machine.rs b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
+index de45cbe..940e0da 100644
+--- a/crates/matrix-sdk-crypto/src/gossiping/machine.rs
++++ b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
+@@ -193,6 +193,11 @@ impl GossipMachine {
+                 (key.to_owned(), device_map)
+             })
+             .collect();
++        // A device that lists the hybrid algorithm is claimed by the session
++        // manager, with both of its keys.
++        #[cfg(feature = "x-hybrid-olm")]
++        let (users_for_key_claim, _) =
++            crate::session_manager::hybrid::take(&self.inner.store, users_for_key_claim).await?;
+ 
+         if !users_for_key_claim.is_empty() {
+             let key_claim_request = KeysClaimRequest::new(users_for_key_claim);
 diff --git a/crates/matrix-sdk-crypto/src/identities/device.rs b/crates/matrix-sdk-crypto/src/identities/device.rs
-index fa735da..09a8383 100644
+index 8c8324a..f3663fa 100644
 --- a/crates/matrix-sdk-crypto/src/identities/device.rs
 +++ b/crates/matrix-sdk-crypto/src/identities/device.rs
 @@ -764,6 +764,12 @@ impl DeviceData {
@@ -69,7 +79,7 @@ index fa735da..09a8383 100644
          {
              self.algorithms().contains(&EventEncryptionAlgorithm::OlmV1Curve25519AesSha2)
 diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
-index ac26211..665c278 100644
+index ac26211..3d6f1db 100644
 --- a/crates/matrix-sdk-crypto/src/machine/mod.rs
 +++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
 @@ -682,6 +682,8 @@ impl OlmMachine {
@@ -77,80 +87,43 @@ index ac26211..665c278 100644
          requests.append(&mut self.inner.verification_machine.outgoing_messages());
          requests.append(&mut self.inner.key_request_machine.outgoing_to_device_requests().await?);
 +        #[cfg(feature = "x-hybrid-olm")]
-+        requests.append(&mut self.inner.session_manager.hybrid_claims.outgoing_requests());
++        requests.append(&mut self.inner.session_manager.hybrid_outgoing_requests());
  
          #[cfg(feature = "experimental-x509-identity-verification")]
          if let Some(signature_upload_request) =
 diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
-index 513cd75..03057f8 100644
+index 898bbc1..0c1d232 100644
 --- a/crates/matrix-sdk-crypto/src/olm/account.rs
 +++ b/crates/matrix-sdk-crypto/src/olm/account.rs
-@@ -1162,6 +1162,11 @@ impl Account {
+@@ -1150,6 +1150,15 @@ impl Account {
          key_map: &OneTimeKeys,
          our_device_keys: DeviceKeys,
      ) -> Result<Session, SessionCreationError> {
 +        // A device that lists the hybrid algorithm gets a hybrid session only.
 +        #[cfg(feature = "x-hybrid-olm")]
 +        if crate::session_manager::hybrid::advertises(device) {
-+            return self.hybrid_create_outbound_session(device, key_map, our_device_keys);
++            let peer = (device.user_id(), device.device_id(), device.as_device_keys());
++            let own = (&*self.user_id, &*self.device_id);
++            let outbound = hybrid_olm_glue::create_outbound(&self.inner, own, peer, key_map)
++                .map_err(|e| SessionCreationError::Hybrid(peer.0.into(), peer.1.into(), e))?;
++            return Ok(Session::from_hybrid(outbound, our_device_keys));
 +        }
          let pre_key_bundle = Self::find_pre_key_bundle(device, key_map)?;
  
          match pre_key_bundle {
-diff --git a/crates/matrix-sdk-crypto/src/olm/account/hybrid.rs b/crates/matrix-sdk-crypto/src/olm/account/hybrid.rs
-index 83ba3d7..642cbe7 100644
---- a/crates/matrix-sdk-crypto/src/olm/account/hybrid.rs
-+++ b/crates/matrix-sdk-crypto/src/olm/account/hybrid.rs
-@@ -1,6 +1,6 @@
- //! The hybrid Olm session set-up's side of the account (`x-hybrid-olm`):
- //! the ML-KEM prekeys (upload, counts, rotation, retirement, the prepared
--//! write).
-+//! write) and the initiator's session creation.
- 
- use super::*;
- 
-@@ -237,4 +237,52 @@ impl Account {
-         }
-         Ok((one_time_keys, fallback_keys))
+diff --git a/crates/matrix-sdk-crypto/src/olm/session.rs b/crates/matrix-sdk-crypto/src/olm/session.rs
+index f172c6d..38b38a0 100644
+--- a/crates/matrix-sdk-crypto/src/olm/session.rs
++++ b/crates/matrix-sdk-crypto/src/olm/session.rs
+@@ -118,6 +118,22 @@ impl Session {
+         self.hybrid_record.as_ref()
      }
-+
-+    /// Creates a hybrid Olm session with `device` (section 6 of the session
-+    /// set-up's specification) from what its two key claims returned:
-+    /// `key_map` holds exactly one `signed_curve25519` key and one
-+    /// `x.mlkem768` prekey. The device object is the device store's
-+    /// (`device`), never one from a claim, and every check is the session
-+    /// set-up crate's; a refusal makes no session.
-+    pub(super) fn hybrid_create_outbound_session(
-+        &self,
-+        device: &DeviceData,
-+        key_map: &OneTimeKeys,
-+        our_device_keys: DeviceKeys,
-+    ) -> Result<Session, SessionCreationError> {
-+        let one = |algorithm: &str| {
-+            let mut keys = key_map.iter().filter(|(id, _)| id.algorithm().as_str() == algorithm);
-+            match (keys.next(), keys.next()) {
-+                (Some((id, key)), None) => Ok((id.key_name().as_str(), key.json().get())),
-+                _ => Err(pqolm::Error::Malformed("claimed keys")),
-+            }
-+        };
-+        let outbound = (|| {
-+            let ((_, curve), (key_id, kem)) =
-+                (one(pqolm::SIGNED_CURVE25519)?, one(pqolm::KEM_KEY_ALGORITHM)?);
-+            let json = serde_json::to_string(device.as_device_keys())
-+                .map_err(|_| pqolm::Error::Malformed("device keys"))?;
-+            let (user_id, device_id) = (device.user_id().as_str(), device.device_id().as_str());
-+            let peer = pqolm::VerifiedDevice::from_signed_json(&json, user_id, device_id)?;
-+            let one_time_key = pqolm::CurveOneTimeKey::from_signed_json(curve, &peer)?;
-+            let kem = pqolm::KemPrekey::from_signed_json(kem, key_id, &peer)?;
-+            let (own_user, own_device) = (self.user_id.as_str(), self.device_id.as_str());
-+            pqolm::create_outbound(&self.inner, own_user, own_device, &peer, &one_time_key, &kem)
-+        })()
-+        .map_err(|e| {
-+            SessionCreationError::Hybrid(device.user_id().into(), device.device_id().into(), e)
-+        })?;
-+
+ 
++    /// The session the hybrid set-up's initiator made, created now.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) fn from_hybrid(outbound: pqolm::Outbound, our_device_keys: DeviceKeys) -> Self {
 +        let now = SecondsSinceUnixEpoch::now();
-+        Ok(Session {
++        Session {
 +            session_id: outbound.session.session_id().into(),
 +            inner: Arc::new(Mutex::new(outbound.session)),
 +            sender_key: outbound.record.peer_curve25519,
@@ -159,257 +132,68 @@ index 83ba3d7..642cbe7 100644
 +            creation_time: now,
 +            last_use_time: now,
 +            hybrid_record: Some(outbound.record),
-+        })
++        }
 +    }
- }
++
+     /// Get the [`EventEncryptionAlgorithm`] of this [`Session`].
+     #[allow(clippy::unused_async)] // The experimental-algorithms feature uses async code.
+     pub async fn algorithm(&self) -> EventEncryptionAlgorithm {
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
-index 1db9c09..398588e 100644
+index ac38a2d..6acccab 100644
 --- a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
 +++ b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
-@@ -1,7 +1,49 @@
--//! Which devices the hybrid Olm session set-up (`x-hybrid-olm`) serves, and
+@@ -1,7 +1,18 @@
+ //! Which devices the hybrid Olm session set-up (`x-hybrid-olm`) serves, and
 -//! on which sessions.
-+//! Which devices the hybrid Olm session set-up (`x-hybrid-olm`) serves, on
-+//! which sessions, and its two key claims.
-+//!
-+//! A session needs a `signed_curve25519` key and an `x.mlkem768` prekey of the
-+//! same device, and a `/keys/claim` request names one algorithm per device.
-+//! `get_missing_sessions` returns the first claim (the Curve25519 key, beside
-+//! any classical claims), and the second (the prekey) is queued here for
-+//! `OlmMachine::outgoing_requests`. The two answers are paired per device, in
-+//! whichever order they arrive, and only answers to the two requests a device's
-+//! pair was made with count. When both are in, the session is created from the
-+//! two objects together; a device left out of either answer is marked failed,
-+//! as upstream marks a device left out of its one answer, and its pair is
-+//! dropped (the key the other answer spent on the homeserver is lost).
-+//!
-+//! The next `get_missing_sessions` call supersedes every pair whose first claim
-+//! was never answered, as it supersedes upstream's request: only one such
-+//! request is in flight at a time. A pair still waiting for its second answer
-+//! keeps its device out of new claims, for at most [`PAIR_TIMEOUT`].
++//! on which sessions. Its two key claims pair in `hybrid_olm_glue::claims`.
  
 -use crate::{DeviceData, olm::Session};
-+use std::{
-+    collections::{BTreeMap, BTreeSet},
-+    sync::Arc,
-+    time::Duration,
++use std::collections::BTreeMap;
++
++use ruma::{OneTimeKeyAlgorithm, OwnedDeviceId, OwnedUserId};
++
++use crate::{
++    DeviceData,
++    olm::Session,
++    store::{Result as StoreResult, Store},
 +};
 +
-+use matrix_sdk_common::{failures_cache::FailuresCache, locks::RwLock as StdRwLock};
-+use ruma::{
-+    OneTimeKeyAlgorithm, OwnedDeviceId, OwnedServerName, OwnedTransactionId, OwnedUserId,
-+    TransactionId,
-+    api::client::keys::claim_keys::v3::{
-+        Request as KeysClaimRequest, Response as KeysClaimResponse,
-+    },
-+    assign,
-+    time::Instant,
-+};
-+use tracing::{debug, warn};
-+
-+use crate::{DeviceData, olm::Session, types::requests::OutgoingRequest};
-+
-+/// How long a pair may wait for its second answer before its device is
-+/// claimed again.
-+pub(crate) const PAIR_TIMEOUT: Duration = Duration::from_secs(120);
-+
-+type Device = (OwnedUserId, OwnedDeviceId);
-+type OneTimeKeys =
-+    BTreeMap<ruma::OwnedOneTimeKeyId, ruma::serde::Raw<ruma::encryption::OneTimeKey>>;
++/// Devices to claim keys for, with the one algorithm a claim names for each.
++pub(crate) type ClaimMap = BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, OneTimeKeyAlgorithm>>;
  
  /// Whether `device` lists the hybrid session algorithm in its signed keys.
  pub(crate) fn advertises(device: &DeviceData) -> bool {
-@@ -13,3 +55,188 @@ pub(crate) fn advertises(device: &DeviceData) -> bool {
- pub(crate) fn usable(device: &DeviceData, session: &Session) -> bool {
-     !advertises(device) || session.hybrid_record.is_some()
+@@ -24,3 +35,28 @@ pub(crate) async fn most_recent(device: &DeviceData, sessions: &[Session]) -> Op
+     }
+     None
  }
 +
 +/// Whether `device` lacks a session that messages to it may go on.
-+pub(crate) fn missing(device: &DeviceData, sessions: &[Session]) -> bool {
-+    !sessions.iter().any(|session| usable(device, session))
++pub(crate) async fn missing(device: &DeviceData, sessions: &[Session]) -> bool {
++    most_recent(device, sessions).await.is_none()
 +}
 +
-+/// One device's two claims and what has come back.
-+struct Pair {
-+    first: OwnedTransactionId,
-+    second: OwnedTransactionId,
-+    curve: Option<OneTimeKeys>,
-+    kem: Option<OneTimeKeys>,
-+    started: Instant,
-+}
-+
-+/// One `get_missing_sessions` call's hybrid claims, kept for
-+/// [`PAIR_TIMEOUT`] so that their answers are recognised, and never read as
-+/// a classical claim's, even after the pairs are gone (superseded, failed,
-+/// complete or repeated).
-+struct Claims {
-+    first: OwnedTransactionId,
-+    devices: BTreeSet<Device>,
-+    second: OutgoingRequest,
-+    made: Instant,
-+}
-+
-+#[derive(Default)]
-+struct State {
-+    pairs: BTreeMap<Device, Pair>,
-+    /// By the second claim's request id.
-+    claims: BTreeMap<OwnedTransactionId, Claims>,
-+}
-+
-+/// The claims in progress.
-+#[derive(Clone, Default)]
-+pub(crate) struct HybridClaims {
-+    state: Arc<StdRwLock<State>>,
-+}
-+
-+impl std::fmt::Debug for HybridClaims {
-+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-+        let state = self.state.read();
-+        f.debug_struct("HybridClaims").field("pairs", &state.pairs.len()).finish_non_exhaustive()
-+    }
-+}
-+
-+impl HybridClaims {
-+    /// Whether a pair for this device waits for its second answer, so that it
-+    /// is not claimed again now.
-+    pub(crate) fn waiting(&self, user_id: &ruma::UserId, device_id: &ruma::DeviceId) -> bool {
-+        let state = self.state.read();
-+        state.pairs.iter().any(|((u, d), pair)| {
-+            u == user_id && d == device_id && pair.curve.is_some() && !expired(pair.started)
-+        })
-+    }
-+
-+    /// Starts a pair for each of `devices`, whose Curve25519 keys the first
-+    /// claim `first` asks for, and queues their second claim. Pairs whose
-+    /// first claim was never answered, and pairs past [`PAIR_TIMEOUT`], are
-+    /// dropped first.
-+    pub(crate) fn begin(&self, first: Option<&TransactionId>, devices: Vec<Device>) {
-+        let mut state = self.state.write();
-+        state.pairs.retain(|_, pair| pair.curve.is_some() && !expired(pair.started));
-+        state.claims.retain(|_, claims| !expired(claims.made));
-+        let (Some(first), false) = (first, devices.is_empty()) else { return };
-+
-+        let mut by_user: BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, OneTimeKeyAlgorithm>> =
-+            BTreeMap::new();
-+        for (user_id, device_id) in &devices {
-+            let algorithm = pqolm::KEM_KEY_ALGORITHM.into();
-+            by_user.entry(user_id.clone()).or_default().insert(device_id.clone(), algorithm);
-+        }
-+        let request = assign!(KeysClaimRequest::new(by_user), {
-+            timeout: Some(Duration::from_secs(10)),
-+        });
-+        let second = TransactionId::new();
-+        let made = Instant::now();
-+        debug!(?first, ?second, ?devices, "Claiming the hybrid set-up's keys in two requests");
-+        for device in &devices {
-+            let pair = Pair {
-+                first: first.to_owned(),
-+                second: second.clone(),
-+                curve: None,
-+                kem: None,
-+                started: made,
-+            };
-+            state.pairs.insert(device.clone(), pair);
-+        }
-+        let request =
-+            OutgoingRequest { request_id: second.clone(), request: Arc::new(request.into()) };
-+        let devices = devices.into_iter().collect();
-+        state
-+            .claims
-+            .insert(second, Claims { first: first.to_owned(), devices, second: request, made });
-+    }
-+
-+    /// The second claims that a pair still waits for.
-+    pub(crate) fn outgoing_requests(&self) -> Vec<OutgoingRequest> {
-+        let state = self.state.read();
-+        let waiting = |id: &TransactionId| {
-+            state.pairs.values().any(|pair| pair.second == id && pair.kem.is_none())
-+        };
-+        state
-+            .claims
-+            .iter()
-+            .filter(|(id, _)| waiting(id))
-+            .map(|(_, claims)| claims.second.clone())
-+            .collect()
-+    }
-+
-+    /// Takes a `/keys/claim` answer. Returns the answer for upstream's session
-+    /// creation, and whether `request_id` was a second claim (whose answer is
-+    /// this module's alone). Every hybrid device of a claim of this module, and
-+    /// every device with a pair in progress, is taken out of the answer; each
-+    /// pair now complete goes back in with both of its key objects. A device of
-+    /// a pair left out of a second claim's answer is marked failed unless its
-+    /// server failed (one left out of a first claim's is marked by upstream).
-+    pub(crate) fn receive(
-+        &self,
-+        request_id: &TransactionId,
-+        response: &KeysClaimResponse,
-+        failed_servers: &BTreeSet<OwnedServerName>,
-+        failed_devices: &StdRwLock<BTreeMap<OwnedUserId, FailuresCache<OwnedDeviceId>>>,
-+    ) -> (KeysClaimResponse, bool) {
-+        let mut state = self.state.write();
-+        let second = state.claims.contains_key(request_id);
-+        let mut rest = if second { BTreeMap::new() } else { response.one_time_keys.clone() };
-+        let ours = state.claims.values().filter(|c| c.first == request_id);
-+        let hybrid: BTreeSet<Device> = ours.flat_map(|c| c.devices.iter().cloned()).collect();
-+        for (user_id, device_id) in hybrid.iter().chain(state.pairs.keys()) {
-+            if let Some(devices) = rest.get_mut(user_id) {
-+                devices.remove(device_id);
++/// Takes out of `claims` every device that the store knows to list the
++/// hybrid algorithm: such a device is claimed through the two paired claims
++/// alone, never by one Curve25519 claim. Returns the rest and those taken.
++pub(crate) async fn take(
++    store: &Store,
++    mut claims: ClaimMap,
++) -> StoreResult<(ClaimMap, Vec<hybrid_olm_glue::claims::Device>)> {
++    let mut taken = Vec::new();
++    for (user_id, devices) in &mut claims {
++        for device_id in devices.keys().cloned().collect::<Vec<_>>() {
++            if store.get_device_data(user_id, &device_id).await?.is_some_and(|d| advertises(&d)) {
++                devices.remove(&device_id);
++                taken.push((user_id.clone(), device_id));
 +            }
 +        }
-+        rest.retain(|_, devices| !devices.is_empty());
-+
-+        let mut complete = Vec::new();
-+        let mut dropped = Vec::new();
-+        for (device, pair) in state.pairs.iter_mut() {
-+            let half = if pair.first == request_id {
-+                &mut pair.curve
-+            } else if pair.second == request_id {
-+                &mut pair.kem
-+            } else {
-+                continue;
-+            };
-+            let (user_id, device_id) = device;
-+            match response.one_time_keys.get(user_id).and_then(|d| d.get(device_id)) {
-+                // A repeated answer changes nothing: the first one stands.
-+                Some(_) if half.is_some() => {
-+                    warn!(?user_id, ?device_id, "A repeated `/keys/claim` answer ignored");
-+                }
-+                Some(keys) => *half = Some(keys.clone()),
-+                None => dropped.push(device.clone()),
-+            }
-+            if pair.curve.is_some() && pair.kem.is_some() {
-+                complete.push(device.clone());
-+            }
-+        }
-+
-+        for (user_id, device_id) in dropped {
-+            warn!(?user_id, ?device_id, "No hybrid session: a claimed key is missing");
-+            if second && !failed_servers.contains(user_id.server_name()) {
-+                failed_devices
-+                    .write()
-+                    .entry(user_id.clone())
-+                    .or_default()
-+                    .insert(device_id.clone());
-+            }
-+            state.pairs.remove(&(user_id, device_id));
-+        }
-+        for device in complete {
-+            let Some(pair) = state.pairs.remove(&device) else { continue };
-+            let mut keys = pair.curve.unwrap_or_default();
-+            keys.extend(pair.kem.unwrap_or_default());
-+            let (user_id, device_id) = device;
-+            rest.entry(user_id).or_default().insert(device_id, keys);
-+        }
-+        (KeysClaimResponse::new(rest), second)
 +    }
-+}
-+
-+fn expired(started: Instant) -> bool {
-+    started.elapsed() >= PAIR_TIMEOUT
++    claims.retain(|_, devices| !devices.is_empty());
++    Ok((claims, taken))
 +}
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
-index 7989550..b4ba2d4 100644
+index 7989550..2a8f8e6 100644
 --- a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
 +++ b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
 @@ -73,6 +73,10 @@ pub(crate) struct SessionManager {
@@ -419,7 +203,7 @@ index 7989550..b4ba2d4 100644
 +
 +    /// The hybrid set-up's claims in progress, two per device.
 +    #[cfg(feature = "x-hybrid-olm")]
-+    pub(crate) hybrid_claims: super::hybrid::HybridClaims,
++    hybrid_claims: Arc<StdRwLock<hybrid_olm_glue::claims::Claims>>,
  }
  
  impl SessionManager {
@@ -432,66 +216,112 @@ index 7989550..b4ba2d4 100644
          }
      }
  
-@@ -225,6 +231,8 @@ impl SessionManager {
-         }
- 
-         let mut failed_devices_by_user: BTreeMap<_, UserFailedDeviceInfo> = BTreeMap::new();
+@@ -207,6 +213,8 @@ impl SessionManager {
+     ) -> StoreResult<Option<(OwnedTransactionId, KeysClaimRequest)>> {
+         let mut missing_session_devices_by_user: BTreeMap<_, BTreeMap<_, _>> = BTreeMap::new();
+         let mut timed_out_devices_by_user: BTreeMap<_, BTreeSet<_>> = BTreeMap::new();
 +        #[cfg(feature = "x-hybrid-olm")]
-+        let mut hybrid_devices = Vec::new();
++        self.hybrid_fail(self.hybrid_claims.write().expire(ruma::time::Instant::now()));
  
-         for (user_id, user_devices) in devices_by_user {
-             for (device_id, device) in user_devices {
+         let unfailed_users = users.filter(|u| !self.failures.contains(u.server_name()));
+ 
 @@ -238,7 +246,11 @@ impl SessionManager {
                      let sessions = self.store.get_sessions(&sender_key.to_base64()).await?;
  
                      let is_missing = if let Some(sessions) = sessions {
 -                        sessions.lock().await.is_empty()
 +                        #[cfg(feature = "x-hybrid-olm")]
-+                        let sessions = super::hybrid::missing(&device, &sessions.lock().await);
++                        let missing = super::hybrid::missing(&device, &sessions.lock().await).await;
 +                        #[cfg(not(feature = "x-hybrid-olm"))]
-+                        let sessions = sessions.lock().await.is_empty();
-+                        sessions
++                        let missing = sessions.lock().await.is_empty();
++                        missing
                      } else {
                          true
                      };
-@@ -251,6 +263,10 @@ impl SessionManager {
-                             .or_default()
-                             .insert(device_id);
-                     } else if is_missing && !is_timed_out {
-+                        #[cfg(feature = "x-hybrid-olm")]
-+                        if super::hybrid::advertises(&device) {
-+                            hybrid_devices.push((user_id.clone(), device_id.clone()));
-+                        }
-                         missing_session_devices_by_user
-                             .entry(user_id.to_owned())
-                             .or_default()
-@@ -311,10 +327,16 @@ impl SessionManager {
+@@ -275,6 +287,8 @@ impl SessionManager {
+                     .map(|device_id| (device_id.clone(), OneTimeKeyAlgorithm::SignedCurve25519)),
+             );
+         }
++        #[cfg(feature = "x-hybrid-olm")]
++        let hybrid_devices = self.hybrid_route(&mut missing_session_devices_by_user).await?;
+ 
+         if tracing::level_enabled!(tracing::Level::DEBUG) {
+             // Reformat the map to skip the encryption algorithm, which isn't
+@@ -311,13 +325,63 @@ impl SessionManager {
          // stash the details of the request so that we can refer to it when
          // handling the response
          *(self.current_key_claim_request.write()) = result.clone();
 +        #[cfg(feature = "x-hybrid-olm")]
-+        self.hybrid_claims.begin(result.as_ref().map(|r| &*r.0), hybrid_devices);
++        self.hybrid_claims.write().begin(
++            ruma::time::Instant::now(),
++            result.as_ref().map(|r| &*r.0),
++            hybrid_devices,
++            Self::KEY_CLAIM_TIMEOUT,
++        );
          Ok(result)
      }
  
      fn is_user_timed_out(&self, user_id: &UserId, device_id: &DeviceId) -> bool {
 +        #[cfg(feature = "x-hybrid-olm")]
-+        if self.hybrid_claims.waiting(user_id, device_id) {
++        if self.hybrid_claims.read().waiting(user_id, device_id, ruma::time::Instant::now()) {
 +            return true;
 +        }
          self.failed_devices.read().get(user_id).is_some_and(|d| d.contains(device_id))
      }
  
-@@ -462,9 +484,20 @@ impl SessionManager {
++    /// Takes the devices that list the hybrid algorithm out of `claims`, and
++    /// puts back those not backed off, for both claims: whatever asked for
++    /// them (a missing session, a wedged one, a request we could not serve).
++    #[cfg(feature = "x-hybrid-olm")]
++    async fn hybrid_route(
++        &self,
++        claims: &mut super::hybrid::ClaimMap,
++    ) -> StoreResult<Vec<(OwnedUserId, OwnedDeviceId)>> {
++        let (rest, mut devices) = super::hybrid::take(&self.store, std::mem::take(claims)).await?;
++        *claims = rest;
++        devices.retain(|(u, d)| {
++            !self.failures.contains(u.server_name()) && !self.is_user_timed_out(u, d)
++        });
++        for (user_id, device_id) in &devices {
++            let algorithm = OneTimeKeyAlgorithm::SignedCurve25519;
++            claims.entry(user_id.clone()).or_default().insert(device_id.clone(), algorithm);
++        }
++        Ok(devices)
++    }
++
++    #[cfg(feature = "x-hybrid-olm")]
++    fn hybrid_fail(&self, devices: Vec<(OwnedUserId, OwnedDeviceId)>) {
++        let mut failed = self.failed_devices.write();
++        for (user_id, device_id) in devices {
++            failed.entry(user_id).or_default().insert(device_id);
++        }
++    }
++
++    /// The hybrid set-up's second claims still waited for.
++    #[cfg(feature = "x-hybrid-olm")]
++    pub(crate) fn hybrid_outgoing_requests(&self) -> Vec<OutgoingRequest> {
++        let requests = self.hybrid_claims.read().outgoing_requests().into_iter();
++        let request = |(request_id, r): (_, KeysClaimRequest)| OutgoingRequest {
++            request_id,
++            request: Arc::new(r.into()),
++        };
++        requests.map(request).collect()
++    }
++
+     /// This method will try to figure out for which devices a one-time key was
+     /// requested but is not present in the response.
+     ///
+@@ -462,9 +526,21 @@ impl SessionManager {
              .collect();
          let successful_servers = response.one_time_keys.keys().map(|u| u.server_name());
  
-+        // A hybrid device's claims are paired before its session is created.
++        // A hybrid device's two claims are paired before its session is made.
 +        #[cfg(feature = "x-hybrid-olm")]
-+        let (rest, second) =
-+            self.hybrid_claims.receive(request_id, response, &failed_servers, &self.failed_devices);
++        let hybrid = self.hybrid_claims.write().receive(request_id, response, &failed_servers);
 +        #[cfg(feature = "x-hybrid-olm")]
-+        let response = &rest;
++        let (response, second) = (&hybrid.rest, hybrid.second);
++        #[cfg(feature = "x-hybrid-olm")]
++        self.hybrid_fail(hybrid.failed);
 +        #[cfg(not(feature = "x-hybrid-olm"))]
 +        let second = false;
 +

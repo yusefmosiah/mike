@@ -2665,6 +2665,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hybrid-olm-glue"
+version = "0.0.0"
+dependencies = [
+ "pqolm",
+ "ruma",
+ "serde",
+ "serde_json",
+ "tracing",
+ "vodozemac",
+]
+
+[[package]]
 name = "hyper"
 version = "1.11.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3715,6 +3727,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "http",
+ "hybrid-olm-glue",
  "insta",
  "itertools 0.15.0",
  "js_option",

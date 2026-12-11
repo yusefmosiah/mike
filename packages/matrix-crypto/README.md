@@ -22,6 +22,15 @@ S3.5), so nothing it sends that way can be read by another build of this
 series; and it encrypts and decrypts nothing in a room under the hybrid room
 algorithm.
 
+**Upstream's own tests cover less of a feature-on build.** With the feature
+on, 43 of `matrix-sdk-crypto`'s unit tests fail (50 with the bindings'
+feature set), by design: their helpers build a classical session for a peer
+that lists only the hybrid algorithm, which this build refuses. `verify.sh`
+lists each one with its cause (`failing_with_feature`), and fails if one
+passes or fails for another reason, but until S3.5 empties the list those
+tests check nothing with the feature on. Emptying it is part of S3.5's exit
+criterion. All of them pass with the feature off.
+
 What the initiator does now (S3.4):
 
 - A device whose signed keys list `x.olm-mlkem768.v3` counts as able to
@@ -30,7 +39,11 @@ What the initiator does now (S3.4):
   `get_missing_sessions` returns (beside any classical claims), and an
   `x.mlkem768` claim, handed out by `OlmMachine::outgoing_requests()` as an
   ordinary key-claim request. The two answers are paired per device in
-  either order (see "The two claims" below).
+  either order (see "The two claims" below). Every route that asks for a
+  claim (a missing session, a wedged one, a key or secret request we could
+  not serve) goes through the same pair of claims, with upstream's
+  failure back-off; none ever asks for a Curve25519 key alone for such a
+  device.
 - The session is made only by `pqolm`: the device keys, both claimed
   objects and their signatures are checked by the crate, then
   `pqolm::create_outbound`. A refusal makes no session and marks the device
@@ -43,7 +56,9 @@ What the initiator does now (S3.4):
   on none after a reply.
 - A device that lists the hybrid algorithm is sent to only on a session with
   a hybrid record: a classical session with it is never chosen, and does not
-  count as its session.
+  count as its session. Nor does a hybrid session that could not send (an
+  initiator's session that lost `CT` before any reply, which only corrupt or
+  foreign state can show): it is replaced.
 
 **It is still a classical client toward everything else, and nothing
 classical is refused yet:**
@@ -77,7 +92,9 @@ What must land before a feature-on build is a client at all:
 
 - **S3.5 responder and durable transaction:** accepting a first message;
   account, prekeys, replay record, session, record and room keys committed
-  in one transaction with a generation check, on every store.
+  in one transaction with a generation check, on every store; and upstream's
+  test helpers adapted so that `verify.sh`'s list of upstream tests failing
+  with the feature on is empty (its exit criterion).
 - **S3.6 refusals and trust:** classical Olm in and out, backup, dehydrated
   devices, key imports and history bundles, stock room algorithm; room keys
   of a hybrid room only over sessions carrying a hybrid record; forced
@@ -120,9 +137,9 @@ What must land before a feature-on build is a client at all:
 | sdk 0006 crypto: name room events under the hybrid room algorithm, fail closed | 48 | `RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768` (Megolm v1 content under its own name). No group session is created for the hybrid room algorithm (as upstream) and room settings refuse it; its events never decrypt, their key is reported unavailable and is never requested |
 | sdk 0007 crypto: hybrid prekeys: upload, counts and rotation through the prekey store | 382 | `Account` owns a `pqolm::PrekeyStore`, pickled inside `PickledAccount` (`hybrid_prekeys`, optional). New accounts make 50 ML-KEM one-time prekeys and the first reusable pair, and an account loaded without a store gets the same; `keys_for_upload` adds the crate's signed objects (or uploads nothing if it cannot); `mark_keys_as_published` marks them; `update_key_counts` reads the `x.mlkem768` count (absent from a key upload response: 0) and the unused fallback kinds, and makes nothing of any kind while any key waits for upload; the fallback key is made and retired only with the last-resort prekey (upstream's timer is off and its test ignored). `hybrid_retire_after_restore` and `hybrid_prekey_health` on `Account` and `OlmMachine`; `StoreTransaction::commit` prepares the crate's write once per save. Nothing added panics |
 | sdk 0008 crypto: refuse dehydrated devices with the hybrid set-up | 26 | `DehydratedDevices::create`, `rehydrate` and `DehydratedDevice::keys_for_upload` return `DehydrationError::HybridOlm` first; the FFI maps it to its store error. Upstream's four dehydration tests are ignored with the feature on |
-| sdk 0009 crypto: move the hybrid prekeys' account code into a module of its own | 482 (net +8) | A move: 0007's delegating `impl Account` block goes from `olm/account.rs` to the new `olm/account/hybrid.rs`, behind one `mod` and one `use`. `olm/account.rs`'s own changed lines fall from 353 to 121 |
-| sdk 0010 crypto: send on hybrid sessions, with x.kem until a reply | 54 | `Session::encrypt` on a session with a record sends through `pqolm::event::encrypt` (replacing 0005's refusal); `decrypt` forgets `CT` once a reply is in; `OlmError::Hybrid`; `Device`'s session choice (`get_most_recent_session`) skips a session without a record for a device that lists the hybrid algorithm (the rule is `session_manager/hybrid.rs`'s `usable`) |
-| sdk 0011 crypto: claim both keys of a hybrid device and create its session | 338 | `session_manager/hybrid.rs` (new): the pairing of the two claims. `SessionManager::get_missing_sessions` counts a device as missing a session by the same rule and starts the pairs; `receive_keys_claim_response` hands both answers to the pairing; `OlmMachine::outgoing_requests` adds the second claims; `DeviceData::supports_olm` is true for a device that lists the hybrid algorithm; `Account::create_outbound_session` goes through `pqolm` for it (`olm/account/hybrid.rs`); `SessionCreationError::Hybrid` |
+| sdk 0009 crypto: keep the hybrid prekeys' account code in the series' glue crate | 285 (counter −197) | The account's prekey store, prepared write and upkeep state become one `hybrid_olm_glue::Prekeys` (in `glue/`, outside the upstream tree), which does the work 0007's delegating `impl Account` block did; `Account` keeps its public methods as one-line delegations. Adds the glue crate as a path dependency behind `x-hybrid-olm` |
+| sdk 0010 crypto: send on hybrid sessions, with x.kem until a reply | 62 | `Session::encrypt` on a session with a record sends through `pqolm::event::encrypt` (replacing 0005's refusal); `decrypt` forgets `CT` once a reply is in; `OlmError::Hybrid`; `Device`'s session choice (`get_most_recent_session`, through `session_manager/hybrid.rs`'s `most_recent`) skips a session without a record for a device that lists the hybrid algorithm, and a hybrid session whose record cannot send (`pqolm::SessionRecord::can_send`) |
+| sdk 0011 crypto: claim both keys of a hybrid device and create its session | 163 | The pairing is `hybrid_olm_glue::claims` (outside the tree); upstream keeps the call sites. `SessionManager::get_missing_sessions` counts a device as missing a session by 0010's rule, routes every device that lists the hybrid algorithm (including upstream's re-claim set) to the two claims with the usual back-off, and starts the pairs; the gossip machine's own claim leaves such devices out; `receive_keys_claim_response` hands both answers to the pairing; a pair that times out marks its device failed; `OlmMachine::outgoing_requests` adds the second claims; `DeviceData::supports_olm` is true for such a device; `Account::create_outbound_session` makes its session through `hybrid_olm_glue::create_outbound`; `SessionCreationError::Hybrid` |
 | wasm 0001 build against the sibling patched matrix-rust-sdk checkout | 8 | `[patch]` to `../matrix-rust-sdk` |
 | wasm 0002 forward the x-hybrid-olm feature | 3 | |
 | wasm 0003 libolm migration: migrated sessions carry no hybrid record | 3 | Compiles against the new `PickledSession` field |
@@ -148,7 +165,10 @@ caller changes:
   `mark_request_as_sent` already sends every key-claim answer to the session
   manager.
 
-Each device gets a pair recording the two request ids it was claimed with.
+The pairing is `hybrid_olm_glue::claims` (`glue/src/claims.rs`), a state
+machine with no upstream type in it, tested on its own with the clock passed
+in; upstream keeps the call sites. Each device gets a pair recording the two
+request ids it was claimed with.
 An answer counts for a device only if its request id is one of that pair's,
 and the first answer to each half stands (a repeat is logged and ignored).
 When both halves are in, the two objects go together to
@@ -156,7 +176,10 @@ When both halves are in, the two objects go together to
 hybrid claim, and every device with a pair, is taken out of the answer
 before upstream's classical handling sees it, so a hybrid device's key is
 never read as a classical claim, even when the answer is replayed after its
-pair is gone (claim ids are remembered for two minutes).
+pair is gone (claim ids are remembered for twice `PAIR_TIMEOUT`, four
+minutes). An answer that no claim asked for is handed on as upstream hands
+one on, and a hybrid device in it gets a session only if it holds both of
+the device's objects, which pass the same checks as answers to our claims.
 
 Failures:
 
@@ -172,7 +195,36 @@ Failures:
   was never answered, as upstream supersedes its own request (only one is
   in flight), so a lost first request wedges nothing. A pair that has its
   first answer keeps its device out of new claims until its second answer,
-  for at most two minutes (`PAIR_TIMEOUT`).
+  for at most two minutes (`PAIR_TIMEOUT`); if it times out, the device is
+  marked failed, so it is claimed again only at upstream's back-off.
+
+Every place that builds a `/keys/claim` request, and why none asks for a
+Curve25519 key alone for a device that lists the hybrid algorithm:
+
+- `SessionManager::get_missing_sessions` (`session_manager/sessions.rs`):
+  every such device the store knows, whether it was found missing a session
+  or queued for a claim (upstream's `users_for_key_claim`, filled when a
+  session looks wedged or a key or secret request cannot be served), is
+  taken out of the request (`session_manager/hybrid.rs`'s `take`) and put
+  back only if not backed off (failed device or server, or a pair waiting
+  for its second answer), each one put back starting a pair. A wedged
+  device is claimed even though it has a session, and the new session
+  replaces the old one.
+- `GossipMachine::outgoing_to_device_requests` (`gossiping/machine.rs`):
+  upstream's own claim for the queued devices, rebuilt on every
+  `outgoing_requests()` call and ignoring back-off. Such devices are taken
+  out of it; `get_missing_sessions` claims them.
+- `hybrid_olm_glue::claims::Claims::begin`: the second claim, `x.mlkem768`
+  only, always paired with a first claim.
+- A device the store does not know cannot be told apart, and gets
+  upstream's claim; if it turns out to list the hybrid algorithm when the
+  answer comes, `create_outbound_session` refuses one key alone
+  (`Malformed("claimed keys")`) and marks it failed: no classical session is
+  ever made for it.
+
+Nothing else in `matrix-sdk-crypto`, the bindings or `matrix-sdk` builds a
+claim (the wasm binding's two are in its tests); they send the requests the
+crate hands out.
 
 ### Where `CT` lives
 
@@ -182,6 +234,21 @@ the record's JSON; no store change), sent as `x.kem` with every pre-key
 message, and dropped once the session has decrypted a reply: when that reply
 is decrypted, and otherwise at the next send. A pre-key message to send
 without it is refused before the ratchet moves (`MissingKem`).
+
+### What lives outside the upstream tree
+
+`glue/` is a crate of ours, `hybrid-olm-glue`, which the patched
+`matrix-sdk-crypto` depends on by path behind `x-hybrid-olm` (it never
+depends on `matrix-sdk-crypto`: no cycle). It holds everything that needs no
+crate-private upstream type: the claim pairing (`claims`), the prekeys'
+side of an account (`prekeys::Prekeys`: upload, counts, rotation,
+retirement, the prepared write, health) and the session made from two
+claimed objects (`create_outbound`). Its unit tests run from
+`series-tests/` on that crate's lockfile (it has no dev-dependencies). What
+stays inside upstream needs upstream's private types: the fields of
+`Account`, `Session` and `SessionManager`, the store, the failure caches,
+the session choice over `Session` values, and the request types the crate
+hands out.
 
 ### The prekey store, and why no store changes
 
@@ -273,7 +340,7 @@ files: tests inside upstream test modules count against the containment
 limit and are the part of a rebase most likely to conflict. It tests
 matrix-sdk-crypto through its public API and `testing` helpers, with the
 feature off (4 tests: upstream's device algorithms; hybrid content and room
-events are unknown; a relabelled room event does not decrypt) and on (41
+events are unknown; a relabelled room event does not decrypt) and on (63
 tests: the device algorithms, checked by the session set-up crate's own
 device check; to-device content byte for byte against `pqolm::event`; the
 session record through JSON, named MessagePack and the memory store, old
@@ -293,7 +360,7 @@ upstream-format account loaded twice through a store getting the same
 keys (through `upstream_format_store.rs`, a memory store that holds an
 upstream-format account pickle, its delegation copied from upstream);
 sliding sync's missing count; the health report's waiting count and held
-rotation; and dehydration refused; and, in `initiator.rs`, 16 tests of the
+rotation; and dehydration refused; and, in `initiator.rs`, 22 tests of the
 initiator: a claim of each kind for a hybrid device and none for a
 classical-only one; the two answers paired in either order; the claims
 waiting for a pending key query; a device left out of the first or the
@@ -306,8 +373,24 @@ the `pqolm` responder (`create_inbound`, `prepare`, `commit`) on that
 machine's stored account and prekeys; `x.kem` on repeated pre-key messages,
 across a save and load, and gone after a reply; every initiator-side refusal
 of `packages/pqolm/SPEC.md` section 10, each checked against `pqolm`'s own
-error and then through the claims (no session, device failed); and the
-session choice).
+error and then through the claims (no session, device failed); the session
+choice, including a hybrid session that lost `CT` before any reply being
+replaced; the first message after a restart carrying `x.kem`; and every route
+to a claim, counted over many rounds of `get_missing_sessions` and
+`outgoing_requests`: a session made to look wedged by a forged classical
+message in every round costs one pair of the peer's keys and is replaced by
+a new hybrid session, after which nothing more is claimed; a secret request
+from our own hybrid device with no session gets one pair, a hybrid session,
+and its secret sent on it; a device whose objects are refused every time is
+claimed once and then only at its back-off; and answers no claim asked for
+make no classical session).
+
+The claim pairing's own unit tests (9) are in the glue crate
+(`glue/src/claims.rs`), with the clock passed in: the answers in either
+order, classical devices passing through, each failure, repeats and replays,
+supersession, and the timeout (a pair without its second answer fails its
+device at `PAIR_TIMEOUT`, a late answer is still recognised, and the claim
+ids are forgotten at twice that). `verify.sh` runs them from `series-tests/`.
 
 The four upstream session-manager tests ignored with the feature on
 (`test_session_creation`, `test_session_creation_waits_for_keys_query`,
@@ -353,14 +436,22 @@ each kind (`test_a_hybrid_only_peer_gets_a_claim_of_each_kind`).
   `machine/tests/decryption_verification_state.rs`) that must cover the new
   room-event variant to compile.
 - **43 upstream tests fail with the feature on (50 with the bindings'
-  features), and `verify.sh` lists them** (`failing_with_feature`,
-  `failing_with_feature_bindings`). Their helpers (`create_session`,
+  features), and `verify.sh` lists each with its cause** (`failing_with_feature`,
+  `failing_with_feature_bindings`: "name | cause", the cause a stable part
+  of the test's failure output, which must appear in it once whitespace is
+  collapsed). Of the 43: 34 `MissingSession`, 2 `Malformed("claimed
+  keys")`, 3 a room key withheld where it was to be sent, 3 no session to
+  unwrap, and 1 an empty session list. The 7 more with the bindings'
+  features: 4 `MissingSession`, 2 `Malformed("claimed keys")`, and
+  `test_key_share_cycle_without_session`, which expects the gossip machine's
+  own one-key claim, which a hybrid device no longer gets. Their helpers (`create_session`,
   `build_session_for_pair`, `create_session_for_test_helper` and the like)
   make a session for a peer that lists only the hybrid algorithm from one
   Curve25519 key, which `create_outbound_session` now refuses (there is no
   classical fallback for such a peer). Listing them costs no upstream lines;
-  `verify.sh` requires each listed test to fail and every other test to keep
-  upstream's outcome, so the list cannot go stale silently. They all pass
+  `verify.sh` requires each listed test to fail for its listed cause and
+  every other test to keep upstream's outcome, so the list cannot go stale
+  silently. They all pass
   with the feature off. S3.5 adapts the helpers (with a responder, a helper
   can make a hybrid pair) and empties the list.
 
@@ -476,39 +567,46 @@ each kind (`test_a_hybrid_only_peer_gets_a_claim_of_each_kind`).
     refusal, overwriting the key a classical sibling device's dehydrated
     device needs. Feature unification can reach it. S3.6 must refuse in
     `start()`.
-19. ~~Containment headroom.~~ Done in S3.4: patch 0009 moved the delegating
-    `impl Account` block into `olm/account/hybrid.rs`, a file of the series'
-    own. The counter does not count a new file differently from an edit, so
-    the move saves no counted lines (it costs 8); what it saves is rebase
-    conflicts: `olm/account.rs`'s changed lines fell from 353 to 121, and
-    S3.4's own account code (`hybrid_create_outbound_session`) went into the
-    new file.
+19. **Containment headroom.** S3.4 moved what needs no crate-private type
+    out of the upstream tree into the series' glue crate (`glue/`, see "What
+    lives outside the upstream tree"): 0007's delegating account code and
+    S3.4's claim pairing and session creation. The counter went from 972 to
+    604 lines. What remains inside is call sites and the code that needs
+    upstream's private types. S3.5's responder and its single transaction
+    should follow the same rule: logic in the glue crate or `pqolm`, call
+    sites upstream.
 20. **Lost upstream coverage.** With the feature on,
     `test_dehydrated_device_pickle_key_cache` is ignored with the other
     dehydration tests, which drops coverage of the pickle-key cache; the
     cache itself does not depend on the feature and still works. And the 43
     (50) upstream tests listed as failing with the feature on (see "The
     series' tests") check nothing with the feature on until S3.5 adapts
-    their helpers; they still run, and pass, with it off.
-21. **The first room-key share after a new hybrid device appears** (S3.6/S3.7).
-    The second claim goes out through `outgoing_requests()`, not in the
-    request `get_missing_sessions` returns. A caller that shares a room key
-    right after sending only that request has no session for the device
-    yet, and upstream treats it as a device without Olm for that share
-    (which can mean an `m.no_olm` withheld notice); the session exists after the
-    next `outgoing_requests()` round, and later shares reach the device. A
-    binding-level helper that sends both claims before sharing would close
-    the gap (S3.7, S3.8).
-22. **`PAIR_TIMEOUT` is not tested by time.** The two-minute limit on a pair
-    waiting for its second answer, and on remembering claim ids, is not
-    exercised by a test (the tests would have to wait or fake the clock).
-23. **A failed device kept for a user not in the list.** Upstream's
-    `get_missing_sessions` also re-claims devices from earlier failed claims
-    (`users_for_key_claim`) of users not passed in. Such a hybrid device gets
-    only the Curve25519 claim and no pair, so its answer is handed to
-    upstream, and `create_outbound_session` refuses it for want of the
-    prekey: it is marked failed again and backs off. No classical session is
-    made. S3.6 should route it through the pairing too.
+    their helpers; they still run, and pass, with it off. Each is pinned by
+    the cause of its failure, so one that starts failing for another reason
+    fails the check; S3.5's exit criterion includes emptying both lists.
+21. **The first room-key share after a new hybrid device appears can miss
+    it** (must close before any real use: S3.5 or S3.6). The second claim
+    goes out on the next `outgoing_requests()` round, not in the request
+    `get_missing_sessions` returns, so a caller that shares a room key right
+    after sending only that request has no session for the device yet.
+    Upstream then sends it an `m.no_olm` withheld notice once per device
+    (not sticky on the receiver), and the next share sends the key at the
+    current ratchet index, so the messages sent in that window stay
+    undecryptable for that device unless a key request recovers them. Fix:
+    issue both claims in the same round (for example, `get_missing_sessions`
+    returning both), or delay the share until the pair completes.
+22. ~~`PAIR_TIMEOUT` is not tested by time.~~ Done: the pairing takes the
+    clock from its caller, and its unit tests run the timeout; a pair that
+    times out now marks its device failed (upstream's back-off) instead of
+    being claimed again at once.
+23. ~~A device queued for a claim got one Curve25519 claim.~~ Fixed after
+    S3.4's review: upstream's re-claim set (`users_for_key_claim`) made the
+    gossip machine and `get_missing_sessions` ask for a Curve25519 key alone
+    for a hybrid device, on every `outgoing_requests()` call and past the
+    back-off, so a forged classical message spent the peer's keys without
+    end and a wedged hybrid session could never be replaced. Such a device
+    now goes through the two claims with the usual back-off ("The two
+    claims"); the series tests count the claims.
 24. **Upstream's one-time-key exhaustion check** runs only on first-claim
     answers (`handle_otk_exhaustion_failure` is skipped for a second claim's
     answer), so an exhausted ML-KEM prekey supply is reported only as a
@@ -524,6 +622,15 @@ each kind (`test_a_hybrid_only_peer_gets_a_claim_of_each_kind`).
     federation; Bob's sync on home B delivered it, and the `pqolm` responder,
     on the account and prekeys Bob's machine had stored, decrypted the
     payload. Tuwunel was not tried.
+
+26. **A replayed classical-only device object** (S3.6). A homeserver can
+    hand out an old self-signed device object with the same keys that lists
+    only the classical algorithms (one from before the device turned the
+    feature on, for example), and this build then claims a classical key
+    from it and starts a classical session. S3.6 must refuse classical Olm
+    whatever a device advertises, and should consider remembering that a
+    device has listed the hybrid algorithm, so that a later classical-only
+    list is refused.
 
 ## Pins
 
@@ -545,6 +652,7 @@ each kind (`test_a_hybrid_only_peer_gets_a_claim_of_each_kind`).
 | `rust-toolchain.toml` | Rust 1.99.1 with the wasm32 target, the same as `packages/pqolm` (upstream's own minimum is 1.96). rustup finds it from the clones below. |
 | `apply.sh`, `regen.sh`, `verify.sh`, `lib.sh` | The scripts described below |
 | `series-tests/` | The series' own tests, a crate of ours (see "The series' tests") |
+| `glue/` | `hybrid-olm-glue`, a crate of ours that the patched matrix-sdk-crypto depends on by path behind `x-hybrid-olm`: the prekeys' account code and the claim pairing (see "What lives outside the upstream tree") |
 | `.upstream/` (gitignored) | The clones that `apply.sh` makes: `matrix-rust-sdk/` and `matrix-sdk-crypto-wasm/` |
 | `target/` (gitignored) | Build output: `target/sdk/`, `target/wasm/` and `target/tests/` |
 
@@ -556,6 +664,8 @@ each kind (`test_a_hybrid_only_peer_gets_a_claim_of_each_kind`).
   takes it as an optional dependency behind `x-hybrid-olm`. The second patch
   forwards the feature through `matrix-sdk-indexeddb` (with `e2e-encryption`),
   `matrix-sdk-sqlite` (with `crypto-store`) and `matrix-sdk-crypto-ffi`.
+  Patch 0009 declares `hybrid-olm-glue` the same way (`../../glue`) and adds
+  it to the feature.
 - **matrix-sdk-crypto-wasm.** The first patch adds a `[patch]` section that
   points the binding's matrix-rust-sdk git dependencies at
   `../matrix-rust-sdk/crates/...`, the patched sibling checkout. The second
@@ -563,8 +673,8 @@ each kind (`test_a_hybrid_only_peer_gets_a_claim_of_each_kind`).
   `matrix-sdk-indexeddb`.
 - **The build roots are the patched upstream workspaces themselves**, not a
   workspace of our own. Upstream crates inherit `workspace = true` fields and
-  cannot join another workspace. `packages/pqolm` is never copied, so a change
-  there is built straight away.
+  cannot join another workspace. `packages/pqolm` and `glue/` are never
+  copied, so a change there is built straight away.
 - **Lockfiles.** The pin's own `Cargo.lock` still lists vodozemac 0.11.2 and
   re-resolves on any build. Most of the lockfile difference comes from that,
   plus the crate's ML-KEM dependencies. The resolved files are committed under
@@ -630,7 +740,10 @@ exits non-zero. Re-running is safe:
    in `ignored_with_feature`, which are ignored, and the 43 in
    `failing_with_feature`, which fail: a test that vanishes, appears, fails
    or is ignored without being listed, or a listed test that passes, fails
-   the check. At this revision feature on is 425 passed, 43 failed, 7
+   the check. Each listed failure is pinned by its cause: the entry is
+   `name | cause`, and the check also fails if the test's output no longer
+   contains that cause (a listed test that starts failing for another
+   reason is caught). At this revision feature on is 425 passed, 43 failed, 7
    ignored. It runs them again with the bindings' feature set
    (`unstable-msc3814,automatic-room-key-forwarding,qrcode`): off, only
    upstream's own test is ignored (498 passed, 0 failed, 1 ignored); on, the
@@ -640,7 +753,9 @@ exits non-zero. Re-running is safe:
    ignored).
 8. **The series' tests.** It runs `series-tests/` with the feature off and
    on and requires exactly the tests named in `series_tests_off` and
-   `series_tests_on` to run and pass (4 and 57 at this revision).
+   `series_tests_on` to run and pass (4 and 63 at this revision). A further
+   step runs the glue crate's unit tests (`cargo test -p hybrid-olm-glue`,
+   on `series-tests/`'s lockfile) and requires the 9 named in `glue_tests`.
 
 The containment step prints the counter split into production and test
 lines: test lines are those in upstream files under `tests/` directories or
@@ -695,14 +810,17 @@ tripwires means the series is **not contained**, and the work must escalate
 - The account, session and replay state cannot be committed in one atomic
   transaction on IndexedDB.
 
-The current series changes 972 lines inside upstream files: 955 in
-matrix-rust-sdk and 17 in matrix-sdk-crypto-wasm; 960 production lines and 12
-test lines. S3.4 added 378, all production: 8 for the move (0009), 40 for
-sending (0010) and 330 for the claims and session creation (0011). (Before
-S3.4 it was 594: 582 production, 12 test. After S3.3's first review round it was 550: 538 production, 12
-test; before it, 422: 415 production, 7 test.
-Before S3.3 it was 254: 248 production, 6 test.) (Before the series' tests moved to `series-tests/` it was 749,
-about 480 of them tests.)
+The current series changes 604 lines inside upstream files: 587 in
+matrix-rust-sdk and 17 in matrix-sdk-crypto-wasm; 592 production lines and 12
+test lines. Another 902 lines live in `glue/src` outside the upstream tree.
+S3.4 added 10 production lines net: 0009 moves S3.3's account code into the
+glue crate (counter −197), sending adds 38 (0010) and the claims and session
+creation 169 (0011). (S3.4's first round, before its review, had 972: 960
+production, 12 test. Before S3.4 it was 594: 582 production, 12 test. After
+S3.3's first review round it was 550: 538 production, 12 test; before it,
+422: 415 production, 7 test. Before S3.3 it was 254: 248 production, 6 test.)
+(Before the series' tests moved to `series-tests/` it was 749, about 480 of
+them tests.)
 
 ## CI
 

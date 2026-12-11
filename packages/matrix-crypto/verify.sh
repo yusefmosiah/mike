@@ -92,6 +92,7 @@ containment() {
 		tests=$((tests + tst))
 	done
 	echo "containment counter: $total lines added+removed inside upstream files (limit $max_upstream_lines): $((total - tests)) production, $tests test"
+	echo "  outside upstream, not counted: the series' glue crate, $(cat "$here"/glue/src/*.rs | wc -l | tr -d ' ') lines (glue/src)"
 	[ "$total" -le "$max_upstream_lines" ] ||
 		die "the series changes $total lines inside upstream files, over the $max_upstream_lines-line tripwire: not contained, escalate (README.md)"
 
@@ -196,69 +197,76 @@ ignored_with_feature=(
 	olm::account::tests::test_fallback_key_creation
 	machine::tests::test_keys_for_upload
 )
-# Upstream tests that FAIL with the feature on, until the responder (S3.5):
-# upstream's test helpers (`build_session_for_pair`, `create_session`,
+# Upstream tests that FAIL with the feature on, until the responder (S3.5),
+# each pinned to its cause ("name | cause": after whitespace is collapsed,
+# the test's output must contain the cause). Upstream's test helpers
+# (`build_session_for_pair`, `create_session`,
 # `Account::create_session_for_test_helper`) set up a session between two
 # feature-on machines from one Curve25519 key. A feature-on device lists only
 # the hybrid algorithm, and since S3.4 such a device gets a hybrid session or
 # none (no classical fallback), so the helper makes none (`MissingSession`,
-# or `SessionCreationError::Hybrid(.., Malformed("claimed keys"))`); and the
-# peer could not accept a hybrid first message before S3.5 anyway. Each must
-# fail, so this list cannot go stale: one that starts passing fails the check.
+# `Hybrid(.., Malformed("claimed keys"))`, an empty session list, no session
+# to unwrap, or a room key withheld where one was to be sent); and the peer
+# could not accept a hybrid first message before S3.5 anyway. One more fails
+# by design: `test_key_share_cycle_without_session` expects the gossip
+# machine's own one-key claim for a device it has no session with, which a
+# hybrid device never gets (the session manager claims both of its keys).
+# Each must fail, and for its pinned cause: one that passes, or fails for
+# another reason, fails the check.
 failing_with_feature=(
-	gossiping::machine::tests::test_secret_broadcasting
-	gossiping::machine::tests::test_secret_share_cycle
-	machine::tests::decryption_verification_state::test_backup_imported_session_stays_legacy_after_keys_query
-	machine::tests::decryption_verification_state::test_decryption_trust_requirement
-	machine::tests::decryption_verification_state::test_decryption_trust_with_identity_change
-	machine::tests::decryption_verification_state::test_decryption_verification_state
-	machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_cross_signed
-	machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_untrusted
-	machine::tests::interactive_verification::test_interactive_verification
-	machine::tests::interactive_verification::test_interactive_verification_started_from_request
-	machine::tests::megolm_sender_data::test_receive_megolm_session_from_known_device
-	machine::tests::megolm_sender_data::test_receive_megolm_session_from_unknown_device
-	machine::tests::megolm_sender_data::test_receive_megolm_session_with_bad_device_keys
-	machine::tests::megolm_sender_data::test_update_device_info_senderdata_on_keys_query
-	machine::tests::megolm_sender_data::test_update_unknown_device_senderdata_on_keys_query
-	machine::tests::olm_encryption::test_decrypt_to_device_message_with_unsigned_sender_keys
-	machine::tests::olm_encryption::test_getting_most_recent_session
-	machine::tests::olm_encryption::test_olm_encryption
-	machine::tests::olm_encryption::test_olm_encryption_with_fallback_key
-	machine::tests::olm_encryption::test_session_creation
-	machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device
-	machine::tests::send_encrypted_to_device::test_excluding_insecure_does_not_prevent_key_events_being_processed
-	machine::tests::send_encrypted_to_device::test_excluding_insecure_means_custom_to_device_events_from_unverified_devices_are_utd
-	machine::tests::send_encrypted_to_device::test_processed_to_device_variants
-	machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown
-	machine::tests::send_encrypted_to_device::test_send_encrypted_to_device
-	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_unverified_identity
-	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verification_violation
-	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_identity
-	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_locally
-	machine::tests::test_importing_private_cross_signing_keys_verifies_the_public_identity
-	machine::tests::test_megolm_decryption_keeps_the_sticky_marker
-	machine::tests::test_megolm_encryption
-	machine::tests::test_room_key_over_megolm
-	machine::tests::test_room_key_sharing
-	machine::tests::test_room_key_with_fake_identity_keys
-	machine::tests::test_session_encryption_info_can_be_fetched
-	machine::tests::test_to_device_messages_from_dehydrated_devices_are_ignored
-	machine::tests::test_unsigned_decryption
-	machine::tests::test_withheld_unverified
-	session_manager::group_sessions::tests::test_resend_session_after_unwedging
-	session_manager::group_sessions::tests::test_room_key_bundle_sharing
-	store::crypto_store_wrapper::test::test_cache_cleared_after_device_update
+	'gossiping::machine::tests::test_secret_broadcasting | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'gossiping::machine::tests::test_secret_share_cycle | Malformed("claimed keys")'
+	'machine::tests::decryption_verification_state::test_backup_imported_session_stays_legacy_after_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::decryption_verification_state::test_decryption_trust_requirement | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::decryption_verification_state::test_decryption_trust_with_identity_change | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::decryption_verification_state::test_decryption_verification_state | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_cross_signed | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::interactive_verification::test_interactive_verification | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::interactive_verification::test_interactive_verification_started_from_request | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::megolm_sender_data::test_receive_megolm_session_from_known_device | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::megolm_sender_data::test_receive_megolm_session_from_unknown_device | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::megolm_sender_data::test_receive_megolm_session_with_bad_device_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::megolm_sender_data::test_update_device_info_senderdata_on_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::megolm_sender_data::test_update_unknown_device_senderdata_on_keys_query | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::olm_encryption::test_decrypt_to_device_message_with_unsigned_sender_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::olm_encryption::test_getting_most_recent_session | olm_encryption.rs:131:76: called `Option::unwrap()` on a `None` value'
+	'machine::tests::olm_encryption::test_olm_encryption | We should be able to encrypt a dummy event.: MissingSession'
+	'machine::tests::olm_encryption::test_olm_encryption_with_fallback_key | We should be able to encrypt a dummy event.: MissingSession'
+	'machine::tests::olm_encryption::test_session_creation | assertion failed: !session.lock().await.is_empty()'
+	'machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_excluding_insecure_does_not_prevent_key_events_being_processed | test_helpers.rs:265:57: called `Option::unwrap()` on a `None` value'
+	'machine::tests::send_encrypted_to_device::test_excluding_insecure_means_custom_to_device_events_from_unverified_devices_are_utd | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_processed_to_device_variants | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown | test_helpers.rs:265:57: called `Option::unwrap()` on a `None` value'
+	'machine::tests::send_encrypted_to_device::test_send_encrypted_to_device | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_unverified_identity | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verification_violation | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_identity | Should have encrypted the content: MissingSession'
+	'machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_locally | Should have encrypted the content: MissingSession'
+	'machine::tests::test_importing_private_cross_signing_keys_verifies_the_public_identity | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_megolm_decryption_keeps_the_sticky_marker | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_megolm_encryption | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_room_key_over_megolm | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_room_key_sharing | left: "m.room_key.withheld" right: "m.room.encrypted"'
+	'machine::tests::test_room_key_with_fake_identity_keys | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_session_encryption_info_can_be_fetched | left: "m.room_key.withheld" right: "m.room.encrypted"'
+	'machine::tests::test_to_device_messages_from_dehydrated_devices_are_ignored | left: "m.room_key.withheld" right: "m.room.encrypted"'
+	'machine::tests::test_unsigned_decryption | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_withheld_unverified | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'session_manager::group_sessions::tests::test_resend_session_after_unwedging | Malformed("claimed keys")'
+	'session_manager::group_sessions::tests::test_room_key_bundle_sharing | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'store::crypto_store_wrapper::test::test_cache_cleared_after_device_update | called `Result::unwrap()` on an `Err` value: MissingSession'
 )
 # The same with the bindings' feature set: these as well.
 failing_with_feature_bindings=(
-	gossiping::machine::tests::test_key_share_cycle_megolm_v1
-	gossiping::machine::tests::test_key_share_cycle_without_session
-	gossiping::machine::tests::test_reject_forward_from_another_user
-	gossiping::machine::tests::test_secret_push_receive
-	gossiping::machine::tests::test_secret_push_receive_untrusted
-	gossiping::machine::tests::test_secret_pushing
-	machine::tests::test_query_ratcheted_key
+	'gossiping::machine::tests::test_key_share_cycle_megolm_v1 | Malformed("claimed keys")'
+	'gossiping::machine::tests::test_key_share_cycle_without_session | left: 0 right: 1'
+	'gossiping::machine::tests::test_reject_forward_from_another_user | Malformed("claimed keys")'
+	'gossiping::machine::tests::test_secret_push_receive | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'gossiping::machine::tests::test_secret_push_receive_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'gossiping::machine::tests::test_secret_pushing | called `Result::unwrap()` on an `Err` value: MissingSession'
+	'machine::tests::test_query_ratcheted_key | called `Result::unwrap()` on an `Err` value: MissingSession'
 )
 # The bindings' feature set: both bindings build matrix-sdk-crypto with
 # unstable-msc3814 (dehydrated devices), and the FFI with these two as well.
@@ -301,6 +309,12 @@ series_tests_on=(
 	initiator::test_repeated_and_replayed_answers_change_nothing
 	initiator::test_the_claims_wait_for_a_pending_keys_query
 	initiator::test_x_kem_goes_with_every_pre_key_message_across_a_restart_and_none_after_a_reply
+	initiator::test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced
+	initiator::test_a_secret_request_from_our_own_hybrid_device_gets_one_pair_and_its_secret
+	initiator::test_a_device_that_keeps_failing_is_claimed_only_at_its_back_off
+	initiator::test_answers_no_claim_asked_for_make_no_classical_session
+	initiator::test_a_hybrid_session_that_lost_its_ct_before_a_reply_is_replaced
+	initiator::test_the_first_message_after_a_restart_carries_x_kem
 	prekeys::test_the_first_upload_carries_the_signed_prekeys
 	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
 	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
@@ -338,6 +352,19 @@ series_tests_on=(
 	to_device::hybrid::test_normal_content_round_trips_against_the_session_crate
 	to_device::hybrid::test_content_with_a_malformed_x_kem_is_refused
 )
+# The series' glue crate's unit tests (glue/, outside upstream), run on the
+# series tests' lockfile.
+glue_tests=(
+	claims::tests::a_device_left_out_of_the_first_answer_drops_its_pair
+	claims::tests::a_device_left_out_of_the_second_answer_fails_unless_its_server_did
+	claims::tests::a_new_call_supersedes_unanswered_claims_and_not_answered_ones
+	claims::tests::a_pair_whose_first_claim_was_never_answered_is_not_failed_at_the_timeout
+	claims::tests::a_pair_without_its_second_answer_fails_its_device_at_the_timeout
+	claims::tests::both_answers_pair_in_either_order
+	claims::tests::classical_devices_of_a_first_claim_pass_through
+	claims::tests::nothing_is_begun_without_a_first_claim_or_devices
+	claims::tests::repeated_and_replayed_answers_change_nothing
+)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 crypto_tests() {
@@ -358,6 +385,10 @@ series_tests() {
 	local out=$1
 	shift
 	(cd "$tests_crate" && CARGO_TARGET_DIR="$here/target/tests" cargo test --lib --locked "$@") 2>&1 | tee "$out"
+	[ "${PIPESTATUS[0]}" = 0 ]
+}
+glue_unit_tests() {
+	(cd "$tests_crate" && CARGO_TARGET_DIR="$here/target/tests" cargo test --locked -p hybrid-olm-glue --lib) 2>&1 | tee "$1"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
 counts() { grep -E '^test result: ' "$1" | tail -1 | sed -E 's/^test result: [a-zA-Z]+\. //; s/; finished.*//'; }
@@ -403,21 +434,41 @@ same_but_listed() {
 		die "$label: an entry of the failing list is not an upstream test that passes with the feature off"
 	echo "$label: every upstream test accounted for; $# ignored and $nfail failing as listed"
 }
-printf '%s\n' "${failing_with_feature[@]}" >"$tmp/failing"
+# Each listed failure must show its pinned cause (see failing_with_feature).
+pinned_causes() {
+	local label=$1 log=$2
+	shift 2
+	local entry name cause body
+	for entry in "$@"; do
+		name=${entry%% | *}
+		cause=${entry#* | }
+		body=$(awk -v start="---- $name stdout ----" '$0 == start { on = 1; next }
+			on && (/^---- / || /^failures:$/) { exit } on' "$log" | tr -s ' \t\n' ' ')
+		[[ "$body" == *"$cause"* ]] ||
+			die "$label: $name fails, but not for its pinned cause ($cause): $(echo "$body" | cut -c1-600)"
+	done
+	echo "$label: each of the $# listed failures has its pinned cause"
+}
+printf '%s\n' "${failing_with_feature[@]%% | *}" >"$tmp/failing"
 same_but_listed "matrix-sdk-crypto, feature on" "$tmp/off.log" "$tmp/on.log" 1 "$tmp/failing" "${ignored_with_feature[@]}"
+pinned_causes "matrix-sdk-crypto, feature on" "$tmp/on.log" "${failing_with_feature[@]}"
 
 run "matrix-sdk-crypto unit tests, bindings' features, feature off" crypto_tests "$tmp/b-off.log" --features "$bindings_features"
 run "matrix-sdk-crypto unit tests, bindings' features, feature on" crypto_tests_on "$tmp/b-on.log" --features "$bindings_features,x-hybrid-olm"
 [ "$(outcomes "$tmp/b-off.log" | grep -c '^ignored ')" = 1 ] ||
 	die "bindings' features, feature off: expected only upstream's own ignored test"
-printf '%s\n' "${failing_with_feature[@]}" "${failing_with_feature_bindings[@]}" >"$tmp/b-failing"
+printf '%s\n' "${failing_with_feature[@]%% | *}" "${failing_with_feature_bindings[@]%% | *}" >"$tmp/b-failing"
 same_but_listed "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-off.log" "$tmp/b-on.log" 1 "$tmp/b-failing" \
 	"${ignored_with_feature[@]}" "${ignored_with_feature_bindings[@]}"
+pinned_causes "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-on.log" \
+	"${failing_with_feature[@]}" "${failing_with_feature_bindings[@]}"
 
 run "series tests, feature off" series_tests "$tmp/series-off.log"
 run "series tests, feature on" series_tests "$tmp/series-on.log" --features x-hybrid-olm
 same "series tests, feature off" "$(expect ok "${series_tests_off[@]}" | sort)" "$(outcomes "$tmp/series-off.log")"
 same "series tests, feature on" "$(expect ok "${series_tests_on[@]}" | sort)" "$(outcomes "$tmp/series-on.log")"
+run "the series' glue crate's unit tests" glue_unit_tests "$tmp/glue.log"
+same "glue crate tests" "$(expect ok "${glue_tests[@]}" | sort)" "$(outcomes "$tmp/glue.log")"
 
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
@@ -427,6 +478,7 @@ echo "                                  feature off: $(counts "$tmp/b-off.log")"
 echo "                                  feature on:  $(counts "$tmp/b-on.log")"
 echo "series tests:                     feature off: $(counts "$tmp/series-off.log")"
 echo "series tests:                     feature on:  $(counts "$tmp/series-on.log")"
+echo "glue crate unit tests:                         $(counts "$tmp/glue.log")"
 echo
 echo "step times:"
 printf '  %s\n' "${summary[@]}"

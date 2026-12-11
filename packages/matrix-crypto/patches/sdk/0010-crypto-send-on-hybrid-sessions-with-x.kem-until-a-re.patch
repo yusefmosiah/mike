@@ -13,14 +13,16 @@ the session has decrypted a reply (`Session::decrypt`, or the next send).
 
 A device that lists the hybrid algorithm is only ever sent to on a session
 with a hybrid record: `get_most_recent_session` skips every other session
-for it.
+for it. It also skips a hybrid session whose record cannot send (an
+initiator's session with no reply and no ciphertext, which only corrupt or
+foreign state can show), so that the session is replaced.
 ---
  crates/matrix-sdk-crypto/src/error.rs         |  5 ++++
- .../src/identities/device.rs                  |  8 +++++++
- crates/matrix-sdk-crypto/src/olm/session.rs   | 24 +++++++++++++------
- .../src/session_manager/hybrid.rs             | 15 ++++++++++++
+ .../src/identities/device.rs                  |  5 ++++
+ crates/matrix-sdk-crypto/src/olm/session.rs   | 24 ++++++++++++-----
+ .../src/session_manager/hybrid.rs             | 26 +++++++++++++++++++
  .../src/session_manager/mod.rs                |  2 ++
- 5 files changed, 47 insertions(+), 7 deletions(-)
+ 5 files changed, 55 insertions(+), 7 deletions(-)
  create mode 100644 crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
 
 diff --git a/crates/matrix-sdk-crypto/src/error.rs b/crates/matrix-sdk-crypto/src/error.rs
@@ -40,20 +42,17 @@ index 2a9d75b..43e72c2 100644
      /// with us.
      #[error(
 diff --git a/crates/matrix-sdk-crypto/src/identities/device.rs b/crates/matrix-sdk-crypto/src/identities/device.rs
-index caa4696..fa735da 100644
+index caa4696..8c8324a 100644
 --- a/crates/matrix-sdk-crypto/src/identities/device.rs
 +++ b/crates/matrix-sdk-crypto/src/identities/device.rs
-@@ -787,6 +787,14 @@ impl DeviceData {
+@@ -787,6 +787,11 @@ impl DeviceData {
                  let mut sessions = sessions.lock().await;
                  sessions.sort_by_key(|s| s.creation_time);
  
 +                // Never a classical session for a device that lists the
 +                // hybrid algorithm.
 +                #[cfg(feature = "x-hybrid-olm")]
-+                return Ok(sessions
-+                    .iter()
-+                    .rfind(|s| crate::session_manager::hybrid::usable(self, s))
-+                    .cloned());
++                return Ok(crate::session_manager::hybrid::most_recent(self, &sessions).await);
 +                #[cfg(not(feature = "x-hybrid-olm"))]
                  Ok(sessions.last().cloned())
              } else {
@@ -109,10 +108,10 @@ index 49944d3..f172c6d 100644
          let content = self.build_encrypted_event(ciphertext, message_id).await?;
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
 new file mode 100644
-index 0000000..1db9c09
+index 0000000..ac38a2d
 --- /dev/null
 +++ b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
-@@ -0,0 +1,15 @@
+@@ -0,0 +1,26 @@
 +//! Which devices the hybrid Olm session set-up (`x-hybrid-olm`) serves, and
 +//! on which sessions.
 +
@@ -123,10 +122,21 @@ index 0000000..1db9c09
 +    device.algorithms().iter().any(|a| a.as_str() == pqolm::ALGORITHM)
 +}
 +
-+/// Whether messages to `device` may go on `session`: to a device that lists
-+/// the hybrid algorithm, only on a session that carries a hybrid record.
-+pub(crate) fn usable(device: &DeviceData, session: &Session) -> bool {
-+    !advertises(device) || session.hybrid_record.is_some()
++/// The most recent of `sessions` that messages to `device` may go on: for a
++/// device that lists the hybrid algorithm, only a session with a hybrid
++/// record; and a hybrid session only while its record can send
++/// (`pqolm::SessionRecord::can_send`), so that a broken one is replaced.
++pub(crate) async fn most_recent(device: &DeviceData, sessions: &[Session]) -> Option<Session> {
++    for session in sessions.iter().rev() {
++        let usable = match &session.hybrid_record {
++            Some(record) => record.can_send(&*session.inner.lock().await),
++            None => !advertises(device),
++        };
++        if usable {
++            return Some(session.clone());
++        }
++    }
++    None
 +}
 diff --git a/crates/matrix-sdk-crypto/src/session_manager/mod.rs b/crates/matrix-sdk-crypto/src/session_manager/mod.rs
 index 20067e2..57032ea 100644

@@ -957,6 +957,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "hybrid-olm-glue"
+version = "0.0.0"
+dependencies = [
+ "pqolm",
+ "ruma",
+ "serde",
+ "serde_json",
+ "tracing",
+ "vodozemac",
+]
+
+[[package]]
 name = "icu_collections"
 version = "2.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1433,6 +1445,7 @@ dependencies = [
  "futures-util",
  "hkdf",
  "hmac",
+ "hybrid-olm-glue",
  "itertools",
  "js_option",
  "matrix-sdk-common",

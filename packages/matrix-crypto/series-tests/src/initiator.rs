@@ -71,6 +71,7 @@ async fn upload(machine: &OlmMachine) -> (OwnedTransactionId, Value) {
 /// homeserver accepted, and the objects of that upload as a homeserver hands
 /// them out.
 struct Peer {
+    ids: (&'static UserId, &'static DeviceId),
     store: Arc<MemoryStore>,
     device_keys: Value,
     one_time: Map<String, Value>,
@@ -79,7 +80,12 @@ struct Peer {
 
 impl Peer {
     async fn new() -> Peer {
-        let (user, device) = bob();
+        Self::of(bob()).await
+    }
+
+    /// The device `ids`, after its first key upload.
+    async fn of(ids: (&'static UserId, &'static DeviceId)) -> Peer {
+        let (user, device) = ids;
         let store = Arc::new(MemoryStore::new());
         let machine = OlmMachineBuilder::new(user, device)
             .with_crypto_store(store.clone())
@@ -100,6 +106,7 @@ impl Peer {
             .unwrap();
         let section = |name: &str| body[name].as_object().unwrap().clone();
         Peer {
+            ids,
             store,
             device_keys: body["device_keys"].clone(),
             one_time: section("one_time_keys"),
@@ -144,7 +151,7 @@ impl Peer {
 
     /// `object` signed by this device, as if it had made it.
     async fn sign(&self, object: Value) -> Value {
-        let (user, device) = bob();
+        let (user, device) = self.ids;
         let r = self.responder().await;
         pqolm::sign_object(&r.account, user.as_str(), device.as_str(), object).unwrap()
     }
@@ -312,7 +319,12 @@ impl Initiator {
 
 /// A `/keys/claim` answer holding `keys` for the peer's device.
 fn answer(keys: &[(String, Value)]) -> ClaimResponse {
-    let (user, device) = bob();
+    answer_for(bob(), keys)
+}
+
+/// A `/keys/claim` answer holding `keys` for the device `ids`.
+fn answer_for(ids: (&UserId, &DeviceId), keys: &[(String, Value)]) -> ClaimResponse {
+    let (user, device) = ids;
     let keys = keys
         .iter()
         .map(|(id, object)| {
@@ -981,4 +993,336 @@ async fn test_a_classical_session_is_never_chosen_for_a_hybrid_device() {
         .find(|s| s.session_id() == classical.session_id())
         .unwrap();
     assert_eq!(serde_json::to_string(&kept.pickle().await).unwrap(), before);
+}
+
+// ---- every route to a claim, and its bounds ---------------------------------------
+
+/// Our own second device, which lists the hybrid algorithm.
+fn alice2() -> (&'static UserId, &'static DeviceId) {
+    (user_id!("@alice:localhost"), device_id!("ALICE2"))
+}
+
+/// A classical normal message, as if from `peer`'s identity key, that no
+/// session decrypts: what a homeserver can inject to make a session look
+/// wedged.
+async fn feed_wedging_message(alice: &Initiator, peer: &Peer) {
+    let a = vodozemac::olm::Account::new();
+    let mut b = vodozemac::olm::Account::new();
+    b.generate_one_time_keys(1);
+    let otk = *b.one_time_keys().values().next().unwrap();
+    let mut s = a
+        .create_outbound_session(SessionConfig::version_1(), b.curve25519_key(), otk)
+        .unwrap();
+    let OlmMessage::PreKey(m) = s.encrypt("x").unwrap() else {
+        panic!()
+    };
+    let config = SessionConfig::version_1();
+    let mut r = b
+        .create_inbound_session(config, a.curve25519_key(), &m)
+        .unwrap()
+        .session;
+    let OlmMessage::Normal(n) = r.encrypt("y").unwrap() else {
+        panic!()
+    };
+    let own = alice.machine.identity_keys().curve25519.to_base64();
+    sync(
+        &alice.machine,
+        json!({
+            "sender": peer.ids.0,
+            "type": "m.room.encrypted",
+            "content": {
+                "algorithm": "m.olm.v1.curve25519-aes-sha2",
+                "sender_key": peer.curve25519().to_base64(),
+                "ciphertext": { own: { "type": 1, "body": vodozemac::base64_encode(n.to_bytes()) } }
+            }
+        }),
+    )
+    .await;
+}
+
+/// A sync that carries the to-device `event`.
+async fn sync(machine: &OlmMachine, event: Value) {
+    let lists = ruma::api::client::sync::sync_events::DeviceLists::new();
+    let changes = matrix_sdk_crypto::EncryptionSyncChanges {
+        to_device_events: vec![serde_json::from_value(event).unwrap()],
+        changed_devices: &lists,
+        one_time_keys_counts: &BTreeMap::new(),
+        unused_fallback_keys: None,
+        next_batch_token: None,
+    };
+    let settings = matrix_sdk_crypto::DecryptionSettings {
+        sender_device_trust_requirement: matrix_sdk_crypto::TrustRequirement::Untrusted,
+    };
+    machine
+        .receive_sync_changes(changes, &settings)
+        .await
+        .unwrap();
+}
+
+/// One round of a client's key claims for `peer`'s device, as a room-key
+/// share and the requests loop make them: the claim `get_missing_sessions`
+/// returns and every claim `outgoing_requests` hands out, each answered
+/// with `peer`'s `n`th one-time object of the kind it names (or with
+/// `objects`, Curve25519 then ML-KEM). Returns how many claims of each kind
+/// named the device.
+async fn claim_round(
+    alice: &Initiator,
+    peer: &Peer,
+    n: usize,
+    objects: Option<&((String, Value), (String, Value))>,
+) -> (usize, usize) {
+    let (user, device) = peer.ids;
+    let mut claims: Vec<_> = alice
+        .machine
+        .get_missing_sessions(iter::once(user))
+        .await
+        .unwrap()
+        .into_iter()
+        .collect();
+    claims.extend(alice.second_claims().await);
+    let (mut curves, mut kems, mut answers) = (0, 0, vec![]);
+    for (id, request) in claims {
+        let Some(algorithm) = request.one_time_keys.get(user).and_then(|d| d.get(device)) else {
+            continue;
+        };
+        let object = if *algorithm == OneTimeKeyAlgorithm::SignedCurve25519 {
+            curves += 1;
+            objects.map_or_else(|| peer.key(CURVE, false, n), |o| o.0.clone())
+        } else {
+            assert_eq!(algorithm.as_str(), KEM);
+            kems += 1;
+            objects.map_or_else(|| peer.key(KEM, false, n), |o| o.1.clone())
+        };
+        answers.push((id, answer_for(peer.ids, &[object])));
+    }
+    for (id, response) in answers {
+        alice.answer(&id, &response).await;
+    }
+    (curves, kems)
+}
+
+/// `rounds` rounds of claims: the claims of each kind made in all.
+async fn claim_rounds(
+    alice: &Initiator,
+    peer: &Peer,
+    rounds: std::ops::Range<usize>,
+) -> (usize, usize) {
+    let mut total = (0, 0);
+    for n in rounds {
+        let (curves, kems) = claim_round(alice, peer, n, None).await;
+        total = (total.0 + curves, total.1 + kems);
+    }
+    total
+}
+
+#[async_test]
+async fn test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced() {
+    let peer = Peer::new().await;
+    let mut alice = established(&peer).await;
+    let mut old = alice.sessions(&peer).await.remove(0);
+    // Older than the unwedging interval.
+    old.creation_time = ruma::SecondsSinceUnixEpoch(UInt::new(1).unwrap());
+    let changes = Changes {
+        sessions: vec![old.clone()],
+        ..Default::default()
+    };
+    alice.store.save_changes(changes).await.unwrap();
+    alice.restart().await;
+
+    // A forged message in every round, as a homeserver can inject.
+    let mut total = (0, 0);
+    for n in 1..9 {
+        feed_wedging_message(&alice, &peer).await;
+        let (curves, kems) = claim_round(&alice, &peer, n, None).await;
+        total = (total.0 + curves, total.1 + kems);
+    }
+    assert_eq!(total, (1, 1), "one pair of the peer's keys, then none");
+    let sessions = alice.sessions(&peer).await;
+    assert_eq!(sessions.len(), 2);
+    let new = sessions
+        .iter()
+        .find(|s| s.session_id() != old.session_id())
+        .unwrap();
+    let record = new.hybrid_record().expect("a hybrid session replaces it");
+    assert_eq!(
+        record.kem_key_id,
+        peer.key(KEM, false, 1).0.split_once(':').unwrap().1
+    );
+    // The new session is the one sent on.
+    let sent = alice.send(&json!({})).await.unwrap();
+    assert_eq!(sent["x.kem"]["key_id"], record.kem_key_id.as_str());
+}
+
+#[async_test]
+async fn test_a_secret_request_from_our_own_hybrid_device_gets_one_pair_and_its_secret() {
+    let own = Peer::of(alice2()).await;
+    let (user, device) = alice2();
+    let alice = Initiator::with_devices(vec![own.data()]).await;
+    alice.machine.bootstrap_cross_signing(false).await.unwrap();
+    let theirs = alice
+        .machine
+        .get_device(user, device, None)
+        .await
+        .unwrap()
+        .unwrap();
+    theirs
+        .set_local_trust(matrix_sdk_crypto::LocalTrust::Verified)
+        .await
+        .unwrap();
+    let request = json!({
+        "sender": user,
+        "type": "m.secret.request",
+        "content": {
+            "action": "request",
+            "name": "m.cross_signing.master",
+            "requesting_device_id": device,
+            "request_id": "secret",
+        }
+    });
+    sync(&alice.machine, request).await;
+
+    assert_eq!(
+        claim_rounds(&alice, &own, 0..6).await,
+        (1, 1),
+        "one pair, then none"
+    );
+    let sessions = alice.sessions(&own).await;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].hybrid_record().is_some());
+    // The queued request is served on the new session.
+    let requests = alice.machine.outgoing_requests().await.unwrap();
+    let secret = requests.iter().find_map(|r| match r.request() {
+        AnyOutgoingRequest::ToDeviceRequest(t)
+            if t.event_type.to_string() == "m.room.encrypted" =>
+        {
+            Some(
+                t.messages[user]
+                    .values()
+                    .next()
+                    .unwrap()
+                    .json()
+                    .get()
+                    .to_owned(),
+            )
+        }
+        _ => None,
+    });
+    let secret: Value = serde_json::from_str(&secret.expect("the secret, sent")).unwrap();
+    assert_eq!(secret["algorithm"], pqolm::ALGORITHM);
+}
+
+#[async_test]
+async fn test_a_device_that_keeps_failing_is_claimed_only_at_its_back_off() {
+    let peer = Peer::new().await;
+    let alice = Initiator::new(&peer).await;
+    let refused = refused_answers(&peer).await;
+    let (_, curve, kem, error) = &refused[0];
+    assert!(matches!(error, pqolm::Error::BadSignature(_)), "{error:?}");
+    let bad = (curve.clone(), kem.clone());
+    let mut total = (0, 0);
+    for n in 0..12 {
+        let (curves, kems) = claim_round(&alice, &peer, n, Some(&bad)).await;
+        total = (total.0 + curves, total.1 + kems);
+    }
+    assert_eq!(total, (1, 1), "claimed once, then backed off");
+    assert!(alice.sessions(&peer).await.is_empty());
+}
+
+#[async_test]
+async fn test_answers_no_claim_asked_for_make_no_classical_session() {
+    let peer = Peer::new().await;
+    let (curve, kem) = one_time(&peer);
+    // A Curve25519 key alone: refused, and the device fails.
+    let alice = Initiator::new(&peer).await;
+    alice
+        .answer(&ruma::TransactionId::new(), &answer(&[curve.clone()]))
+        .await;
+    assert!(alice.sessions(&peer).await.is_empty());
+    assert!(alice.first_claim().await.is_none(), "backed off");
+    // Both objects of the device, unasked: they pass the same checks as an
+    // answer to our claims would, and make a hybrid session.
+    let alice = Initiator::new(&peer).await;
+    alice
+        .answer(
+            &ruma::TransactionId::new(),
+            &answer(&[curve.clone(), kem.clone()]),
+        )
+        .await;
+    let sessions = alice.sessions(&peer).await;
+    assert_eq!(sessions.len(), 1);
+    assert!(sessions[0].hybrid_record().is_some());
+    // The two kinds swapped between the answers: the pair holds both.
+    let alice = Initiator::new(&peer).await;
+    let (first, second) = alice.claims().await;
+    alice.answer(&first, &answer(&[kem])).await;
+    alice.answer(&second, &answer(&[curve])).await;
+    assert!(alice.sessions(&peer).await[0].hybrid_record().is_some());
+    // Reusable objects in the one-time slots: the record says so.
+    let alice = Initiator::new(&peer).await;
+    let (first, second) = alice.claims().await;
+    alice
+        .answer(&first, &answer(&[peer.key(CURVE, true, 0)]))
+        .await;
+    alice
+        .answer(&second, &answer(&[peer.key(KEM, true, 0)]))
+        .await;
+    let sessions = alice.sessions(&peer).await;
+    let record = sessions[0].hybrid_record().unwrap();
+    assert!(record.one_time_fallback && record.kem_last_resort);
+}
+
+#[async_test]
+async fn test_a_hybrid_session_that_lost_its_ct_before_a_reply_is_replaced() {
+    let peer = Peer::new().await;
+    let mut alice = established(&peer).await;
+    let mut pickle = alice.sessions(&peer).await.remove(0).pickle().await;
+    pickle.hybrid_record.as_mut().unwrap().kem_ciphertext = None;
+    let keys = alice
+        .store
+        .load_account()
+        .await
+        .unwrap()
+        .unwrap()
+        .device_keys();
+    let broken = Session::from_pickle(keys, pickle).unwrap();
+    let changes = Changes {
+        sessions: vec![broken],
+        ..Default::default()
+    };
+    alice.store.save_changes(changes).await.unwrap();
+    alice.restart().await;
+
+    // Not sent on, and not counted as the device's session.
+    let missing = alice.send(&json!({})).await.unwrap_err();
+    assert!(matches!(missing, OlmError::MissingSession), "{missing:?}");
+    let (first, second) = alice.claims().await;
+    alice
+        .answer(&first, &answer(&[peer.key(CURVE, false, 1)]))
+        .await;
+    alice
+        .answer(&second, &answer(&[peer.key(KEM, false, 1)]))
+        .await;
+    let sent = alice.send(&json!({})).await.unwrap();
+    assert!(sent.get("x.kem").is_some());
+}
+
+#[async_test]
+async fn test_the_first_message_after_a_restart_carries_x_kem() {
+    let peer = Peer::new().await;
+    let mut alice = established(&peer).await;
+    alice.restart().await;
+    let sent = alice.send(&json!({ "n": 0 })).await.unwrap();
+    let stored = alice.sessions(&peer).await.remove(0);
+    let record = stored.hybrid_record().unwrap();
+    let ct = vodozemac::base64_encode(record.kem_ciphertext.as_ref().unwrap());
+    assert_eq!(
+        sent["x.kem"],
+        json!({ "key_id": record.kem_key_id, "ciphertext": ct })
+    );
+    let inbound = peer
+        .responder()
+        .await
+        .accept(&alice.device_keys, &sent)
+        .unwrap();
+    assert_eq!(payload(&inbound.plaintext).0, json!({ "n": 0 }));
 }

@@ -1,0 +1,454 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: keep the hybrid prekeys' account code in the series'
+ glue crate
+
+The account's prekey store, its prepared write and its upkeep state become
+one value of the series' glue crate (`hybrid_olm_glue::Prekeys`, a path
+dependency behind `x-hybrid-olm`), which does the work that the delegating
+`impl Account` block did here. `Account` keeps its public methods as
+one-line delegations, and its call sites stay as they were.
+---
+ Cargo.toml                                  |   1 +
+ crates/matrix-sdk-crypto/Cargo.toml         |   3 +-
+ crates/matrix-sdk-crypto/src/olm/account.rs | 281 +++-----------------
+ 3 files changed, 44 insertions(+), 241 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 24bbeb6..9fde6fb 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -65,6 +65,7 @@ proc-macro2 = { version = "1.0.107", default-features = false }
+ # `x-hybrid-olm` feature. Not published: the path is the crate's place next to
+ # this checkout in the repository that carries the patch series.
+ pqolm = { path = "../../../pqolm" }
++hybrid-olm-glue = { path = "../../glue" }
+ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+ quote = { version = "1.0.47", default-features = false }
+ rand = "0.10.4"
+diff --git a/crates/matrix-sdk-crypto/Cargo.toml b/crates/matrix-sdk-crypto/Cargo.toml
+index 7ac6a4c..3159fff 100644
+--- a/crates/matrix-sdk-crypto/Cargo.toml
++++ b/crates/matrix-sdk-crypto/Cargo.toml
+@@ -38,7 +38,7 @@ js = ["ruma/js", "vodozemac/wasm_js", "matrix-sdk-common/js"]
+ qrcode = ["dep:matrix-sdk-qrcode"]
+ experimental-algorithms = []
+ # Experimental hybrid Olm session set-up. Off by default.
+-x-hybrid-olm = ["dep:pqolm"]
++x-hybrid-olm = ["dep:pqolm", "dep:hybrid-olm-glue"]
+ uniffi = ["dep:uniffi"]
+ _disable-minimum-rotation-period-ms = []
+ 
+@@ -85,6 +85,7 @@ matrix-sdk-test = { workspace = true, optional = true }  # feature = testing onl
+ pbkdf2.workspace = true
+ pkcs1 = { version = "0.7.5", default-features = false, optional = true }
+ pqolm = { workspace = true, optional = true }
++hybrid-olm-glue = { workspace = true, optional = true }
+ rand.workspace = true
+ ring = { version = "0.17.14", optional = true, features = ["wasm32_unknown_unknown_js"] }
+ rmp-serde.workspace = true
+diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
+index 9d70159..898bbc1 100644
+--- a/crates/matrix-sdk-crypto/src/olm/account.rs
++++ b/crates/matrix-sdk-crypto/src/olm/account.rs
+@@ -377,14 +377,7 @@ pub struct Account {
+     /// The ML-KEM prekeys of the hybrid Olm session set-up. They also make
+     /// and retire the Curve25519 fallback key, with the last-resort prekey.
+     #[cfg(feature = "x-hybrid-olm")]
+-    hybrid_prekeys: pqolm::PrekeyStore,
+-    /// The write of the account and its prekeys prepared for the next save.
+-    #[cfg(feature = "x-hybrid-olm")]
+-    hybrid_write: Option<pqolm::PreparedBatch>,
+-    /// What the prekeys' upkeep could not do or holds back, for
+-    /// `Account::hybrid_prekey_health`.
+-    #[cfg(feature = "x-hybrid-olm")]
+-    hybrid_upkeep: HybridUpkeep,
++    hybrid: hybrid_olm_glue::Prekeys,
+ }
+ 
+ impl Deref for Account {
+@@ -469,7 +462,7 @@ impl Account {
+         // With the hybrid set-up, the first upload also carries the ML-KEM
+         // one-time prekeys and the reusable pair (fallback and last-resort).
+         #[cfg(feature = "x-hybrid-olm")]
+-        let (hybrid_prekeys, last_error) = hybrid_new_device(&mut account);
++        let hybrid = hybrid_olm_glue::Prekeys::new(&mut account, MilliSecondsSinceUnixEpoch::now());
+ 
+         Self {
+             static_data: StaticAccountData {
+@@ -484,11 +477,7 @@ impl Account {
+             uploaded_signed_key_count: 0,
+             fallback_creation_timestamp: None,
+             #[cfg(feature = "x-hybrid-olm")]
+-            hybrid_prekeys,
+-            #[cfg(feature = "x-hybrid-olm")]
+-            hybrid_write: None,
+-            #[cfg(feature = "x-hybrid-olm")]
+-            hybrid_upkeep: HybridUpkeep { last_error, ..Default::default() },
++            hybrid,
+         }
+     }
+ 
+@@ -599,13 +588,13 @@ impl Account {
+         // either kind is made, so that both go into the same request. The
+         // prekey store replaces the fallback key's timer below.
+         #[cfg(feature = "x-hybrid-olm")]
+-        let hybrid_waiting = self.hybrid_waiting_for_upload();
++        let hybrid_waiting = self.hybrid.waiting_for_upload(&self.inner);
+         #[cfg(feature = "x-hybrid-olm")]
+         self.hybrid_receive_key_counts(
+             one_time_key_counts,
+             unused_fallback_keys,
+             is_missing_count_zero,
+-            hybrid_now(),
++            MilliSecondsSinceUnixEpoch::now(),
+         );
+ 
+         let count = if is_missing_count_zero {
+@@ -698,7 +687,9 @@ impl Account {
+     #[cfg_attr(feature = "x-hybrid-olm", allow(dead_code))]
+     pub(crate) fn generate_fallback_key_if_needed(&mut self) {
+         #[cfg(feature = "x-hybrid-olm")]
+-        self.hybrid_receive_key_counts(&BTreeMap::new(), None, false, hybrid_now());
++        let now = MilliSecondsSinceUnixEpoch::now();
++        #[cfg(feature = "x-hybrid-olm")]
++        self.hybrid_receive_key_counts(&BTreeMap::new(), None, false, now);
+         #[cfg(not(feature = "x-hybrid-olm"))]
+         if self.inner.fallback_key().is_empty() && self.fallback_key_expired() {
+             let removed_fallback_key = self.inner.generate_fallback_key();
+@@ -768,9 +759,12 @@ impl Account {
+         // If the prekeys cannot be added, nothing is uploaded: a response
+         // marks every key published, the prekeys left out with the rest.
+         #[cfg(feature = "x-hybrid-olm")]
+-        let Ok((one_time_keys, fallback_keys)) =
+-            self.hybrid_keys_for_upload(one_time_keys, fallback_keys)
+-        else {
++        let Ok((one_time_keys, fallback_keys)) = self.hybrid.keys_for_upload(
++            &self.inner,
++            &self.user_id,
++            &self.device_id,
++            (one_time_keys, fallback_keys),
++        ) else {
+             return (None, OneTimeKeys::new(), FallbackKeys::new());
+         };
+ 
+@@ -781,9 +775,7 @@ impl Account {
+     pub fn mark_keys_as_published(&mut self) {
+         self.inner.mark_keys_as_published();
+         #[cfg(feature = "x-hybrid-olm")]
+-        if let Err(error) = self.hybrid_prekeys.mark_published() {
+-            self.hybrid_upkeep.last_error = Some(error);
+-        }
++        self.hybrid.mark_published();
+     }
+ 
+     /// Sign the given string using the accounts signing key.
+@@ -798,7 +790,7 @@ impl Account {
+         #[cfg(not(feature = "x-hybrid-olm"))]
+         let pickle = self.inner.pickle();
+         #[cfg(feature = "x-hybrid-olm")]
+-        let (pickle, hybrid_prekeys) = self.hybrid_pickles();
++        let (pickle, hybrid_prekeys) = self.hybrid.pickles(&self.inner);
+ 
+         PickledAccount {
+             user_id: self.user_id().to_owned(),
+@@ -885,7 +877,12 @@ impl Account {
+         #[cfg(feature = "x-hybrid-olm")]
+         let mut account = account;
+         #[cfg(feature = "x-hybrid-olm")]
+-        let (hybrid_prekeys, hybrid_upkeep) = hybrid_load(&mut account, pickle.hybrid_prekeys)?;
++        let hybrid = hybrid_olm_glue::Prekeys::load(
++            &mut account,
++            pickle.hybrid_prekeys,
++            MilliSecondsSinceUnixEpoch::now(),
++        )
++        .map_err(|e| PickleError::Serialization(serde_json::Error::io(std::io::Error::other(e))))?;
+ 
+         Ok(Self {
+             static_data: StaticAccountData {
+@@ -900,11 +897,7 @@ impl Account {
+             uploaded_signed_key_count: pickle.uploaded_signed_key_count,
+             fallback_creation_timestamp: pickle.fallback_key_creation_timestamp,
+             #[cfg(feature = "x-hybrid-olm")]
+-            hybrid_prekeys,
+-            #[cfg(feature = "x-hybrid-olm")]
+-            hybrid_write: None,
+-            #[cfg(feature = "x-hybrid-olm")]
+-            hybrid_upkeep,
++            hybrid,
+         })
+     }
+ 
+@@ -1422,7 +1415,7 @@ impl Account {
+         // The response always carries the counts, and a kind it leaves out
+         // has none on the homeserver: the hybrid one-time count is then 0.
+         #[cfg(feature = "x-hybrid-olm")]
+-        let counts = &hybrid_counts_after_upload(&response.one_time_key_counts);
++        let counts = &hybrid_olm_glue::prekeys::counts_after_upload(&response.one_time_key_counts);
+         #[cfg(not(feature = "x-hybrid-olm"))]
+         let counts = &response.one_time_key_counts;
+         self.update_key_counts(counts, None, false);
+@@ -1961,245 +1954,53 @@ impl Account {
+         #[cfg_attr(not(feature = "x-hybrid-olm"), allow(unused_mut))]
+         let mut clone = Self::from_pickle(self.pickle()).unwrap();
+         #[cfg(feature = "x-hybrid-olm")]
+-        clone.hybrid_upkeep.clone_from(&self.hybrid_upkeep);
++        clone.hybrid.copy_upkeep(&self.hybrid);
+         clone
+     }
+ }
+ 
+-/// The hybrid set-up's clock: the one the fallback key's timestamps use.
+-#[cfg(feature = "x-hybrid-olm")]
+-fn hybrid_now() -> MilliSecondsSinceUnixEpoch {
+-    MilliSecondsSinceUnixEpoch::now()
+-}
+-
+-/// The prekey store for a new account, or one that lived without one: what
+-/// its next upload carries. If it cannot be made (the system's randomness
+-/// failed), an empty store and the error, which
+-/// `Account::hybrid_prekey_health` reports; upkeep makes the pair later.
+-#[cfg(feature = "x-hybrid-olm")]
+-fn hybrid_new_device(account: &mut InnerAccount) -> (pqolm::PrekeyStore, Option<pqolm::Error>) {
+-    match pqolm::maintenance::new_device(account, hybrid_now().as_secs().into()) {
+-        Ok(store) => (store, None),
+-        Err(error) => {
+-            warn!(%error, "Hybrid prekeys not made");
+-            (pqolm::PrekeyStore::new(account), Some(error))
+-        }
+-    }
+-}
+-
+-/// What the hybrid prekeys' upkeep could not do or holds back, in memory
+-/// only (`Account::hybrid_prekey_health`).
+-#[cfg(feature = "x-hybrid-olm")]
+-#[derive(Clone, Default)]
+-struct HybridUpkeep {
+-    last_error: Option<pqolm::Error>,
+-    /// Reports in a row that found keys waiting for upload.
+-    waiting_reports: u64,
+-    /// A rotation due at the last report and held back by the wait.
+-    held_back: Option<pqolm::RotationReason>,
+-    /// The store was made when this value was loaded (an upstream-format
+-    /// pickle): its keys exist only in memory until it is saved.
+-    adopted: bool,
+-}
+-
+-/// The prekey store saved with `account`, checked against it. An account
+-/// saved without one (an upstream-format pickle) gets one now, as a new
+-/// account does, with its fallback key kept through the grace period beside
+-/// the new pair (`pqolm::PrekeyStore::adopt`); `OlmMachine` saves it before
+-/// anything is uploaded, so that every later load finds the same keys.
+-#[cfg(feature = "x-hybrid-olm")]
+-fn hybrid_load(
+-    account: &mut InnerAccount,
+-    pickle: Option<pqolm::PrekeyStorePickle>,
+-) -> Result<(pqolm::PrekeyStore, HybridUpkeep), PickleError> {
+-    let Some(pickle) = pickle else {
+-        let (store, last_error) = hybrid_new_device(account);
+-        return Ok((store, HybridUpkeep { last_error, adopted: true, ..Default::default() }));
+-    };
+-    let store = pqolm::PrekeyStore::from_pickle(pickle, account)
+-        .map_err(|e| PickleError::Serialization(serde_json::Error::io(std::io::Error::other(e))))?;
+-    let last_error = store.needs_retirement().then_some(pqolm::Error::NeedsRetirement);
+-    Ok((store, HybridUpkeep { last_error, ..Default::default() }))
+-}
+-
+-/// The key upload response's counts, with the hybrid one-time count 0 if the
+-/// homeserver left it out.
+-#[cfg(feature = "x-hybrid-olm")]
+-fn hybrid_counts_after_upload(
+-    counts: &BTreeMap<OneTimeKeyAlgorithm, UInt>,
+-) -> BTreeMap<OneTimeKeyAlgorithm, UInt> {
+-    let mut counts = counts.clone();
+-    counts.entry(pqolm::KEM_KEY_ALGORITHM.into()).or_insert(uint!(0));
+-    counts
+-}
+-
+ #[cfg(feature = "x-hybrid-olm")]
+ impl Account {
+     /// The ML-KEM prekeys of the hybrid Olm session set-up.
+     pub fn hybrid_prekeys(&self) -> &pqolm::PrekeyStore {
+-        &self.hybrid_prekeys
++        self.hybrid.store()
+     }
+ 
+-    /// The prekeys' state: whether they need retiring, whether keys wait for
+-    /// upload (and for how many reports in a row, with any rotation that
+-    /// wait holds back), and what the last upkeep, save or upload could not
+-    /// do. The upkeep itself never fails the sync it runs in; this is where
+-    /// its failures are read.
++    /// See [`hybrid_olm_glue::Prekeys::health`].
+     pub fn hybrid_prekey_health(&self) -> pqolm::maintenance::Health {
+-        let (store, account, upkeep) = (&self.hybrid_prekeys, &self.inner, &self.hybrid_upkeep);
+-        let last_error = (upkeep.last_error.clone())
+-            .or_else(|| self.hybrid_upload_objects().err())
+-            .or_else(|| pqolm::PreparedBatch::new(account, store).err());
+-        pqolm::maintenance::Health {
+-            waiting_reports: upkeep.waiting_reports,
+-            rotation_held_back: upkeep.held_back,
+-            ..pqolm::maintenance::health(store, account, last_error)
+-        }
++        self.hybrid.health(&self.inner, &self.user_id, &self.device_id)
+     }
+ 
+-    /// Whether the prekey store was made when this value was loaded and has
+-    /// not been saved since.
+-    pub(crate) fn hybrid_adopted(&self) -> bool {
+-        self.hybrid_upkeep.adopted
+-    }
+-
+-    /// Whether any key is made and not yet published, so that an upload may
+-    /// be in flight and nothing new may be made.
+-    fn hybrid_waiting_for_upload(&self) -> bool {
+-        pqolm::maintenance::waiting_for_upload(&self.hybrid_prekeys, &self.inner)
+-    }
+-
+-    /// Takes the key counts a homeserver reported, as
+-    /// `Account::update_key_counts` does, for the hybrid prekeys at `now`:
+-    /// tops up the ML-KEM one-time prekeys (a count the homeserver omits is
+-    /// zero if `is_missing_count_zero`, or if it gave the Curve25519 count:
+-    /// homeservers leave out an algorithm with no keys), marks the reusable pair used when
+-    /// either of its kinds is no longer unused, and rotates or erases it as it
+-    /// falls due; nothing is made while any key waits for upload. An error
+-    /// is kept for `Account::hybrid_prekey_health`; nothing rotates while
+-    /// the store needs retiring.
++    /// See [`hybrid_olm_glue::Prekeys::receive_key_counts`].
+     pub fn hybrid_receive_key_counts(
+         &mut self,
+-        one_time_key_counts: &BTreeMap<OneTimeKeyAlgorithm, UInt>,
+-        unused_fallback_keys: Option<&[OneTimeKeyAlgorithm]>,
+-        is_missing_count_zero: bool,
++        counts: &BTreeMap<OneTimeKeyAlgorithm, UInt>,
++        unused: Option<&[OneTimeKeyAlgorithm]>,
++        zero: bool,
+         now: MilliSecondsSinceUnixEpoch,
+     ) {
+-        let count = one_time_key_counts.get(&pqolm::KEM_KEY_ALGORITHM.into()).copied();
+-        let zero = is_missing_count_zero
+-            || one_time_key_counts.contains_key(&OneTimeKeyAlgorithm::SignedCurve25519);
+-        let count = count.or(zero.then_some(uint!(0))).map(u64::from);
+-        let unused: Option<Vec<&str>> =
+-            unused_fallback_keys.map(|keys| keys.iter().map(|k| k.as_str()).collect());
+-        let (store, account) = (&mut self.hybrid_prekeys, &mut self.inner);
+-        let upkeep = &mut self.hybrid_upkeep;
+-        let waiting = pqolm::maintenance::waiting_for_upload(store, account);
+-        upkeep.waiting_reports = if waiting { upkeep.waiting_reports.saturating_add(1) } else { 0 };
+-        match pqolm::maintenance::on_report(
+-            store,
+-            account,
+-            count,
+-            unused.as_deref(),
+-            now.as_secs().into(),
+-        ) {
+-            Ok(done) => {
+-                debug!(?done, "Hybrid prekeys maintained");
+-                (upkeep.last_error, upkeep.held_back) = (None, done.waiting_for_upload);
+-            }
+-            Err(error) => {
+-                warn!(%error, "Hybrid prekeys not maintained");
+-                upkeep.last_error = Some(error);
+-            }
+-        }
++        self.hybrid.receive_key_counts(&mut self.inner, counts, unused, zero, now);
+     }
+ 
+-    /// Retires both reusable keys at once, with no grace, and makes a new pair
+-    /// to upload: for a device restored from a copy of its store, or one that
+-    /// cannot rule that out. Refused while keys wait for upload
+-    /// (`pqolm::Error::WaitingForUpload`): upload them first.
++    /// See [`hybrid_olm_glue::Prekeys::retire`].
+     pub fn hybrid_retire_after_restore(
+         &mut self,
+         now: MilliSecondsSinceUnixEpoch,
+     ) -> Result<(), pqolm::Error> {
+-        let (store, account) = (&mut self.hybrid_prekeys, &mut self.inner);
+-        pqolm::maintenance::retire(store, account, now.as_secs().into())?;
+-        self.hybrid_upkeep.last_error = None;
+-        Ok(())
++        self.hybrid.retire(&mut self.inner, now)
+     }
+ 
+-    /// The generations of the write prepared for the next save: the stored
+-    /// generation the save must find, and the one it stores.
++    /// See [`hybrid_olm_glue::Prekeys::pending_write`].
+     pub fn hybrid_pending_write(&self) -> Option<(u64, u64)> {
+-        self.hybrid_write.as_ref().map(|w| (w.base_generation(), w.generation()))
+-    }
+-
+-    /// Prepares the write of the account and its prekeys for the next save;
+-    /// every pickle of this account comes from it until the account changes.
+-    pub(crate) fn hybrid_prepare_write(&mut self) -> Result<(), pqolm::Error> {
+-        self.hybrid_write = Some(pqolm::PreparedBatch::new(&self.inner, &self.hybrid_prekeys)?);
+-        Ok(())
+-    }
+-
+-    /// The pickles of the write prepared for the next save, or of one
+-    /// prepared now. If none can be prepared (the store's counter is spent,
+-    /// or the system's randomness failed; `hybrid_prekey_health` names
+-    /// which), the account alone: it then loads as an account that lived
+-    /// without a store, and every prekey it held is refused as unknown
+-    /// (fail closed, at a cost to availability only).
+-    fn hybrid_pickles(&self) -> (AccountPickle, Option<pqolm::PrekeyStorePickle>) {
+-        let (account, store) = (&self.inner, &self.hybrid_prekeys);
+-        let fresh;
+-        let write = match &self.hybrid_write {
+-            Some(write) if write.is_current(account, store) => Some(write),
+-            _ => {
+-                fresh = pqolm::PreparedBatch::new(account, store).ok();
+-                fresh.as_ref()
+-            }
+-        };
+-        let pickles = write.and_then(|write| {
+-            Some((write.account_pickle(account).ok()?, write.prekey_store_pickle(store).ok()?))
+-        });
+-        match pickles {
+-            Some((account, store)) => (account, Some(store)),
+-            None => {
+-                warn!("Account pickled without its hybrid prekeys: no write could be prepared");
+-                (account.pickle(), None)
+-            }
+-        }
++        self.hybrid.pending_write()
+     }
+ 
+-    fn hybrid_upload_objects(&self) -> Result<pqolm::maintenance::UploadObjects, pqolm::Error> {
+-        pqolm::maintenance::upload_objects(
+-            &self.hybrid_prekeys,
+-            &self.inner,
+-            self.user_id.as_str(),
+-            self.device_id.as_str(),
+-        )
++    pub(crate) fn hybrid_adopted(&self) -> bool {
++        self.hybrid.adopted()
+     }
+ 
+-    /// The upload's keys with the prekeys not yet published added, or the
+-    /// error that keeps them out.
+-    fn hybrid_keys_for_upload(
+-        &self,
+-        mut one_time_keys: OneTimeKeys,
+-        mut fallback_keys: FallbackKeys,
+-    ) -> Result<(OneTimeKeys, FallbackKeys), pqolm::Error> {
+-        let objects = self.hybrid_upload_objects().inspect_err(|error| {
+-            warn!(%error, "Nothing uploaded: the hybrid prekeys cannot be");
+-        })?;
+-        for (objects, keys) in [
+-            (objects.one_time_keys, &mut one_time_keys),
+-            (objects.fallback_keys, &mut fallback_keys),
+-        ] {
+-            for (name, object) in objects {
+-                let id = OwnedOneTimeKeyId::try_from(name)
+-                    .map_err(|_| pqolm::Error::Malformed("prekey name"))?;
+-                let raw = RawJsonValue::from_string(object.to_string())
+-                    .map_err(|_| pqolm::Error::Malformed("prekey object"))?;
+-                keys.insert(id, Raw::from_json(raw));
+-            }
+-        }
+-        Ok((one_time_keys, fallback_keys))
++    pub(crate) fn hybrid_prepare_write(&mut self) -> Result<(), pqolm::Error> {
++        self.hybrid.prepare_write(&self.inner)
+     }
+ }
+ 
