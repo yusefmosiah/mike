@@ -183,14 +183,29 @@ baseline_passed=474
 baseline_ignored=store::memorystore::integration_tests::cryptostore_integration_tests::test_save_inbound_group_session_from_old_backup
 # Upstream tests ignored with the feature on: the first four build a
 # classical Olm session with a device that lists only the hybrid algorithm;
-# the last tests upstream's own timer rotation of the fallback key, which the
-# prekey store replaces.
+# the fifth tests upstream's own timer rotation of the fallback key, which the
+# prekey store replaces; the last expects no further upload after a key
+# upload response that leaves the hybrid count out, which means none on the
+# homeserver (series test prekeys::test_an_upload_response_without_the_hybrid_count_means_none).
 ignored_with_feature=(
 	session_manager::sessions::tests::test_session_creation
 	session_manager::sessions::tests::test_session_creation_waits_for_keys_query
 	session_manager::sessions::tests::test_failure_handling
 	session_manager::sessions::tests::test_failed_devices_handling
 	olm::account::tests::test_fallback_key_creation
+	machine::tests::test_keys_for_upload
+)
+# The bindings' feature set: both bindings build matrix-sdk-crypto with
+# unstable-msc3814 (dehydrated devices), and the FFI with these two as well.
+# Upstream's tests are run off and on with it too. With the feature on,
+# dehydration is refused (series tests dehydration::*), so upstream's tests
+# that dehydrate or rehydrate are ignored, beside the ones above.
+bindings_features=unstable-msc3814,automatic-room-key-forwarding,qrcode
+ignored_with_feature_bindings=(
+	dehydrated_devices::tests::test_dehydrated_device_creation
+	dehydrated_devices::tests::test_dehydrated_device_rehydration
+	dehydrated_devices::tests::test_dehydrated_device_pickle_key_cache
+	dehydrated_devices::tests::test_legacy_dehydrated_device_rehydration
 )
 # The series' own tests, in series-tests/, by the feature they run with.
 series_tests_off=(
@@ -203,18 +218,27 @@ series_tests_on=(
 	algorithms::test_device_keys_list_only_the_hybrid_algorithms
 	classical::test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim
 	classical::test_pins_current_behaviour_a_hybrid_only_peer_is_classed_as_non_olm
+	dehydration::test_creating_a_dehydrated_device_is_refused
+	dehydration::test_rehydrating_is_refused_before_the_data_is_read
 	prekeys::test_the_first_upload_carries_the_signed_prekeys
 	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
 	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
 	prekeys::test_a_count_the_homeserver_omits_is_zero
+	prekeys::test_an_upload_response_without_the_hybrid_count_means_none
 	prekeys::test_a_failed_upload_marks_nothing_and_the_next_request_resends_the_same_objects
 	prekeys::test_the_pair_rotates_after_use
+	prekeys::test_a_sync_reporting_the_fallback_key_handed_out_rotates_the_pair
 	prekeys::test_the_pair_rotates_after_7_days_and_the_previous_pair_is_erased_after_14
+	prekeys::test_nothing_is_made_while_a_request_carrying_the_pair_is_in_flight
+	prekeys::test_the_pair_is_not_replaced_while_a_request_carrying_one_time_keys_is_in_flight
+	prekeys::test_curve25519_and_hybrid_keys_wait_for_each_other
 	prekeys::test_retire_after_restore_replaces_both_reusable_keys_at_once
+	prekeys::test_needing_retirement_is_reported_until_retired
 	prekeys::test_the_prekeys_survive_save_and_load_on_the_memory_store
 	prekeys::test_every_pickle_is_a_prepared_write
 	prekeys::test_the_pickle_round_trips_through_json_and_named_messagepack
-	prekeys::test_a_classical_account_loads_with_an_empty_store_needing_retirement
+	prekeys::test_a_classical_account_gets_its_store_when_loaded
+	prekeys::test_a_migrated_account_uploads_a_new_pair_on_its_first_sync
 	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
 	room::hybrid::test_a_hybrid_room_event_keeps_its_own_name
 	room::hybrid::test_a_hybrid_room_event_does_not_decrypt_with_its_megolm_session
@@ -269,14 +293,26 @@ run "matrix-sdk-crypto unit tests, feature on" crypto_tests "$tmp/on.log" --feat
 # Feature on: exactly the same upstream tests, each with the same outcome,
 # except the listed ones, which are ignored. A test that vanishes, appears,
 # fails or is ignored without being listed fails here.
-off_outcomes=$(outcomes "$tmp/off.log")
-printf '%s\n' "${ignored_with_feature[@]}" >"$tmp/listed"
-expected_on=$(echo "$off_outcomes" | awk 'NR == FNR { skip[$0] = 1; next }
-	{ if ($2 in skip) print "ignored " $2; else print }' "$tmp/listed" - | sort)
-same "matrix-sdk-crypto, feature on" "$expected_on" "$(outcomes "$tmp/on.log")"
-[ "$(echo "$expected_on" | grep -c '^ignored ')" = $((1 + ${#ignored_with_feature[@]})) ] ||
-	die "feature on: an entry of ignored_with_feature is not an upstream test that passes with the feature off"
-echo "feature on: every upstream test accounted for; ${#ignored_with_feature[@]} ignored as listed"
+same_but_listed() {
+	local label=$1 off=$2 on=$3 upstream_ignored=$4
+	shift 4
+	printf '%s\n' "$@" >"$tmp/listed"
+	local expected
+	expected=$(outcomes "$off" | awk 'NR == FNR { skip[$0] = 1; next }
+		{ if ($2 in skip) print "ignored " $2; else print }' "$tmp/listed" - | sort)
+	same "$label" "$expected" "$(outcomes "$on")"
+	[ "$(echo "$expected" | grep -c '^ignored ')" = $((upstream_ignored + $#)) ] ||
+		die "$label: an entry of the ignored list is not an upstream test that passes with the feature off"
+	echo "$label: every upstream test accounted for; $# ignored as listed"
+}
+same_but_listed "matrix-sdk-crypto, feature on" "$tmp/off.log" "$tmp/on.log" 1 "${ignored_with_feature[@]}"
+
+run "matrix-sdk-crypto unit tests, bindings' features, feature off" crypto_tests "$tmp/b-off.log" --features "$bindings_features"
+run "matrix-sdk-crypto unit tests, bindings' features, feature on" crypto_tests "$tmp/b-on.log" --features "$bindings_features,x-hybrid-olm"
+[ "$(outcomes "$tmp/b-off.log" | grep -c '^ignored ')" = 1 ] ||
+	die "bindings' features, feature off: expected only upstream's own ignored test"
+same_but_listed "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-off.log" "$tmp/b-on.log" 1 \
+	"${ignored_with_feature[@]}" "${ignored_with_feature_bindings[@]}"
 
 run "series tests, feature off" series_tests "$tmp/series-off.log"
 run "series tests, feature on" series_tests "$tmp/series-on.log" --features x-hybrid-olm
@@ -286,6 +322,9 @@ same "series tests, feature on" "$(expect ok "${series_tests_on[@]}" | sort)" "$
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
 echo "upstream matrix-sdk-crypto tests: feature on:  $(counts "$tmp/on.log")"
+echo "  with the bindings' features ($bindings_features):"
+echo "                                  feature off: $(counts "$tmp/b-off.log")"
+echo "                                  feature on:  $(counts "$tmp/b-on.log")"
 echo "series tests:                     feature off: $(counts "$tmp/series-off.log")"
 echo "series tests:                     feature on:  $(counts "$tmp/series-on.log")"
 echo

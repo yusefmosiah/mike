@@ -17,7 +17,9 @@ x-hybrid-olm = ["matrix-sdk-crypto/x-hybrid-olm"]
 experimental-algorithms = ["matrix-sdk-crypto/experimental-algorithms"]
 
 [dependencies]
-matrix-sdk-crypto = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-crypto", features = ["testing"] }
+# unstable-msc3814 (dehydrated devices), as both bindings build it: the
+# feature-on tests check that dehydration is refused.
+matrix-sdk-crypto = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-crypto", features = ["testing", "unstable-msc3814"] }
 matrix-sdk-common = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-common" }
 matrix-sdk-test = { path = "../.upstream/matrix-rust-sdk/testing/matrix-sdk-test" }
 pqolm = { path = "../../pqolm" }

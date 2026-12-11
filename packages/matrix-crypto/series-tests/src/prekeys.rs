@@ -360,7 +360,10 @@ fn test_the_pair_rotates_after_7_days_and_the_previous_pair_is_erased_after_14()
 #[async_test]
 async fn test_retire_after_restore_replaces_both_reusable_keys_at_once() {
     let machine = published(None).await;
-    assert!(!machine.hybrid_prekeys_need_retirement().await.unwrap());
+    assert_eq!(
+        machine.hybrid_prekey_health().await.unwrap(),
+        pqolm::maintenance::Health::default()
+    );
     machine.hybrid_retire_after_restore().await.unwrap();
     let up = upload(&machine).await.unwrap();
     assert_eq!(up.of("fallback_keys", KEM).len(), 1);
@@ -412,7 +415,7 @@ async fn test_the_prekeys_survive_save_and_load_on_the_memory_store() {
     assert!(stored.hybrid_prekeys().unpublished_ids().is_empty());
     assert_eq!(stored.hybrid_prekeys().generation(), generation + 1);
     assert_eq!(stored.hybrid_prekeys().last_resort_ids().len(), 2);
-    assert!(!stored.hybrid_prekeys_need_retirement());
+    assert!(!stored.hybrid_prekey_health().needs_retirement);
 }
 
 /// Every pickle of an account is a write prepared by the session set-up
@@ -470,69 +473,235 @@ fn test_the_pickle_round_trips_through_json_and_named_messagepack() {
             loaded.hybrid_prekeys().len(),
             account.hybrid_prekeys().len()
         );
-        assert!(!loaded.hybrid_prekeys_need_retirement());
+        assert!(!loaded.hybrid_prekey_health().needs_retirement);
     }
 }
 
-/// A classical account (an upstream-format pickle, without a prekey store)
-/// loads with an empty store. If it holds a Curve25519 fallback key, which
-/// upstream's own timer makes wherever the homeserver supports them, the
-/// store needs `retire_after_restore` before its first reusable pair: until
-/// then the ML-KEM one-time prekeys are made and uploaded, but no last-resort
-/// prekey, and the old fallback key is neither rotated nor uploaded again.
-#[test]
-fn test_a_classical_account_loads_with_an_empty_store_needing_retirement() {
+/// An account as an upstream build saved it: no prekey store, and (as
+/// upstream's own timer makes one wherever the homeserver supports them) a
+/// published Curve25519 fallback key unless `with_fallback` is false.
+fn classical_account(with_fallback: bool) -> (Account, Option<vodozemac::Curve25519PublicKey>) {
     let (user, device) = alice();
-    let classical = |with_fallback: bool| {
-        let mut inner = vodozemac::olm::Account::new();
-        if with_fallback {
-            inner.generate_fallback_key();
-        }
-        inner.mark_keys_as_published();
-        let pickle = json!({
-            "user_id": user,
-            "device_id": device,
-            "pickle": inner.pickle(),
-            "shared": true,
-            "uploaded_signed_key_count": 50,
-            "creation_local_time": 0,
-            "fallback_key_creation_timestamp": 0,
-        });
-        Account::from_pickle(serde_json::from_value(pickle).unwrap()).unwrap()
-    };
-    let now = MilliSecondsSinceUnixEpoch::now();
+    let mut inner = vodozemac::olm::Account::new();
+    if with_fallback {
+        inner.generate_fallback_key();
+    }
+    inner.mark_keys_as_published();
+    let old = pqolm::fallback_keys(&inner).unwrap().current;
+    let pickle = json!({
+        "user_id": user,
+        "device_id": device,
+        "pickle": inner.pickle(),
+        "shared": true,
+        "uploaded_signed_key_count": 50,
+        "creation_local_time": 0,
+        "fallback_key_creation_timestamp": 0,
+    });
+    let account = Account::from_pickle(serde_json::from_value(pickle).unwrap()).unwrap();
+    (account, old)
+}
 
-    let mut account = classical(true);
-    assert!(account.hybrid_prekeys().is_empty());
-    assert!(account.hybrid_prekeys_need_retirement());
-    let old_fb = fallback_keys(&account).current.unwrap();
-    account.hybrid_receive_key_counts(&counts(50, Some(0)), Some(&[]), true, now);
-    let (_, one_time, fallback) = account.keys_for_upload();
+/// A classical account gets its prekey store when it is loaded: the supply
+/// and a reusable pair, waiting for its first upload. Its old fallback key
+/// is kept beside the new pair through the grace period (to-device messages
+/// queued for the device on it are read after the sync's key counts), but
+/// is not uploaded again.
+#[test]
+fn test_a_classical_account_gets_its_store_when_loaded() {
+    for with_fallback in [true, false] {
+        let (account, old) = classical_account(with_fallback);
+        let health = account.hybrid_prekey_health();
+        assert_eq!(
+            (health.needs_retirement, health.waiting_for_upload, health.last_error),
+            (false, true, None)
+        );
+        assert_eq!(account.hybrid_prekeys().unpublished_ids().len(), 50 + 1);
+        assert_eq!(kem_fallback_ids(&account).len(), 1);
+        let fb = fallback_keys(&account);
+        assert_eq!(fb.previous, old);
+        assert!(fb.current.is_some() && fb.current != old);
+        // Saved and loaded, nothing more is made.
+        let loaded = Account::from_pickle(account.pickle()).unwrap();
+        assert_eq!(
+            loaded.hybrid_prekeys().unpublished_ids(),
+            account.hybrid_prekeys().unpublished_ids()
+        );
+        assert_eq!(fallback_keys(&loaded), fb);
+    }
+}
+
+/// The reviewer's migration case at the machine: a classical account, on
+/// its first sync after the switch, uploads the ML-KEM supply and a new
+/// pair (a last-resort prekey and a new Curve25519 fallback key), and the
+/// old fallback key is no longer the one the homeserver hands out.
+#[async_test]
+async fn test_a_migrated_account_uploads_a_new_pair_on_its_first_sync() {
+    let (account, old) = classical_account(true);
+    let old = old.unwrap();
+    let store = Arc::new(MemoryStore::new());
+    store
+        .save_pending_changes(PendingChanges {
+            account: Some(account),
+        })
+        .await
+        .unwrap();
+    let (user, device) = alice();
+    let machine = OlmMachineBuilder::new(user, device)
+        .with_crypto_store(store.clone())
+        .build()
+        .await
+        .unwrap();
+    // The homeserver still holds the old fallback key, unused, and no
+    // ML-KEM key of any kind.
+    sync(&machine, &counts(50, None), &[CURVE]).await;
+    let up = upload(&machine).await.unwrap();
+    assert_eq!(up.of("one_time_keys", KEM).len(), 50);
+    assert!(up.of("one_time_keys", CURVE).is_empty());
+    assert_eq!(up.of("fallback_keys", KEM).len(), 1);
+    let curve = up.of("fallback_keys", CURVE);
+    assert_eq!(curve.len(), 1);
+    let uploaded = curve.values().next().unwrap()["key"].as_str().unwrap();
+    assert_ne!(uploaded, old.to_base64());
+    upload_succeeds(&machine, &up, 50).await;
+    assert_eq!(upload(&machine).await, None);
+    let stored = store.load_account().await.unwrap().unwrap();
     assert_eq!(
-        one_time
-            .keys()
-            .filter(|k| k.algorithm().as_str() == KEM)
-            .count(),
-        50
+        stored.hybrid_prekey_health(),
+        pqolm::maintenance::Health::default()
     );
-    assert!(fallback.is_empty());
-    assert_eq!(fallback_keys(&account).current, Some(old_fb));
-    assert!(account.hybrid_prekeys_need_retirement());
+    let fb = fallback_keys(&stored);
+    assert_eq!(fb.current.map(|k| k.to_base64()), Some(uploaded.to_owned()));
+    assert_eq!(fb.previous, Some(old));
+}
 
+/// A restore that changed the account's fallback keys behind the store's
+/// back: the state is reported, not only logged, and nothing rotates until
+/// the retirement, which waits for keys already made to be uploaded.
+#[test]
+fn test_needing_retirement_is_reported_until_retired() {
+    let mut pickle = published_account().pickle();
+    let mut inner = vodozemac::olm::Account::from_pickle(pickle.pickle);
+    inner.generate_fallback_key();
+    pickle.pickle = inner.pickle();
+    let mut account = Account::from_pickle(pickle).unwrap();
+    let health = account.hybrid_prekey_health();
+    assert!(health.needs_retirement);
+    assert_eq!(health.last_error, Some(pqolm::Error::NeedsRetirement));
+    let now = MilliSecondsSinceUnixEpoch::now();
+    account.hybrid_receive_key_counts(&counts(50, Some(50)), Some(&[]), true, now);
+    assert_eq!(
+        account.hybrid_prekey_health().last_error,
+        Some(pqolm::Error::NeedsRetirement)
+    );
+    // The fallback key made behind its back is unpublished: retiring now
+    // could have the new pair marked published unsent.
+    assert_eq!(
+        account.hybrid_retire_after_restore(now).unwrap_err(),
+        pqolm::Error::WaitingForUpload
+    );
+    account.mark_keys_as_published();
     account.hybrid_retire_after_restore(now).unwrap();
-    assert!(!account.hybrid_prekeys_need_retirement());
-    assert_eq!(kem_fallback_ids(&account).len(), 1);
-    let fb = fallback_keys(&account);
-    assert_eq!(fb.previous, None);
-    assert_ne!(fb.current, Some(old_fb));
-    // Saved and loaded, it stays that way.
-    let loaded = Account::from_pickle(account.pickle()).unwrap();
-    assert!(!loaded.hybrid_prekeys_need_retirement());
+    let health = account.hybrid_prekey_health();
+    assert_eq!(
+        (health.needs_retirement, health.waiting_for_upload, health.last_error),
+        (false, true, None)
+    );
+}
 
-    // Without a fallback key there is nothing to retire: the first upkeep
-    // makes the pair.
-    let mut account = classical(false);
-    assert!(!account.hybrid_prekeys_need_retirement());
-    account.hybrid_receive_key_counts(&counts(50, Some(50)), None, true, now);
-    assert_eq!(kem_fallback_ids(&account).len(), 1);
+/// The key upload response always carries the counts; an algorithm it
+/// leaves out has no keys on the homeserver.
+#[async_test]
+async fn test_an_upload_response_without_the_hybrid_count_means_none() {
+    let (user, device) = alice();
+    let machine = OlmMachine::new(user, device).await;
+    let first = upload(&machine).await.unwrap();
+    let response = upload_keys::v3::Response::new(counts(50, None));
+    machine.mark_request_as_sent(&first.id, &response).await.unwrap();
+    let up = upload(&machine).await.unwrap();
+    assert_eq!(up.of("one_time_keys", KEM).len(), 50);
+    assert!(up.of("one_time_keys", CURVE).is_empty());
+    // Present, the count is taken as it is.
+    upload_succeeds(&machine, &up, 50).await;
+    assert_eq!(upload(&machine).await, None);
+}
+
+/// Through the sync path: a homeserver that reports the fallback key handed
+/// out gets a new pair in the next upload.
+#[async_test]
+async fn test_a_sync_reporting_the_fallback_key_handed_out_rotates_the_pair() {
+    let machine = published(None).await;
+    let before = machine
+        .hybrid_prekey_health()
+        .await
+        .unwrap();
+    assert_eq!(before, pqolm::maintenance::Health::default());
+    for unused in [&[KEM][..], &[CURVE][..]] {
+        sync(&machine, &counts(50, Some(50)), unused).await;
+        let up = upload(&machine).await.unwrap();
+        assert_eq!(up.of("fallback_keys", KEM).len(), 1, "{unused:?}");
+        assert_eq!(up.of("fallback_keys", CURVE).len(), 1, "{unused:?}");
+        assert!(up.body["one_time_keys"].as_object().unwrap().is_empty());
+        upload_succeeds(&machine, &up, 50).await;
+        assert_eq!(upload(&machine).await, None);
+    }
+}
+
+/// The reviewer's in-flight probe, at the machine: the pair rotates, the
+/// request carrying it is in flight, and a sync reporting a low count comes
+/// before its response. Nothing is made until the response: the request
+/// carried everything there was, so its response marks nothing unsent.
+#[async_test]
+async fn test_nothing_is_made_while_a_request_carrying_the_pair_is_in_flight() {
+    let machine = published(None).await;
+    sync(&machine, &counts(50, Some(50)), &[CURVE]).await;
+    let r = upload(&machine).await.unwrap();
+    assert_eq!(r.of("fallback_keys", KEM).len(), 1);
+    sync(&machine, &counts(10, Some(10)), &[CURVE, KEM]).await;
+    assert_eq!(upload(&machine).await.unwrap().body, r.body);
+    let response = upload_keys::v3::Response::new(counts(10, Some(10)));
+    machine.mark_request_as_sent(&r.id, &response).await.unwrap();
+    // Now the counts are acted on: both kinds, in one request.
+    let up = upload(&machine).await.unwrap();
+    assert_eq!(up.of("one_time_keys", KEM).len(), 40);
+    assert_eq!(up.of("one_time_keys", CURVE).len(), 40);
+}
+
+/// The reverse: a request carrying one-time keys only is in flight when a
+/// sync reports the pair handed out. The pair is not replaced until the
+/// response; then it is.
+#[async_test]
+async fn test_the_pair_is_not_replaced_while_a_request_carrying_one_time_keys_is_in_flight() {
+    let machine = published(None).await;
+    sync(&machine, &counts(50, Some(0)), &[CURVE, KEM]).await;
+    let r = upload(&machine).await.unwrap();
+    assert_eq!(r.of("one_time_keys", KEM).len(), 50);
+    assert!(r.body["fallback_keys"].as_object().unwrap().is_empty());
+    sync(&machine, &counts(50, Some(0)), &[]).await;
+    assert_eq!(upload(&machine).await.unwrap().body, r.body);
+    upload_succeeds(&machine, &r, 50).await;
+    sync(&machine, &counts(50, Some(50)), &[]).await;
+    let up = upload(&machine).await.unwrap();
+    assert_eq!(up.of("fallback_keys", KEM).len(), 1);
+    assert_eq!(up.of("fallback_keys", CURVE).len(), 1);
+}
+
+/// Curve25519 keys in flight hold the prekeys back too, and the other way
+/// round: one request at a time carries what was made.
+#[async_test]
+async fn test_curve25519_and_hybrid_keys_wait_for_each_other() {
+    let machine = published(None).await;
+    // Curve25519 one-time keys only.
+    sync(&machine, &counts(0, Some(50)), &[CURVE, KEM]).await;
+    let r = upload(&machine).await.unwrap();
+    assert_eq!(r.of("one_time_keys", CURVE).len(), 50);
+    assert!(r.of("one_time_keys", KEM).is_empty());
+    sync(&machine, &counts(0, Some(0)), &[]).await;
+    assert_eq!(upload(&machine).await.unwrap().body, r.body);
+    upload_succeeds(&machine, &r, 0).await;
+    // The response's count of 0 made ML-KEM one-time keys, and only those.
+    let r = upload(&machine).await.unwrap();
+    assert_eq!(r.of("one_time_keys", KEM).len(), 50);
+    assert!(r.of("one_time_keys", CURVE).is_empty());
+    sync(&machine, &counts(0, Some(0)), &[]).await;
+    assert_eq!(upload(&machine).await.unwrap().body, r.body);
 }

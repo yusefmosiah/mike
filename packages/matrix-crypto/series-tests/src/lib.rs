@@ -8,6 +8,8 @@ mod algorithms;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod classical;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
+mod dehydration;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
 mod prekeys;
 #[cfg(test)]
 mod room;

@@ -1,0 +1,111 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: refuse dehydrated devices with the hybrid set-up
+
+With x-hybrid-olm, creating, rehydrating and uploading a dehydrated
+device return DehydrationError::HybridOlm before anything is made: a
+dehydrated device's pickle does not carry the ML-KEM prekeys it would
+upload. The FFI maps the new variant to its store error.
+---
+ .../src/dehydrated_devices.rs                 |  4 ++++
+ .../src/dehydrated_devices.rs                 | 22 +++++++++++++++++++
+ 2 files changed, 26 insertions(+)
+
+diff --git a/bindings/matrix-sdk-crypto-ffi/src/dehydrated_devices.rs b/bindings/matrix-sdk-crypto-ffi/src/dehydrated_devices.rs
+index 642202c..6543675 100644
+--- a/bindings/matrix-sdk-crypto-ffi/src/dehydrated_devices.rs
++++ b/bindings/matrix-sdk-crypto-ffi/src/dehydrated_devices.rs
+@@ -46,6 +46,10 @@ impl From<matrix_sdk_crypto::dehydrated_devices::DehydrationError> for Dehydrati
+             matrix_sdk_crypto::dehydrated_devices::DehydrationError::PickleKey(e) => {
+                 Self::PickleKey(e)
+             }
++            #[cfg(feature = "x-hybrid-olm")]
++            e @ matrix_sdk_crypto::dehydrated_devices::DehydrationError::HybridOlm => {
++                Self::Store(matrix_sdk_crypto::CryptoStoreError::backend(e))
++            }
+         }
+     }
+ }
+diff --git a/crates/matrix-sdk-crypto/src/dehydrated_devices.rs b/crates/matrix-sdk-crypto/src/dehydrated_devices.rs
+index 51ce302..e8470b0 100644
+--- a/crates/matrix-sdk-crypto/src/dehydrated_devices.rs
++++ b/crates/matrix-sdk-crypto/src/dehydrated_devices.rs
+@@ -91,6 +91,21 @@ pub enum DehydrationError {
+     /// The store ran into an error.
+     #[error(transparent)]
+     Store(#[from] CryptoStoreError),
++
++    /// Dehydrated devices are refused with the hybrid Olm set-up: it would
++    /// make prekeys that a dehydrated device cannot keep.
++    #[cfg(feature = "x-hybrid-olm")]
++    #[error("dehydrated devices are not supported with the x-hybrid-olm feature")]
++    HybridOlm,
++}
++
++/// With the hybrid Olm set-up, every way into dehydration is refused before
++/// anything is made.
++fn refuse_with_hybrid_olm() -> Result<(), DehydrationError> {
++    #[cfg(feature = "x-hybrid-olm")]
++    return Err(DehydrationError::HybridOlm);
++    #[cfg(not(feature = "x-hybrid-olm"))]
++    Ok(())
+ }
+ 
+ /// Struct collecting methods to create and rehydrate dehydrated devices.
+@@ -102,6 +117,7 @@ pub struct DehydratedDevices {
+ impl DehydratedDevices {
+     /// Create a new [`DehydratedDevice`] which can be uploaded to the server.
+     pub async fn create(&self) -> Result<DehydratedDevice, DehydrationError> {
++        refuse_with_hybrid_olm()?;
+         let user_id = self.inner.user_id();
+         let user_identity = self.inner.store().private_identity();
+ 
+@@ -146,6 +162,7 @@ impl DehydratedDevices {
+         device_id: &DeviceId,
+         device_data: Raw<DehydratedDeviceData>,
+     ) -> Result<RehydratedDevice, DehydrationError> {
++        refuse_with_hybrid_olm()?;
+         let rehydrated =
+             self.inner.rehydrate(pickle_key.inner.as_ref(), device_id, device_data).await?;
+ 
+@@ -370,6 +387,7 @@ impl DehydratedDevice {
+         initial_device_display_name: String,
+         pickle_key: &DehydratedDeviceKey,
+     ) -> Result<put_dehydrated_device::msc3814::Request, DehydrationError> {
++        refuse_with_hybrid_olm()?;
+         let mut transaction = self.store.transaction().await;
+ 
+         let account = transaction.account().await?;
+@@ -496,6 +514,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "dehydration is refused with the feature")]
+     async fn test_dehydrated_device_creation() {
+         let olm_machine = get_olm_machine().await;
+ 
+@@ -525,6 +544,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "dehydration is refused with the feature")]
+     async fn test_dehydrated_device_rehydration() {
+         let room_id = room_id!("!test:example.org");
+         let alice = get_olm_machine().await;
+@@ -603,6 +623,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "dehydration is refused with the feature")]
+     async fn test_dehydrated_device_pickle_key_cache() {
+         let alice = get_olm_machine().await;
+ 
+@@ -643,6 +664,7 @@ mod tests {
+ 
+     /// Test that we can rehydrate an older version of dehydrated device
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "dehydration is refused with the feature")]
+     async fn test_legacy_dehydrated_device_rehydration() {
+         let room_id = room_id!("!test:example.org");
+         let alice = get_olm_machine().await;
