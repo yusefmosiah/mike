@@ -599,12 +599,16 @@ session record, and the content of section 8. What it leaves to the
 client that integrates it, and why:
 
 - **Durability, the lock and the transaction (sections 9 and 13).** The
-  crate changes the account and the prekey store in memory, only after
-  the tag verified, and returns the plaintext with the session and its
-  record. Storing the seeds, the replay records and the fallback record
-  with the account, committing step 11's changes as one transaction
-  under a lock that excludes every other user of the store, and
-  releasing the plaintext only after that commit belong to the client's
+  crate's responder only reads the account and the prekey store. It
+  returns a pending exchange holding the session, its record, the
+  account and prekey store as they must be after step 11, and the
+  plaintext held back; the plaintext is released only by a commit step
+  that the caller calls after its own write succeeded, and a pending
+  exchange that is dropped spends nothing. The account and the prekey
+  store pickle together (seeds, replay records, publication and rotation
+  state), and loading checks that they agree. Writing those pickles,
+  the session and its record as one durable transaction, under a lock
+  that excludes every other user of the store, belongs to the client's
   crypto store.
 - **Which session opens a message (section 9), and section 1's
   condition on the device store.** The crate takes the device object the
@@ -615,15 +619,19 @@ client that integrates it, and why:
   keys, and the room algorithm in rooms. The crate itself makes no
   classical session and lists no classical algorithm.
 - **Section 11's timers.** Retirement after use, after 7 days, after 14
-  days of grace, and after a restore are functions to call
-  (`PrekeyStore::remove`, `retire_reusable_keys`), with no clock. The
-  limits that need no clock are enforced: at most two last-resort
-  prekeys and two fallback keys, and at most 10,000 replay-record
-  entries per prekey.
-- **The responder's `FB` record.** It is kept by the crate's prekey
-  store, so a fallback key must be made through the store; one made
-  behind its back reads as a one-time key, the flags disagree, and the
-  exchange fails closed.
+  days of grace, and after a restore, and the 50/25 supply, are
+  functions of a time the caller passes in; the crate reads no clock and
+  runs no timer. The limits that need no clock are enforced: at most two
+  last-resort prekeys and two fallback keys, and at most 10,000
+  replay-record entries per prekey. When the reusable pair is replaced
+  twice within 14 days, "at most two" wins and the oldest pair is erased
+  before its grace ends (README, "Rotation").
+- **The responder's `FB` record.** It is the Olm account's own: the
+  account keeps one-time keys and fallback keys apart, and the crate
+  reads `FB` from that split. The prekey store keeps no second list; it
+  notes the fallback key made with each last-resort prekey only to check
+  that the two still pair up, and refuses to load or rotate if they do
+  not.
 - **Erasure** uses the libraries' zeroing (vodozemac's keys and shared
   secrets, ml-kem's decapsulation key, `zeroize` for the crate's own
   buffers). HKDF's internal pseudorandom key and the stack copies the

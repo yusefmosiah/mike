@@ -12,8 +12,10 @@ users in terms of its security properties until that audit is done.
 
 It is a library and its checks only: Rust (native and WebAssembly), a Go
 second implementation of the key derivation used as a cross-check, and
-the vectors. Integrating it into a Matrix client's crypto store is the next
-step and is not here (see "What the crate does not do").
+the vectors. It gives a client's crypto store what it needs to persist the
+responder's state and commit an accepted first message in one transaction
+(see "The responder's state"); integrating it into a Matrix client is the
+next step and is not here (see "What the crate does not do").
 
 ## Names (revision 3)
 
@@ -42,13 +44,15 @@ signed prekey freshness time the same review raised is deferred.
 | Path | What |
 | --- | --- |
 | `SPEC.md` | The specification, revision 3, with the change note against 2.1 |
-| `src/lib.rs` | Names, errors, signed-object checks (6.1 to 6.8), `create_outbound` (6.9 to 6.12), `PrekeyStore`, `create_inbound` (9.2 to 9.11), `SessionRecord` |
+| `src/lib.rs` | Names, errors, signed-object checks (6.1 to 6.8), `create_outbound` (6.9 to 6.12), `create_inbound` and `PendingInbound` (9.2 to 9.11), `SessionRecord` |
+| `src/store.rs` | `PrekeyStore`, its pickle and the device pickle, the fallback keys read from the account, section 11's rotation and supply |
+| `src/pickle.rs` | Serde helpers: the version tag, seeds, the replay record, JSON written without reallocation |
 | `src/schedule.rs` | The key derivation (section 7) |
 | `src/kem.rs` | The `Kem` trait and the shipped implementation (RustCrypto `ml-kem` 0.3.7); swap it here |
 | `src/event.rs` | The to-device content of section 8 and the content checks of section 9 |
 | `src/web.rs` | The WebAssembly surface (wasm-bindgen) |
 | `src/kat.rs`, `src/vectors.rs`, `src/bin/vectors.rs` | Known-answer entry points and the vector tool (`kat` feature only) |
-| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
+| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending and commit), `persistence.rs` (pickles), `rotation.rs` (section 11), `end_to_end.rs` (the vectors through the handshake functions), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
 | `wasm-tests/` | Node tests against the WebAssembly builds |
 | `gocross/` | The Go implementation (standard library only, so no `go.sum`) |
 | `vectors/` | NIST ACVP, Wycheproof, and the handshake vectors |
@@ -56,7 +60,261 @@ signed prekey freshness time the same review raised is deferred.
 | `rust-toolchain.toml` | Pins Rust 1.99.1 with rustfmt, clippy and the wasm32 target |
 
 Dependencies are pinned: `vodozemac =0.12.0`, `ml-kem =0.3.7`,
-`wasm-bindgen =0.2.130`, the rest by the committed `Cargo.lock`.
+`wasm-bindgen =0.2.130`, the rest by the committed `Cargo.lock`. `serde`
+(derive) is a direct dependency for the pickles; it was already in the
+build through vodozemac.
+
+## API
+
+Everything is in the crate root. `K: Kem` defaults to the shipped ML-KEM;
+`now` is seconds since the Unix epoch, from the caller's clock (the crate
+reads none).
+
+```rust
+// Signed objects (section 6, steps 1 to 8): unchanged.
+VerifiedDevice::from_signed_json(json, expected_user, expected_device) -> Result<VerifiedDevice, Error>
+CurveOneTimeKey::from_signed_json(json, &VerifiedDevice) -> Result<CurveOneTimeKey, Error>
+KemPrekey::from_signed_json(json, key_id, &VerifiedDevice) -> Result<KemPrekey, Error>
+
+// The initiator: unchanged.
+fn create_outbound<K: Kem>(account: &Account, local_user: &str, local_device: &str,
+    device: &VerifiedDevice, one_time_key: &CurveOneTimeKey, kem: &KemPrekey<K>) -> Result<Outbound, Error>
+
+// The responder, in two phases.
+fn create_inbound<K: Kem>(account: &Account, local_user: &str, local_device: &str,
+    store: &PrekeyStore<K>, initiator: &VerifiedDevice, pre_key: &PreKeyMessage,
+    kem_key_id: &str, kem_ciphertext: &[u8]) -> Result<PendingInbound<K>, Error>
+impl PendingInbound<K> {
+    fn record(&self) -> &SessionRecord
+    fn changes(&self) -> &InboundChanges      // removed_one_time_key, erased_kem_prekey, replay_entry, reusable_keys_used
+    fn session_id(&self) -> String
+    fn session_pickle(&self) -> SessionPickle
+    fn account_pickle(&self) -> AccountPickle  // the account after step 9.11
+    fn prekey_store_pickle(&self) -> PrekeyStorePickle
+    fn device_pickle(&self) -> DevicePickle    // both, as one value
+    fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<Inbound, Error>  // Inbound { session, record, plaintext }
+}
+
+// The prekey store.
+impl PrekeyStore<K> {
+    fn generate_one_time_prekey(&mut self, now: u64) -> Result<(String, Vec<u8>), Error>
+    fn rotate_reusable_keys(&mut self, account: &mut Account, now: u64) -> Result<ReusableKeys, Error>
+    fn erase_expired_reusable_keys(&mut self, account: &mut Account, now: u64) -> Result<bool, Error>
+    fn retire_after_restore(&mut self, account: &mut Account, now: u64) -> Result<ReusableKeys, Error>
+    fn rotation_due(&self, now: u64) -> Option<RotationReason>  // Missing | ReplayRecordFull | Used | Expired
+    fn next_deadline(&self) -> Option<u64>
+    fn mark_reusable_keys_used(&mut self)
+    fn one_time_prekeys_to_generate(&self, reported_on_home: u64) -> usize
+    fn signed_prekey(&self, account: &Account, user_id: &str, device_id: &str, key_id: &str) -> Result<Value, Error>
+    fn unpublished_signed_prekeys(&self, account: &Account, user_id: &str, device_id: &str) -> Result<Value, Error>
+    fn mark_published(&mut self)
+    fn unpublished_ids(&self) -> Vec<String>
+    fn last_resort_ids(&self) -> Vec<String>
+    fn current_last_resort_id(&self) -> Option<&str>
+    fn remove_one_time_prekey(&mut self, key_id: &str) -> bool
+    fn len(&self) -> usize; fn is_empty(&self) -> bool; fn replay_record_len(&self, key_id: &str) -> usize
+    fn check_consistency(&self, account: &Account) -> Result<(), Error>
+    fn pickle(&self) -> PrekeyStorePickle
+    fn from_pickle(pickle: PrekeyStorePickle, account: &Account) -> Result<Self, Error>
+}
+fn pickle_device<K: Kem>(account: &Account, store: &PrekeyStore<K>) -> DevicePickle
+fn unpickle_device<K: Kem>(pickle: DevicePickle) -> Result<(Account, PrekeyStore<K>), Error>
+PrekeyStorePickle::{to_json(&self) -> Result<Zeroizing<String>, Error>, from_json(&str) -> Result<Self, Error>}
+DevicePickle::{to_json, from_json}         // the same
+fn fallback_keys(account: &Account) -> FallbackKeys   // { current, previous }, read from the account
+fn is_fallback_key(account: &Account, key: &Curve25519PublicKey) -> bool
+fn supply_shortfall(reported_on_home: u64, unpublished: usize) -> usize
+
+// The session record.
+SessionRecord::to_json(&self) -> Value; SessionRecord::from_json(&Value) -> Result<SessionRecord, Error>
+impl Serialize, Deserialize for SessionRecord   // the same form
+```
+
+Removed: `PrekeyStore::generate(last_resort)`, `generate_fallback_key`,
+`forget_fallback_key`, `fallback_keys`, `is_fallback_key` (methods),
+`remove`, `retire_reusable_keys`. New errors: `UnknownPickleVersion(u32)`,
+`Inconsistent(&str)`, `Stale`.
+
+The WebAssembly surface (`src/web.rs`) follows: `PqAccount.create_inbound`
+returns a `PqPendingInbound` (`session_id`, `record`, nothing else) and
+changes nothing; `PqAccount.commit_inbound(pending)` returns the `PqSession`,
+whose `first_plaintext` is readable only then. `rotate_reusable_keys(now)`
+and `retire_after_restore(now)` return both signed reusable objects as one
+map; `generate_kem_prekey(now)` makes one-time prekeys only. The surface
+keeps the device in memory and exposes no pickle (a plaintext secret
+pickle in JavaScript is the client's decision, with its store's
+encryption).
+
+## The responder's state
+
+### Pickles
+
+`PrekeyStorePickle` is a plain serde value, like vodozemac's
+`AccountPickle`: the client stores it under its own at-rest encryption, in
+the same place and transaction as the account, never in a backup that
+leaves the device (section 13). The crate adds no cipher of its own. JSON
+form, version 1:
+
+```text
+{ "version": 1,
+  "made": <u64: the last creation counter>,
+  "prekeys": [                        // ordered by "made"
+    { "key_id": "<kid>",
+      "seed": [64 numbers],           // d || z
+      "made": <u64>, "created_at": <u64 now>, "published": <bool>,
+      "last_resort": null | {
+          "fallback_key": "<base64>",   // the Curve25519 fallback key made with it (a check value)
+          "used": <bool>, "retired_at": null | <u64 now>,
+          "replay": "<base64 of the sorted 32-byte entries>" } } ] }
+```
+
+`DevicePickle` is `{"version": 1, "account": <vodozemac AccountPickle>,
+"prekeys": <PrekeyStorePickle>}`, for a caller that wants one value.
+
+- **Versions.** The `version` member is read by its own type, which
+  accepts only the version this build writes: any other number is an
+  error, through `from_json` (`Error::UnknownPickleVersion(n)`, checked
+  before the rest is parsed) and through serde directly. There is no
+  default and no missing-version reading.
+- **Strict.** Unknown members, a seed of other than 64 bytes, a repeated
+  key id or counter, two current (or two previous) last-resort prekeys, a
+  previous pair without a current one, a replay record out of order or
+  longer than 10,000 entries: `Error::Malformed`.
+- **Checked against the account.** `PrekeyStore::from_pickle` and
+  `unpickle_device` refuse a store whose current and previous last-resort
+  prekeys were not made with the account's current and previous fallback
+  keys (`Error::Inconsistent`).
+- **Secrets.** Seeds are held in `Box<Zeroizing<[u8; 64]>>` in the store
+  and in the pickle, so they are erased on drop and a growing map moves a
+  pointer, never the seed (`a_seed_lives_at_one_heap_address_while_the_map_grows`);
+  they are read from serde straight into that box. `to_json` measures the
+  JSON first and writes it into a buffer of exactly that size, erased on
+  drop, so no reallocation leaves a copy. `Debug` on the store and both
+  pickles shows counts only. What a caller's serializer or database does
+  with the bytes is the caller's.
+- **The session record** is stored as `SessionRecord::to_json` writes it
+  (the same through serde): exactly its nine members. Its `algorithm`
+  member is its version; reading a record of another algorithm is
+  `Error::WrongAlgorithm`, and an unknown member is refused.
+
+### Two-phase accept
+
+`create_inbound` takes the account and the store by shared reference, so
+it cannot change them. It runs steps 9.2 to 9.10 in the same order as
+before (every check before the tag; nothing built for step 11 until the tag
+verified), then builds step 11 on copies:
+
+- **The account.** vodozemac 0.12.0's `Account` has no `Clone` and its
+  `create_inbound_session` changes the account in place (the crate never
+  calls it). The crate makes a working copy with
+  `Account::from_pickle(account.pickle())` and removes the one-time key
+  from the copy. The copy is the account after step 11.
+- **The store.** A copy of the store (seeds copied heap to heap), with the
+  seed erased or the replay entry added, and the pair marked used.
+- **The base.** A SHA-256 of the serialized account and store, streamed
+  into the hash (no buffer of the serialization is kept).
+
+The caller writes `device_pickle()` (or the two pickles), `session_pickle()`
+and `record()` in one transaction, then calls `commit`, which checks the
+base digest against the account and store it is given, swaps the copies
+in, and only then returns the plaintext. If the write fails, the caller
+drops the pending value: its account and store were never touched. If
+anything changed the account or store in between (a second pending
+exchange of the same message committed first, a key generated, another
+device's state), `commit` refuses with `Error::Stale` and changes nothing.
+A crash after the write and before `commit` comes back from storage as
+committed; a crash before the write comes back with nothing spent (both in
+`tests/two_phase.rs`).
+
+What it costs, per first message accepted: one account pickle round trip
+for the working copy, one more for `FB`'s "current fallback key" question
+plus two throwaway fallback keys generated on that copy, a full copy of
+the store (up to 2 x 10,000 replay entries of 32 bytes), and the digest
+twice (once in `create_inbound`, once in `commit`), each serializing the
+account and the store. Measured cost is not budgeted; first messages are
+rare compared with normal messages, which do not pass through here.
+
+The digest is a guard for callers that hold no lock, not a lock: two
+processes with separate memory each pass it against their own copy.
+Exclusion across processes and the compare-and-swap on the stored state
+remain the client store's (S3 sizing, Q2(d)).
+
+### Fallback keys: one source of truth
+
+The account is the only record of which Curve25519 keys are fallback keys.
+vodozemac keeps one-time keys and fallback keys in separate stores and its
+public API lets the crate read the split without its pickle's internals:
+
+- **`FB` at step 9.6:** `remove_one_time_key` on the working copy returns
+  the key only if it is a one-time key; a key the account holds
+  (`find_one_time_key`) that does not come out is a fallback key. The
+  same removal is step 11's deletion.
+- **Current and previous:** `generate_fallback_key` returns the public half
+  of the key it pushes out of the previous slot, so generating twice on a
+  throwaway copy names the previous key and then the current one
+  (`fallback_keys`). Nothing on the real account changes.
+
+The store keeps no list of fallback keys. Beside each last-resort prekey
+it notes the fallback key made with it, as a check value only;
+`check_consistency` (run by `from_pickle`, `unpickle_device`, and before
+each rotation and erasure) compares those notes with what the account
+says and refuses on any difference. A fallback key made on the account
+directly is still read correctly as a fallback key (the exchange succeeds
+with `FB` = 1, where before it failed closed), and the store then refuses
+to rotate until `retire_after_restore` brings the two back into line.
+
+### Rotation (section 11)
+
+Pure functions of `now`; the client's timer calls them, at the latest at
+`next_deadline()`.
+
+| Rule (section 11) | Implemented as |
+| --- | --- |
+| Replace the last-resort prekey and the fallback key together | `rotate_reusable_keys` makes both in one call; there is no way to make either alone |
+| Within one hour of next being online after either was used | an accepted exchange under the current pair, or `mark_reusable_keys_used` (the home reports the kind claimed), sets `used`; `rotation_due` then answers `Used` at once. `ROTATE_AFTER_USE_SECS` = 3,600 is the deadline the caller's tick must meet |
+| Otherwise every 7 days | `rotation_due(now)` is `Expired` from `created_at` + 604,800 s; a clock earlier than `created_at` counts as not expired |
+| Keep the previous pair 14 days, then erase seed, fallback secret and replay record | rotating marks the old pair `retired_at = now`; `erase_expired_reusable_keys(now)` erases it from `retired_at` + 1,209,600 s, on both the store and the account |
+| At most two of each | a rotation while a previous pair is held erases that previous pair at once (see below) |
+| A full replay record accepts nothing more and is replaced at once | refused at 9.5 (`ReplayRecordFull`); `rotation_due` answers `ReplayRecordFull` |
+| After a restore, retire both reusable keys and their records at once, no grace, publish new ones | `retire_after_restore(now)`: erases every last-resort prekey with its record, both fallback keys on the account, and makes a new pair; it does not require consistency first |
+| Keep 50 of each one-time kind, top up below 25 | `supply_shortfall(reported, unpublished)`: 0 if the home reports 25 or more, else 50 − reported − unpublished (not below 0); `one_time_prekeys_to_generate` applies it to the ML-KEM prekeys |
+
+**Two rotations within 14 days.** Section 11 asks for both "keep the
+previous pair for 14 days" and "at most two of each"; a third pair within
+14 days cannot satisfy both. vodozemac holds two fallback slots and drops
+the previous key when a new one is generated, so the crate keeps "at most
+two": the oldest pair is erased at once and a first message still in
+flight to it is refused (`UnknownKemPrekey`; the sender starts again with
+new keys). Tested in `a_second_rotation_within_the_grace_period_erases_the_oldest_pair_at_once`.
+Deferring the rotation until the grace ends would instead keep a used
+reusable pair in service longer, which section 11 also forbids.
+
+**Where the specification is silent or ambiguous** (nothing invented;
+the choice made is the simplest reading, and listed for the owner):
+
+1. "Used" is not defined: an exchange accepted locally, or the home
+   reporting the key claimed (Matrix's unused-fallback-key types). Both
+   are supported (`used` is set by either); the client decides when to
+   call `mark_reusable_keys_used`.
+2. "Within one hour of next being online": the crate cannot know when the
+   device came online; it reports `Used` at once and leaves the hour to
+   the caller's tick.
+3. The 50/25 supply: whether a shortfall of one kind tops up both, and
+   whether keys made but not yet uploaded count, are not said. The crate
+   tops up each kind by its own count and subtracts unpublished keys.
+4. Unused one-time prekeys that the home handed out but no one used (the
+   section itself notes stock clients claim Curve25519 keys and never use
+   them) are never erased by any rule, so their seeds accumulate. vodozemac
+   caps its own one-time keys; the specification gives no cap or age for
+   ML-KEM ones. Not implemented; `remove_one_time_prekey` exists for a
+   client policy.
+5. After a restore, only the reusable keys are retired. One-time keys
+   restored from an older copy may already have been used, so a first
+   message under them could be replayed to the restored device; the
+   specification does not ask for them to be retired.
+6. Whether `retired_at` grace runs from the rotation or from publication
+   of the new pair is not said; the crate uses the rotation's `now`.
+
 
 ## Builds
 
@@ -116,10 +374,11 @@ homeservers and was not deterministic, so it was not carried over.
 | NIST ACVP decapsulation, modified ciphertexts included (10) | 10 | 10 | not run: needs an expanded key |
 | NIST ACVP encapsulation key check (10) | 10 | 10 | 10 |
 | NIST ACVP decapsulation key check (10) | 10 | 10 | not run: needs an expanded key |
-| Wycheproof ML-KEM-768, four files (575) | 397 valid matched, 178 invalid refused | the same | 566: 394 valid, 172 invalid; the 9 expanded-key vectors not run |
+| Wycheproof ML-KEM-768, four files (575) | 397 valid matched, 178 invalid refused; per file `mlkem_768_test` 161/40, `keygen_seed` 100/0, `encaps` 133/132, `semi_expanded_decaps` 3/6, each asserted | the same, per file | 566: 394 valid, 172 invalid; the 9 expanded-key vectors not run |
 | Handshake, positive, made by Rust (8) | 8 | 8 | 8 |
 | Handshake, positive, made by Go (8) | 8 | 8 | 8 |
 | Handshake, negative (22) | 22 | 22 | 22 |
+| Handshake, positive, through `create_outbound`/`create_inbound`'s code (16: both files) | 16 | not run | not run |
 
 Go accepts only the 64-byte seed, which is also all the handshake stores.
 
@@ -130,6 +389,28 @@ Go accepts only the 64-byte seed, which is also all the handshake stores.
 `go.json` was made once by `pqolmcross hs-gen 8` from random inputs and is
 committed. Both cover all four combinations of `LR` and `FB`. Vector 1 of
 `rust.json` is the one printed in SPEC.md section 14 (a test checks it).
+
+**Through the handshake functions.** `tests/end_to_end.rs` runs all 16
+positive vectors through the code behind `create_outbound` and
+`create_inbound` (`vectors::end_to_end`, `kat` feature only, not in either
+WebAssembly build's exports). vodozemac's API gives no way to choose an
+account's keys or a handshake's randomness, so the vector's identity keys,
+one-time key (as a one-time or a fallback key, by `FB`) are put into
+accounts through vodozemac's own pickle format, the prekey seed into the
+store under the vector's `kid`, and the base key, `m` and a fixed ratchet
+seed through a randomness seam that the shipped path fills from the
+system. One more substitution is unavoidable: the vectors' Ed25519 keys
+are arbitrary 32-byte values with no secret (12 of the 16 in
+`rust.json` are not even valid Ed25519 points), so no account or signed device object
+can carry them; they are passed in where the account's and the verified
+device's keys enter the derivation. Everything else is the shipped code,
+and `LR` and `FB` are what the responder read from its own store and
+account. The test builds reference Olm sessions from the published
+`root_key` and `chain_key` with vodozemac directly and requires the
+handshake's sessions to be identical to them, pickle for pickle, after the
+first message, and checks `EK_A`, `IK_A`, `OTK_B` and `SHA256(CT)` against
+the published bytes. All 16 match, covering all four `LR`/`FB`
+combinations; a one-bit change to a published root key is noticed.
 
 The vectors' raw secrets and derived keys look like credentials to the
 repository's secret scan; each value is allowlisted exactly in
@@ -187,9 +468,9 @@ Each asserts the specific error.
 | Encapsulation key of the wrong length or failing the modulus check | 6.8 | `s6_8_encapsulation_key_of_the_wrong_length_is_refused`, `s6_8_encapsulation_key_failing_the_modulus_check_is_refused` (`InvalidKemKey`); wasm "6.8"; vectors "kem public key fails the modulus check", "... one byte short", "... one byte long"; the NIST encapsulation-key-check and Wycheproof encaps vectors through the `Kem` trait |
 | An all-zero X25519 result | 6.9, 9.7 | `s6_9_a_low_order_one_time_key_is_refused_before_anything_is_sent`, `s6_9_a_low_order_identity_key_is_refused_before_anything_is_sent`, `s9_7_a_low_order_base_key_is_refused_and_nothing_is_spent`, `s9_7_a_low_order_initiator_identity_key_is_refused_and_nothing_is_spent` (`NonContributory`); wasm "6.9"; five vectors (`refused:x25519_all_zero`) |
 | Pre-key message's identity key is not the device's | 9.2 | `s9_2_identity_key_not_the_devices_is_refused_and_nothing_is_spent` (`IdentityMismatch`); wasm "9.2, 9.3, 9.4, 9.10" and "section 9" (a `sender_key` not the device's) |
-| `CT` of the wrong length; unknown `kid`; unknown one-time key | 9.3, 9.4, 9.6 | `s9_3_ciphertext_of_the_wrong_length_is_refused_and_nothing_is_spent` (`BadKemCiphertextLength`), `s9_4_unknown_prekey_id_is_refused_and_nothing_is_spent` (`UnknownKemPrekey`), `s9_6_unknown_one_time_key_is_refused_and_nothing_is_spent`, `s9_6_a_forgotten_fallback_key_is_unknown` (`UnknownOneTimeKey`); wasm; three vectors (`refused:ciphertext_length`) |
-| `CT`, `kid`, or any bound value altered; a wrong party on either side | 9.10 | `s9_10_altered_ciphertext_fails_the_tag`, `s9_10_a_ciphertext_altered_and_a_bound_value_altered_fail_alike`, `s9_10_the_ciphertext_of_another_exchange_fails_the_tag`, `s9_10_another_held_prekey_id_fails_the_tag`, `s9_10_initiator_under_another_user_or_device_fails_the_tag`, `s9_10_initiator_with_another_signing_key_fails_the_tag`, `s9_10_responder_under_another_name_fails_the_tag`, `s9_10_last_resort_flag_disagreement_fails_the_tag`, `s9_10_last_resort_flag_claimed_for_a_one_time_prekey_fails_the_tag`, `s9_10_fallback_flag_hidden_from_the_initiator_fails_the_tag`, `s9_10_fallback_flag_claimed_for_a_one_time_key_fails_the_tag`, `s9_10_fallback_key_generated_behind_the_stores_back_fails_closed`, `s9_10_altered_inner_message_fails_the_tag` (`FirstMessage`, each checking nothing was spent and the true message still opens); wasm (altered `CT`); 11 vectors (`keys_differ`); and in `tests/handshake.rs`, `every_bound_value_changes_the_keys` |
-| A repeat of an accepted first message | 9.4, 9.5, 9.6 | `replay_with_one_time_keys_of_both_kinds_is_refused_at_9_4`, `replay_with_a_one_time_prekey_and_the_fallback_key_is_refused_at_9_4` (`UnknownKemPrekey`), `replay_with_the_last_resort_prekey_and_a_one_time_key_is_refused_at_9_5_and_9_6`, `replay_with_both_reusable_keys_is_refused_at_9_5_by_the_record` (`Replay`); wasm "replays" |
+| `CT` of the wrong length; unknown `kid`; unknown one-time key | 9.3, 9.4, 9.6 | `s9_3_ciphertext_of_the_wrong_length_is_refused_and_nothing_is_spent` (`BadKemCiphertextLength`), `s9_4_unknown_prekey_id_is_refused_and_nothing_is_spent` (`UnknownKemPrekey`), `s9_6_unknown_one_time_key_is_refused_and_nothing_is_spent`, `s9_6_a_forgotten_fallback_key_is_unknown` (`UnknownOneTimeKey`, with a nothing-spent snapshot); wasm; three vectors (`refused:ciphertext_length`). `FB` read from the account: `s9_6_fb_is_read_from_the_account_even_for_a_fallback_key_made_behind_the_stores_back` |
+| `CT`, `kid`, or any bound value altered; a wrong party on either side | 9.10 | `s9_10_altered_ciphertext_fails_the_tag`, `s9_10_a_ciphertext_altered_and_a_bound_value_altered_fail_alike`, `s9_10_the_ciphertext_of_another_exchange_fails_the_tag`, `s9_10_another_held_prekey_id_fails_the_tag`, `s9_10_initiator_under_another_user_or_device_fails_the_tag`, `s9_10_initiator_with_another_signing_key_fails_the_tag`, `s9_10_responder_under_another_name_fails_the_tag`, `s9_10_last_resort_flag_disagreement_fails_the_tag`, `s9_10_last_resort_flag_claimed_for_a_one_time_prekey_fails_the_tag`, `s9_10_fallback_flag_hidden_from_the_initiator_fails_the_tag`, `s9_10_fallback_flag_claimed_for_a_one_time_key_fails_the_tag`, `s9_10_altered_inner_message_fails_the_tag` (`FirstMessage`, each checking nothing was spent, counts and the whole persisted state, and the true message still opens); wasm (altered `CT`); 11 vectors (`keys_differ`); and in `tests/handshake.rs`, `every_bound_value_changes_the_keys` |
+| A repeat of an accepted first message | 9.4, 9.5, 9.6 | `replay_with_one_time_keys_of_both_kinds_is_refused_at_9_4`, `replay_with_a_one_time_prekey_and_the_fallback_key_is_refused_at_9_4` (`UnknownKemPrekey`), `replay_with_the_last_resort_prekey_and_a_one_time_key_is_refused_at_9_5_and_9_6`, `replay_with_both_reusable_keys_is_refused_at_9_5_by_the_record` (`Replay`); wasm "replays". Two accepts of one message before either commits: `two_pending_exchanges_from_one_state_cannot_both_commit` (`Stale`); wasm "two phases". After a restore from the committed state: `a_crash_between_the_write_and_the_commit_comes_back_as_committed`, `a_store_mid_life_round_trips_exactly` |
 | ML-KEM failure surfaces only at 9.10; no branch on it before | 10, note | `s9_10_a_ciphertext_altered_and_a_bound_value_altered_fail_alike` (an altered `CT` and a wrong name give the same `FirstMessage`); the code never inspects the shared secret. The NIST decapsulation vectors and Wycheproof's `mlkem_768_test.json` check implicit rejection in the KEM |
 | A responder MUST NOT tell the sender which step failed | 10, note | **Not enforceable here: the client integration's (station S3).** The crate returns a detailed `Error` for local use and sends nothing; S3 must not put it on the wire |
 | Refusing never falls back to another algorithm | 10, note | `s6_2_*`, `s12_*` below, wasm "6.2" and `surface.test.mjs` |
@@ -205,22 +486,25 @@ Each asserts the specific error.
 | The handshake starts only from whole, verified objects of one device | 6 | `objects_verified_against_different_devices_are_refused` (`ObjectsFromDifferentDevices`); no constructor takes bare keys |
 | `LP` fields shorter than 65,536 bytes | 2 | `a_field_too_long_for_lp_is_refused` (`FieldTooLong`) |
 | A full replay record (10,000) accepts no further exchange | 11 | `src/lib.rs` `a_full_replay_record_accepts_no_further_exchange` (`ReplayRecordFull`) |
-| At most two last-resort prekeys and two fallback keys; a record dies with its seed | 11 | `src/lib.rs` `at_most_two_last_resort_prekeys_and_the_oldest_goes_with_its_record`, `the_store_tracks_current_and_previous_fallback_keys_like_the_account` |
-| No secret in `Debug` output | 13 | `src/lib.rs` `debug_output_carries_no_secret` |
+| At most two last-resort prekeys and two fallback keys; a record dies with its seed | 11 | `src/lib.rs` `at_most_two_last_resort_prekeys_and_the_oldest_goes_with_its_record`, `fallback_keys_are_read_from_the_account_itself`; `tests/rotation.rs` |
+| Retirement after use, 7 days, 14-day grace, after a restore; the 50/25 supply | 11 | `tests/rotation.rs` (each rule at its boundary second) |
+| Nothing spent until committed; the plaintext only after the commit; a failed write spends nothing | 9 | `tests/two_phase.rs`; wasm "two phases"; `surface.test.mjs` (`PqPendingInbound` has no plaintext accessor) |
+| Seeds, replay records and the fallback pairing persisted; unknown versions and malformed or mismatched pickles refused | 11, 13 | `tests/persistence.rs` |
+| No secret in `Debug` output | 13 | `src/lib.rs` `debug_output_carries_no_secret` (store and both pickles), `a_seed_lives_at_one_heap_address_while_the_map_grows` |
 | Olm message version 4 (full tag) | 2 | `tests/handshake.rs` `round_trip_ratchet_and_records` |
-| Labels free of product names | — | `tests/labels.rs` |
+| Labels free of product names | — | `tests/labels.rs` (wire names, every string literal and string constant in `src/`, and the member names of the stored pickles and record) |
 
 ## What the crate does not do (station S3)
 
 These are the client crypto layer's, and the crate cannot enforce them:
 
-- **Section 9's lock and one durable transaction** for steps 4 to 11, and
-  releasing the plaintext only after that commit. The crate changes the
-  account and store in memory, only after the tag verified, and returns the
-  plaintext (as `Zeroizing`) for the caller to hold until it has committed.
-- **Persisting** the prekey seeds, replay records and the fallback-key
-  record with the account, under the account's at-rest encryption, never in
-  a backup. `PrekeyStore` has no serialisation yet.
+- **Section 9's lock and the durable transaction itself.** The crate gives
+  the pending state as pickles and releases the plaintext only on
+  `commit`; writing the account pickle, the prekey store pickle, the
+  session pickle and its record in one transaction, the lock across
+  processes and tabs, and a compare-and-swap of the stored state (so a
+  second process's stale copy cannot overwrite it) are the client store's.
+- **Encrypting the pickles at rest** and keeping them out of backups.
 - **Section 9.1**: finding the device by `sender_key`, refusing duplicates,
   holding a message for 60 seconds.
 - **Section 1**: trusting a device object (cross-signing, verification,
@@ -228,9 +512,11 @@ These are the client crypto layer's, and the crate cannot enforce them:
 - **Choosing the session** that may open a message (section 9), storing
   the `SessionRecord` with every session, and never using a session
   without one.
-- **Section 11's timers** (retire after use, 7 days, 14-day grace, after a
-  restore) and the 50/25 supply. The functions exist; nothing calls them on
-  a clock.
+- **Section 11's clock.** The rules are functions of `now`; the client
+  calls them from a timer (at `next_deadline()` and on every sync that
+  reports counts), signs and uploads what they make, marks it published,
+  detects a restore, and calls `mark_reusable_keys_used` when the home
+  reports a reusable key claimed.
 - **Section 12 in the client**: refusing classical Olm, key backup,
   dehydrated devices, and room keys outside rooms with the room algorithm.
 - Not telling a sender which step failed (section 10).
@@ -238,17 +524,21 @@ These are the client crypto layer's, and the crate cannot enforce them:
 ## Hygiene
 
 - No `unsafe` (`unsafe_code = "forbid"`).
-- Secrets are erased on drop: prekey seeds, encapsulation randomness, the
-  ratchet seed, the shared secret, the HKDF input and output, root and chain
-  keys (`zeroize`); X25519 results and keys are erased by vodozemac, the
-  decapsulation key by ml-kem. HKDF's internal key and stack copies inside
-  the libraries were not inspected.
+- Secrets are erased on drop: prekey seeds (in the store and its pickles,
+  each at one heap address), encapsulation randomness, the ratchet seed,
+  the shared secret, the HKDF input and output, root and chain keys, the
+  held-back plaintext (`zeroize`); X25519 results and keys, including the
+  working copies of the account, are erased by vodozemac, the
+  decapsulation key by ml-kem. HKDF's internal key, stack copies inside the
+  libraries, and serde_json's small formatting buffers were not inspected.
 - No panic on attacker-controlled input: parsing returns `Error`; the one
   `unreachable!` is HKDF asked for 64 bytes, which cannot fail.
-- `Debug` on `PrekeyStore`, `KemPrekey`, `Outbound` and `Inbound` shows
-  public values only.
+- `Debug` on `PrekeyStore`, `PrekeyStorePickle`, `DevicePickle`,
+  `KemPrekey`, `Outbound`, `PendingInbound` and `Inbound` shows public
+  values only.
 - Constant-time comparison: the tag is checked by vodozemac; the replay
   record compares SHA-256 values of public data. The specification asks for
   no other comparison of secrets.
-- The responder takes `LR` and `FB` from its own records, never from the
-  message, and recomputes the encapsulation key from the seed.
+- The responder takes `LR` from its own prekey store and `FB` from its
+  own account, never from the message, and recomputes the encapsulation
+  key from the seed.
