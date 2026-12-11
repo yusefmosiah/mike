@@ -32,19 +32,26 @@ test('NIST ACVP ML-KEM-768 encapsulation, decapsulation and key checks', () => {
 });
 
 test('Wycheproof ML-KEM-768 (four files)', () => {
-  const n = { valid: 0, refused: 0 };
-  const check = (t, got, want) => {
-    if (t.result === 'valid') { assert.equal(got, want, `tcId ${t.tcId}`); n.valid++; }
-    else { assert.equal(got, '', `tcId ${t.tcId} must be refused`); n.refused++; }
+  // Valid matched and invalid refused, per file, against each file's own labels.
+  const n = {};
+  const check = (file, t, got, want) => {
+    const c = (n[file] ??= { valid: 0, refused: 0 });
+    if (t.result === 'valid') { assert.equal(got, want, `${file} tcId ${t.tcId}`); c.valid++; }
+    else { assert.equal(got, '', `${file} tcId ${t.tcId} must be refused`); c.refused++; }
   };
   for (const g of json('vectors/wycheproof/mlkem_768_test.json').testGroups) for (const t of g.tests) {
     if (t.result === 'valid') assert.equal(W.kat_kem_keygen(t.seed).split(':')[0], t.ek, `tcId ${t.tcId}`);
-    check(t, W.kat_kem_decaps_seed(t.seed, t.c), t.K);
+    check('mlkem_768_test', t, W.kat_kem_decaps_seed(t.seed, t.c), t.K);
   }
-  for (const g of json('vectors/wycheproof/mlkem_768_keygen_seed_test.json').testGroups) for (const t of g.tests) check(t, W.kat_kem_keygen(t.seed), t.ek + ':' + t.dk);
-  for (const g of json('vectors/wycheproof/mlkem_768_encaps_test.json').testGroups) for (const t of g.tests) check(t, W.kat_kem_encaps(t.ek, t.m), t.c + ':' + t.K);
-  for (const g of json('vectors/wycheproof/mlkem_768_semi_expanded_decaps_test.json').testGroups) for (const t of g.tests) check(t, W.kat_kem_decaps_expanded(t.dk, t.c), t.K);
-  assert.deepEqual(n, { valid: 397, refused: 178 });
+  for (const g of json('vectors/wycheproof/mlkem_768_keygen_seed_test.json').testGroups) for (const t of g.tests) check('mlkem_768_keygen_seed_test', t, W.kat_kem_keygen(t.seed), t.ek + ':' + t.dk);
+  for (const g of json('vectors/wycheproof/mlkem_768_encaps_test.json').testGroups) for (const t of g.tests) check('mlkem_768_encaps_test', t, W.kat_kem_encaps(t.ek, t.m), t.c + ':' + t.K);
+  for (const g of json('vectors/wycheproof/mlkem_768_semi_expanded_decaps_test.json').testGroups) for (const t of g.tests) check('mlkem_768_semi_expanded_decaps_test', t, W.kat_kem_decaps_expanded(t.dk, t.c), t.K);
+  assert.deepEqual(n, {
+    mlkem_768_test: { valid: 161, refused: 40 },
+    mlkem_768_keygen_seed_test: { valid: 100, refused: 0 },
+    mlkem_768_encaps_test: { valid: 133, refused: 132 },
+    mlkem_768_semi_expanded_decaps_test: { valid: 3, refused: 6 },
+  });
 });
 
 for (const file of ['rust.json', 'go.json']) {

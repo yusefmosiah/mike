@@ -110,6 +110,9 @@ fn nist_acvp_encap_decap_and_key_checks() {
 
 #[test]
 fn wycheproof_768() {
+    // (valid matched, invalid refused) per file, against each file's own
+    // `result` labels: a vector silently skipped or miscounted changes one.
+    let mut counts = Vec::new();
     let (mut valid, mut invalid) = (0, 0);
     // Seed in, ciphertext in, K out (implicit rejection included).
     for g in load("wycheproof/mlkem_768_test.json")["testGroups"]
@@ -135,17 +138,22 @@ fn wycheproof_768() {
             }
         }
     }
+    counts.push(("mlkem_768_test", valid, invalid));
+    (valid, invalid) = (0, 0);
     // Key generation from a seed.
     for g in load("wycheproof/mlkem_768_keygen_seed_test.json")["testGroups"]
         .as_array()
         .unwrap()
     {
         for t in g["tests"].as_array().unwrap() {
+            assert_eq!(t["result"], "valid", "tcId {}", t["tcId"]);
             let (ek, dk) = kem_keygen(&h(t, "seed").try_into().unwrap());
             assert_eq!((ek, dk), (h(t, "ek"), h(t, "dk")), "tcId {}", t["tcId"]);
             valid += 1;
         }
     }
+    counts.push(("mlkem_768_keygen_seed_test", valid, invalid));
+    (valid, invalid) = (0, 0);
     // Encapsulation with a given m; invalid keys must be refused.
     for g in load("wycheproof/mlkem_768_encaps_test.json")["testGroups"]
         .as_array()
@@ -168,6 +176,8 @@ fn wycheproof_768() {
             }
         }
     }
+    counts.push(("mlkem_768_encaps_test", valid, invalid));
+    (valid, invalid) = (0, 0);
     // Expanded decapsulation keys with validation (not a format the handshake stores).
     for g in load("wycheproof/mlkem_768_semi_expanded_decaps_test.json")["testGroups"]
         .as_array()
@@ -184,8 +194,19 @@ fn wycheproof_768() {
             }
         }
     }
-    println!(
-        "wycheproof ML-KEM-768: {valid} valid vectors matched, {invalid} invalid vectors refused"
+    counts.push(("mlkem_768_semi_expanded_decaps_test", valid, invalid));
+    println!("wycheproof ML-KEM-768 (valid matched, invalid refused): {counts:?}");
+    assert_eq!(
+        counts,
+        vec![
+            ("mlkem_768_test", 161, 40),
+            ("mlkem_768_keygen_seed_test", 100, 0),
+            ("mlkem_768_encaps_test", 133, 132),
+            ("mlkem_768_semi_expanded_decaps_test", 3, 6),
+        ]
     );
-    assert_eq!(valid + invalid, 201 + 100 + 265 + 9);
+    let (v, i): (usize, usize) = counts
+        .iter()
+        .fold((0, 0), |(v, i), (_, a, b)| (v + a, i + b));
+    assert_eq!((v, i), (397, 178));
 }
