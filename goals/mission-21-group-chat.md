@@ -322,12 +322,12 @@ decisions_for_the_owner:
     question: "How does a signed-in person's browser get a session on the install's homeserver without a second password?"
     why: "Decides what the backend holds and what a leak of it allows (S4b design, docs/reports/mission-21-s4b-identity-bridge-design-2026-12-11.md). The backend can always add a device for a person; that device is not cross-signed, so it gets no room keys."
     options: "Short-lived signed login token (JWT) minted by the backend, homeserver holds only the public key; Matrix Authentication Service with this app as the sign-in provider"
-    default: "Short-lived JWT login on Synapse with passwords in re-authentication-only mode, so a leaked signing key can add devices but cannot replace a person's identity. Tuwunel accepts a JWT for identity replacement, so any home we run is Synapse."
+    default: "Short-lived JWT login on Synapse with passwords in re-authentication-only mode, so a leaked signing key can add devices but cannot replace a person's identity. Tuwunel accepts a JWT for identity replacement, so any home we run is Synapse. Proved on the local harness (infra/matrix-local). The proof also shows the signing key's holder can sign in as ANY local account, a server admin included, and that Synapse creates an account for any unknown name at token login; so the homeserver's admin API must not be reachable from where clients connect, and the key is as sensitive as the admin credential."
   - id: D-IDENTITY-RESET
     question: "When a person has lost every device (or cleared their only browser's data), may they reset their chat identity from a fresh sign-in, or must they start a new account?"
     why: "With no backup, a reset is the only way back; it loses all history and every contact sees a warning that blocks messages until accepted. Allowing it means the backend keeps an encrypted re-authentication secret it could misuse; a misuse is loud to every contact."
     options: "Allow a reset after a fresh sign-in (with MFA if enrolled), audited and emailed; no reset, a new account instead"
-    default: "Allow the reset after a fresh sign-in, audited and emailed. Cross-signing private keys are never stored on the server (no secret storage)."
+    default: "Allow the reset after a fresh sign-in, audited and emailed. Cross-signing private keys are never stored on the server (no secret storage). Consequence proved on the harness: the re-authentication secret is the only key to replacing an identity, so under this default a full backend compromise can replace identities (every contact sees a blocking warning); 'no reset, a new account instead' removes that."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
@@ -362,8 +362,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 scaffold, S3.1 and S3.1b, S3.2 names and records, S3.3 prekeys, S3.4 initiator, S3.5 responder with one durable write per sync under a generation compare-and-swap (three builder rounds; two independent review seats each on rounds 1 and 2; the orchestrator reran the verify on main, including headless-Chrome IndexedDB tests), S4a local two-home federation harness. Series is 1,358 lines inside upstream (1,278 production) against 2,000. In motion: S3.6 (classical refusals, hybrid rooms bound to hybrid sessions, backup/import refusals, trust gate) in an Opus 5.5 lane with a 250-line budget. Until S3.6 lands a feature-on build still accepts classical Olm. Nothing is pushed."
-  source_ref: "main d6174d30 (local; origin/main is 4f1316b0)"
+  slice: "S3 core is on local main through S3.6: with the off-by-default feature on, the patched crypto crate is a hybrid-only client core (classical Olm, stock rooms, backup, import/export, history bundles, forwarded keys and dehydrated devices refused; device-trust gate). S3.6 took two builder rounds plus a follow-up, with two independent review seats on round 1 and one on round 2; the orchestrator reran the verify on main (23 checks incl. headless Chrome). Series is 1,683 lines inside upstream of 2,000. S4: local two-home harness landed with token sign-in proved on Synapse 1.167 (143 assertions); the identity-bridge design is committed and its sign-in claims were tested, two refuted. In motion: design for the two bindings outside the upstream trees (S3.7, S3.8); identity-bridge backend packages. Nothing is pushed."
+  source_ref: "main 493265d4 (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
@@ -395,7 +395,7 @@ now:
   belief:
     believed_state: "S1 (connector fence, d14047c4) and S2 (packages/pqolm at spec revision 3, e6a897ce) are on local main, each reviewed by one independent seat and re-verified by the orchestrator; neither is pushed, so no CI or deploy receipt exists. The crate keeps prekey seeds, replay sets and the fallback-key record in memory only; persistence is S3 work."
     main_uncertainty: "Containment headroom: 1,358 lines inside upstream of 2,000, with refusals and trust (S3.6) and both bindings (S3.7, S3.8) to come; builder and two reviewers estimate 1,850-2,450 if the bindings are patched in place, so the bindings must live in thin crates of ours (D-CONTAINMENT default). Unproven: IndexedDB compare-and-swap in Firefox; a cross-process or cross-tab lock (three writers on one store lose syncs to contention, nothing accepted twice); per-sync cost of rewriting the whole account record."
-    next_observation: "S3.6: a stock peer in a room with two hybrid machines receives no key and nothing it sends is accepted; line count after refusals and trust."
+    next_observation: "Binding design: whether a thin binding crate of ours over the patched upstream binding builds and loads, how many upstream lines S3.7 and S3.8 need against the 317 left, and which web client stack survives hybrid-only events."
   blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
   next_action: "Review and land S3.0 and S3.1, then S3.2-S3.9 in order with two independent review seats on the S3 whole. Escalate per GC-1 if: more than about 2,000 lines inside upstream files, any upstream store schema change, a rebase onto one release taking more than about a day, or no atomic transaction on IndexedDB. Push of main (CI + staging app deploy) awaits the owner's word."
 
