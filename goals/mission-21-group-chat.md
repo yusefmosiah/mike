@@ -303,6 +303,11 @@ decisions_for_the_owner:
     why: "SPEC section 9 releases plaintext only after the durable commit. Read strictly, a crash between the commit and the release loses the room key for good (S3.1 second review, finding 1); read as 'released to the application', the SDK can write the key's effects in the same transaction."
     options: "Hand plaintext to the storage transaction only, application sees it after commit; strict release after commit and accept the loss on crash; second transaction with a documented gap"
     default: "Hand it to the storage transaction only, never to the application before commit; record the reading in SPEC.md as an item the independent audit must accept."
+  - id: D-CONTAINMENT
+    question: "The patch series is 1,358 lines inside upstream after the responder; refusals, trust and the two bindings are estimated at 550-950 more, so the 2,000-line containment limit will probably be reached in S3.7 or S3.8. Hold the limit or raise it?"
+    why: "The limit is the mission's own measure of whether the matrix-sdk-crypto patch stays bounded and rebaseable (GC-1). It was set by the S3 sizing, not by the owner; raising it silently would be lowering the bar."
+    options: "Hold 2,000 and keep the bindings' surface out of the upstream trees (our own thin binding crates over the patched crate); raise the limit to a stated number after the S3.9 rebase rehearsal shows the real rebase cost; stop and take the custom MLS hub fallback"
+    default: "Hold 2,000. S3.6 proceeds; before S3.7 the binding design must keep its surface outside the counted upstream trees. If that cannot be done, stop at the limit and escalate with the S3.9 rebase measurement; do not raise the limit without the owner's word."
   - id: D-LICENCE
     question: "Is linking the AGPL handshake crate into the Apache-licensed SDK builds acceptable for App Store / Google Play distribution?"
     why: "This repository is AGPL already; store distribution of AGPL binaries is a legal question (S3 sizing, risk 10) that S10's submission depends on."
