@@ -337,8 +337,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 patch scaffold, S3.1 and S3.1b (handshake-crate persistence, atomic accept, batching), S3.2 names and records patch (576ee923; first review led to holding back the hybrid-room enabling half, second independent review passed; 254 lines inside upstream, 248 production), S4a local two-home federation harness. In motion: S3.3 (hybrid prekey upload, counts, paired rotation) in an Opus 5.5 lane. A feature-on build is still a classical client in every respect except hybrid rooms, which fail closed; nothing classical is refused until S3.6. Nothing is pushed."
-  source_ref: "main 576ee923 (local; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 scaffold, S3.1 and S3.1b (handshake-crate persistence, atomic accept, batching), S3.2 names and records, S3.3 hybrid prekey upload, counts and paired rotation (931f4bf8; first review found a reachable panic on dehydrated-device rehydration, second independent review passed; real upload accepted and claimed back over federation on Synapse 1.167.0), S4a local two-home federation harness. Series is 594 lines inside upstream (582 production) against 2,000, with the three largest packages still to come. In motion: S3.4 (initiator: two key claims, session creation, sending) in an Opus 5.5 lane. A feature-on build is still a classical client except that hybrid rooms and dehydrated devices fail closed; nothing classical is refused until S3.6. Nothing is pushed."
+  source_ref: "main 931f4bf8 (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
