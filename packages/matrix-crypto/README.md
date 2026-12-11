@@ -17,11 +17,23 @@ The series carries work packages S3.0 (the scaffold) and S3.2 (names and
 records) of `docs/reports/mission-21-s3-sizing-2026-12-11.md`, and nothing
 after them. **A build with `x-hybrid-olm` on is not a working client and not
 a safe one. Use it in tests only.** With the feature on it can neither set up
-nor accept a hybrid session, it lists only the hybrid algorithms so no peer
-sets up a classical one with it, and it encrypts and decrypts nothing in a
-room under the hybrid room algorithm. It still holds and uses any classical
-Olm session it already has, and still sends and accepts stock room keys in
-stock rooms: nothing is refused yet. With the feature off, nothing changes.
+nor accept a hybrid session, and it encrypts and decrypts nothing in a room
+under the hybrid room algorithm. **It is still a classical client in every
+other respect, and nothing classical is refused yet:**
+
+- It lists only the hybrid algorithms in its device keys. That stops only
+  peers that check the list; it does not stop this build.
+- It still uploads Curve25519 one-time keys and accepts a new classical Olm
+  pre-key message from anyone who claims one, storing the stock room keys
+  that arrive in it.
+- It still claims a classical one-time key from, and starts a new classical
+  Olm session with, any peer whose device keys list classical Olm.
+- It still sends and accepts stock room keys in stock rooms, and decrypts
+  stock-labelled events in any room, including a room whose state names the
+  hybrid room algorithm (the crate refuses that room setting, so it never
+  learns the room is hybrid).
+
+With the feature off, nothing changes.
 
 What must land before a feature-on build is a client at all:
 
@@ -140,7 +152,10 @@ in both directions).
 7. **Room keys of a hybrid room.** S3.4 to S3.6 enable the room algorithm
    both ways: group sessions for it, its room keys carried (and accepted)
    only over sessions with a hybrid record, and its events decrypted only
-   with keys received that way.
+   with keys received that way. Until then `set_room_settings` refuses the
+   hybrid room algorithm, so the crate does not know such a room is hybrid
+   and still decrypts stock-labelled events sent into it; S3.6 must refuse
+   stock-labelled events in a room whose state names the hybrid algorithm.
 8. **Content type in `pqolm`.** The to-device content type, its base64 helper
    and the `x.kem` checks (about 70 lines in 0004) could move into `pqolm`
    with a serde form, leaving the patch a variant and one arm. Worth doing
@@ -251,7 +266,7 @@ exits non-zero. Re-running is safe:
    in `ignored_with_feature`, which are ignored: a test that vanishes,
    appears, fails or is ignored without being listed fails the check. At this
    revision feature on is 470 passed, 0 failed, 5 ignored.
-7. **The series' tests.** It runs `series-tests/` with the feature off and
+8. **The series' tests.** It runs `series-tests/` with the feature off and
    on and requires exactly the tests named in `series_tests_off` and
    `series_tests_on` to run and pass (4 and 15 at this revision).
 
