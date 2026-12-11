@@ -829,3 +829,26 @@ them tests.)
 gating `CI` workflow. It clones upstream from GitHub on every run. It caches
 downloaded crates and `target/`, keyed on the pins, series, lockfiles,
 toolchain and the linked crate. See `docs/ci.md`.
+27. **The second claim is re-sent on every `outgoing_requests()` call until
+    it is answered**, under one request id. A client that re-sends
+    unanswered requests spends one of the peer's ML-KEM one-time prekeys per
+    send, until `PAIR_TIMEOUT` (120 s) and then the back-off. S3.5 or S3.6
+    should hand the second claim out once per pair.
+28. **The unwedge dummy message is never sent** (already so in upstream at
+    this pin). `check_if_unwedged` queues it in
+    `SessionManager::outgoing_to_device_requests`, which
+    `OlmMachine::outgoing_requests` never collects, and it runs before the
+    new session is saved. The wedged hybrid session is still replaced and
+    the next real send goes on the new one. S3.6 decides whether to send it.
+29. **No series test for key forwarding to a hybrid device with no
+    session** (the hybrid counterpart of upstream's
+    `test_key_share_cycle_without_session`); only the secret-request path is
+    covered. Serving such a request depends on the client calling
+    `get_missing_sessions` between syncs, since hybrid devices are left out
+    of the gossip machine's own claim. S3.5 adds the test once the responder
+    exists.
+30. **Pinned failures share a generic cause.** 34 of the 43 upstream tests
+    expected to fail with the feature on are pinned to `MissingSession`, so
+    a different regression that also yields it would still match; and the
+    feature-off pass count under the bindings' features is not pinned.
+    S3.5 empties the list, which removes the first; pin the second then.

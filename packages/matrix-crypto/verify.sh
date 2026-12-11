@@ -112,7 +112,8 @@ run "containment counter and store-schema tripwire" containment
 series_guards() {
 	local brand files
 	brand=$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$here/../brand/brand.json")
-	files=$(series_files sdk; series_files wasm)
+	# The patches, and the crates of ours they build with.
+	files=$(series_files sdk; series_files wasm; find "$here/glue" "$here/series-tests" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*')
 	# Protocol and code identifiers stay free of the product name (and of any
 	# claim the audit has not cleared).
 	# shellcheck disable=SC2086
