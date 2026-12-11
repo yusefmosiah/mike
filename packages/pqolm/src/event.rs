@@ -14,6 +14,9 @@
 //! this module only reads the content and refuses what section 8 and 9 say
 //! is never processed.
 
+use std::collections::BTreeMap;
+
+use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use vodozemac::{
     olm::{OlmMessage, PreKeyMessage},
@@ -22,13 +25,120 @@ use vodozemac::{
 
 use crate::{Error, ALGORITHM, KEM_CIPHERTEXT_LEN, KEM_CONTENT_FIELD};
 
-/// The `x.kem` member: the prekey id and the ciphertext.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The `x.kem` member: the prekey id and the ciphertext. As serde, an object
+/// of exactly these two members (any other member is refused), the
+/// ciphertext as unpadded base64; its length is checked where the content is
+/// read ([`ToDeviceContent`], [`parse_content`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct KemFields {
     /// `kid`.
     pub key_id: String,
     /// `CT`.
+    #[serde(with = "base64_bytes")]
     pub ciphertext: Vec<u8>,
+}
+
+mod base64_bytes {
+    use super::*;
+
+    pub(super) fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&vodozemac::base64_encode(bytes))
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        vodozemac::base64_decode(String::deserialize(d)?).map_err(de::Error::custom)
+    }
+}
+
+/// Section 8's content as a serde type, without its `algorithm` member (the
+/// caller's event type carries the name): what a client library deserializes
+/// an `m.room.encrypted` to-device content under [`ALGORITHM`] into.
+///
+/// Reading it refuses, as [`parse_content`] does: a `ciphertext` map that
+/// does not hold exactly one message, or whose key is not a Curve25519 key;
+/// `x.kem` on a normal message; `x.kem` that is present but `null`, not an
+/// object, missing or mistyping a member, carrying any other member, or
+/// holding a ciphertext that is not base64 or not [`KEM_CIPHERTEXT_LEN`]
+/// bytes. A pre-key message without `x.kem` is read as one: which session may
+/// open it is decided when it is decrypted ([`Incoming::require_kem`]).
+/// Other members of the content are ignored, as Matrix clients ignore them;
+/// `org.matrix.msgid` is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "Wire", into = "Wire")]
+pub struct ToDeviceContent {
+    /// `sender_key`: the initiator's identity key.
+    pub sender_key: Curve25519PublicKey,
+    /// The one key of the `ciphertext` map: the recipient's identity key.
+    pub recipient_key: Curve25519PublicKey,
+    /// The Olm message under it.
+    pub message: OlmMessage,
+    /// `org.matrix.msgid`, if present.
+    pub message_id: Option<String>,
+    /// `x.kem`: with pre-key messages only.
+    pub kem: Option<KemFields>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Wire {
+    #[serde(with = "crate::pickle::curve_b64")]
+    sender_key: Curve25519PublicKey,
+    ciphertext: BTreeMap<String, OlmMessage>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        rename = "org.matrix.msgid"
+    )]
+    message_id: Option<String>,
+    // Present means an object of exactly the right shape (`null` is refused).
+    #[serde(
+        rename = "x.kem",
+        default,
+        deserialize_with = "kem_present",
+        skip_serializing_if = "Option::is_none"
+    )]
+    kem: Option<KemFields>,
+}
+
+fn kem_present<'de, D: Deserializer<'de>>(d: D) -> Result<Option<KemFields>, D::Error> {
+    KemFields::deserialize(d).map(Some)
+}
+
+impl TryFrom<Wire> for ToDeviceContent {
+    type Error = Error;
+
+    fn try_from(wire: Wire) -> Result<Self, Error> {
+        let mut messages = wire.ciphertext.into_iter();
+        let (Some((recipient, message)), None) = (messages.next(), messages.next()) else {
+            return Err(Error::Malformed("ciphertext: not exactly one message"));
+        };
+        let recipient_key = Curve25519PublicKey::from_base64(&recipient)
+            .map_err(|_| Error::Malformed("ciphertext: recipient key"))?;
+        match (&message, &wire.kem) {
+            (OlmMessage::Normal(_), Some(_)) => Err(Error::Malformed("x.kem on a normal message")),
+            (_, Some(kem)) if kem.ciphertext.len() != KEM_CIPHERTEXT_LEN => {
+                Err(Error::BadKemCiphertextLength)
+            }
+            _ => Ok(Self {
+                sender_key: wire.sender_key,
+                recipient_key,
+                message,
+                message_id: wire.message_id,
+                kem: wire.kem,
+            }),
+        }
+    }
+}
+
+impl From<ToDeviceContent> for Wire {
+    fn from(c: ToDeviceContent) -> Self {
+        Self {
+            sender_key: c.sender_key,
+            ciphertext: BTreeMap::from([(c.recipient_key.to_base64(), c.message)]),
+            message_id: c.message_id,
+            kem: c.kem,
+        }
+    }
 }
 
 /// What the content carried for this device.
@@ -71,8 +181,9 @@ impl Incoming {
 
 /// Reads an `m.room.encrypted` to-device content addressed to the device
 /// whose identity key is `own_identity_key`. Refuses content whose
-/// `algorithm` is not [`ALGORITHM`] (it is not processed at all), and a
-/// normal message that carries `x.kem` (section 8 says it is absent).
+/// `algorithm` is not [`ALGORITHM`] (it is not processed at all), everything
+/// [`ToDeviceContent`] refuses, with the same checks, and content addressed
+/// to another device.
 pub fn parse_content(
     content: &str,
     own_identity_key: &Curve25519PublicKey,
@@ -81,65 +192,22 @@ pub fn parse_content(
     if v.get("algorithm").and_then(Value::as_str) != Some(ALGORITHM) {
         return Err(Error::WrongAlgorithm);
     }
-    let sender_key = v
-        .get("sender_key")
-        .and_then(Value::as_str)
-        .and_then(|s| Curve25519PublicKey::from_base64(s).ok())
-        .ok_or(Error::Malformed("sender_key"))?;
-    let mine = v
-        .get("ciphertext")
-        .and_then(|c| c.get(own_identity_key.to_base64()))
-        .ok_or(Error::Malformed("no ciphertext for this device"))?;
-    let message_type = mine
-        .get("type")
-        .and_then(Value::as_u64)
-        .ok_or(Error::Malformed("type"))?;
-    let body = mine
-        .get("body")
-        .and_then(Value::as_str)
-        .ok_or(Error::Malformed("body"))?;
-    let kem = match v.get(KEM_CONTENT_FIELD) {
-        None => None,
-        Some(k) => {
-            let key_id = k
-                .get("key_id")
-                .and_then(Value::as_str)
-                .ok_or(Error::Malformed("x.kem key_id"))?
-                .to_owned();
-            let ciphertext = k
-                .get("ciphertext")
-                .and_then(Value::as_str)
-                .and_then(|s| vodozemac::base64_decode(s).ok())
-                .ok_or(Error::Malformed("x.kem ciphertext"))?;
-            Some(KemFields { key_id, ciphertext })
-        }
-    };
-    match message_type {
-        0 => {
-            let message = PreKeyMessage::from_base64(body)
-                .map_err(|_| Error::Malformed("pre-key message"))?;
-            Ok(Incoming::PreKey {
-                sender_key,
-                message,
-                kem,
-            })
-        }
-        1 => {
-            if kem.is_some() {
-                return Err(Error::Malformed("x.kem on a normal message"));
-            }
-            let message = OlmMessage::from_parts(
-                1,
-                &vodozemac::base64_decode(body).map_err(|_| Error::Malformed("body"))?,
-            )
-            .map_err(|_| Error::Malformed("message"))?;
-            Ok(Incoming::Normal {
-                sender_key,
-                message,
-            })
-        }
-        _ => Err(Error::Malformed("type")),
+    let wire: Wire = serde_json::from_value(v).map_err(|_| Error::Malformed("content"))?;
+    let c = ToDeviceContent::try_from(wire)?;
+    if c.recipient_key != *own_identity_key {
+        return Err(Error::Malformed("no ciphertext for this device"));
     }
+    Ok(match c.message {
+        OlmMessage::PreKey(message) => Incoming::PreKey {
+            sender_key: c.sender_key,
+            message,
+            kem: c.kem,
+        },
+        message @ OlmMessage::Normal(_) => Incoming::Normal {
+            sender_key: c.sender_key,
+            message,
+        },
+    })
 }
 
 /// Builds the content for one Olm message to one device. `kem` (the prekey id

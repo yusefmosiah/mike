@@ -441,6 +441,20 @@ impl<K: Kem> PrekeyStore<K> {
         }
     }
 
+    /// An empty store for an account that has existed without one (a
+    /// classical account, or one migrated from elsewhere): as if loaded from
+    /// an empty pickle. If the account already holds a Curve25519 fallback
+    /// key (one made outside this store, unpaired with any last-resort
+    /// prekey), the store starts in the [`PrekeyStore::needs_retirement`]
+    /// state, and only [`PrekeyStore::retire_after_restore`] makes its first
+    /// pair; otherwise it is [`PrekeyStore::new`]. Refused only if the
+    /// account's fallback keys cannot be read.
+    pub fn for_existing_account(account: &Account) -> Result<Self, Error> {
+        let mut store = Self::new(account);
+        store.needs_retirement = store.fallback_mismatch(account)?;
+        Ok(store)
+    }
+
     /// The account's Curve25519 identity key this store belongs to.
     pub fn identity_key(&self) -> Curve25519PublicKey {
         self.identity

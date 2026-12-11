@@ -50,10 +50,11 @@ signed prekey freshness time the same review raised is deferred.
 | `src/pickle.rs` | Serde helpers: the version tag, seeds, the replay record, JSON written without reallocation |
 | `src/schedule.rs` | The key derivation (section 7) |
 | `src/kem.rs` | The `Kem` trait and the shipped implementation (RustCrypto `ml-kem` 0.3.7); swap it here |
-| `src/event.rs` | The to-device content of section 8 and the content checks of section 9 |
+| `src/event.rs` | The to-device content of section 8 (`content`, the serde type `ToDeviceContent`) and the content checks of section 9 (`parse_content`, the same checks) |
+| `src/maintenance.rs` | A client library's side of sections 5 and 11 around key upload and sync: a new device's prekeys, the home's reports (supply, use), the timers, the upload objects |
 | `src/web.rs` | The WebAssembly test surface (wasm-bindgen), compiled only with the `wasm` feature |
 | `src/kat.rs`, `src/vectors.rs`, `src/bin/vectors.rs` | Known-answer entry points and the vector tool (`kat` feature only) |
-| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending, batches, commit and recover, crash points, two exchanges and two processes on one stored state), `persistence.rs` (pickles), `rotation.rs` (section 11), `end_to_end.rs` (the vectors through the handshake functions, and the wrapper vectors through the public entry points), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
+| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending, batches, commit and recover, crash points, two exchanges and two processes on one stored state), `persistence.rs` (pickles), `rotation.rs` (section 11), `content.rs` (the serde content type against `parse_content`), `end_to_end.rs` (the vectors through the handshake functions, and the wrapper vectors through the public entry points), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
 | `wasm-tests/` | Node tests against the WebAssembly builds; `exports.mjs` checks a built module for this crate's exports |
 | `gocross/` | The Go implementation (standard library only, so no `go.sum`) |
 | `vectors/` | NIST ACVP, Wycheproof, and the handshake vectors |
@@ -167,6 +168,22 @@ const MAX_TIME: u64 = 253_402_300_799;   // 9999-12-31T23:59:59Z; a later `now` 
 const MAX_COUNTER: u64 = 2^53 - 1;       // generation and creation counter
 const WRITE_HISTORY: usize = 16;         // write ids a stored state keeps, for recover
 
+// Section 8's content (module `event`). The serde type and the parser refuse
+// the same contents: no or several ciphertexts, `x.kem` on a normal message,
+// `x.kem` null, mistyped, with any other member, or a ciphertext of the wrong
+// length (`BadKemCiphertextLength`).
+event::content(sender_key, recipient_key, &OlmMessage, kem: Option<(&str, &[u8])>) -> Result<Value, Error>
+event::parse_content(content: &str, own_identity_key) -> Result<Incoming, Error>  // also: addressed to this device
+event::ToDeviceContent { sender_key, recipient_key, message: OlmMessage, message_id: Option<String>, kem: Option<KemFields> }  // serde, without `algorithm`
+event::KemFields { key_id: String, ciphertext: Vec<u8> }  // serde: exactly these members
+
+// A client library's upkeep (module `maintenance`), around key upload and sync.
+maintenance::new_device<K>(account: &mut Account, now: u64) -> Result<PrekeyStore<K>, Error>  // 50 one-time prekeys and the first pair
+maintenance::on_report(store, account, one_time_count: Option<u64>, unused_fallback_kinds: Option<&[&str]>, now) -> Result<Upkeep, Error>
+maintenance::upkeep(store, account, now) -> Result<Upkeep, Error>  // NeedsRetirement: nothing rotates until retire_after_restore
+maintenance::upload_objects(store, account, user_id, device_id) -> Result<UploadObjects, Error>  // { one_time_keys, fallback_keys }
+PrekeyStore::for_existing_account(account: &Account) -> Result<PrekeyStore<K>, Error>  // empty; needs retirement if the account holds a fallback key
+
 // The session record.
 SessionRecord::to_json(&self) -> Value; SessionRecord::from_json(&Value) -> Result<SessionRecord, Error>
 impl Serialize, Deserialize for SessionRecord   // the same form
@@ -194,6 +211,17 @@ defeat the compare-and-swap. `PrekeyStore::has_unwritten_changes`,
 `PrekeyStore::default` were removed; the errors `UnknownPickleVersion(u32)`,
 `Inconsistent(&str)`, `NeedsRetirement`, `Stale`, `TimeOutOfRange` and
 `Exhausted` were added.
+
+**Changed for S3.3** (nothing has shipped): `event::ToDeviceContent` is
+new, the serde form a client library's event type holds (it moved here
+from the matrix-sdk-crypto patch series), and `KemFields` is serde with
+unknown members refused. `parse_content` now runs the same checks as the
+serde type: it refuses a ciphertext of the wrong length at parse
+(`BadKemCiphertextLength`, as step 9.3 does later), an `x.kem` with any
+other member, and a `ciphertext` map with other than exactly one message
+(section 8 addresses one device); it used to look its own key up among
+several. The `maintenance` module and `PrekeyStore::for_existing_account`
+are new. Wire format, labels, derivation and vectors are unchanged.
 
 **The WebAssembly surface** (`src/web.rs`) is a test and known-answer
 surface, not a persistent client. It is compiled only with the cargo
@@ -964,7 +992,9 @@ These are the client crypto layer's, and the crate cannot enforce them:
   the compare-and-swap on the stored generation are the client store's
   ("Accepting first messages").
 - **Routing every fallback-key change through `PrekeyStore`**, and
-  switching off the client library's own fallback-key rotation.
+  switching off the client library's own fallback-key rotation
+  (`maintenance` does the routing; the patch series in
+  `packages/matrix-crypto/` calls it and switches the other off).
 - **Encrypting the pickles at rest** and keeping them out of backups.
 - **Section 9.1**: finding the device by `sender_key`, refusing duplicates,
   holding a message for 60 seconds.
@@ -975,9 +1005,10 @@ These are the client crypto layer's, and the crate cannot enforce them:
   without one.
 - **Section 11's clock.** The rules are functions of `now`; the client
   calls them from a timer (at `next_deadline()` and on every sync that
-  reports counts), signs and uploads what they make, marks it published,
-  detects a restore, and calls `mark_reusable_keys_used` when the home
-  reports a reusable key claimed.
+  reports counts), uploads what they make, marks it published, and detects
+  a restore. `maintenance::on_report` takes what the home reported and
+  calls `mark_reusable_keys_used` when it shows a reusable key claimed;
+  the clock and the restore detection stay the client's.
 - **Section 12 in the client**: refusing classical Olm, key backup,
   dehydrated devices, and room keys outside rooms with the room algorithm.
 - Not telling a sender which step failed (section 10).

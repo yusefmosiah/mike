@@ -14,6 +14,7 @@
 
 pub mod event;
 pub mod kem;
+pub mod maintenance;
 mod pickle;
 mod schedule;
 mod store;
