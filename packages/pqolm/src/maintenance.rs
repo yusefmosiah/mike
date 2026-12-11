@@ -22,9 +22,17 @@
 //! sent, whatever its kind. So no key of any kind is made while any key of
 //! any kind is unpublished ([`waiting_for_upload`]: a one-time or
 //! last-resort prekey here, a Curve25519 one-time or fallback key on the
-//! account): then no upload carrying keys can be in flight, and the next
+//! account). Then, with at most one key upload outstanding at a time, no
+//! upload carrying keys is in flight when a key is made, and the next
 //! request carries everything made. A due rotation, and a top-up of the
 //! supply, wait until the keys already made are uploaded.
+//!
+//! The rule cannot see requests. If two uploads are outstanding at once (a
+//! client library that builds a new request on every call while keys wait),
+//! the first one's response can lead to new keys and the second's mark them
+//! published unsent. The cost is availability only (peers find fewer keys
+//! until the next count tops them up); the full answer, marking only the
+//! keys each request carried, is not here.
 //!
 //! The rule covers the caller's own Curve25519 one-time keys too: it asks
 //! [`waiting_for_upload`] once per report, before anything is made, and
@@ -80,6 +88,14 @@ pub struct Health {
     /// The last upkeep's or upload's error, as the caller recorded it;
     /// `None` once a later one succeeded.
     pub last_error: Option<Error>,
+    /// Reports in a row that found keys waiting for upload, as the caller
+    /// counts them ([`health`] gives 0): a pending upload shows 1 or 2, one
+    /// that never succeeds keeps growing.
+    pub waiting_reports: u64,
+    /// A rotation due at the last report and held back until the keys
+    /// waiting are uploaded ([`Upkeep::waiting_for_upload`]), as the caller
+    /// recorded it ([`health`] gives `None`).
+    pub rotation_held_back: Option<RotationReason>,
 }
 
 /// The prekeys' [`Health`], with the error the caller last recorded.
@@ -92,6 +108,7 @@ pub fn health<K: Kem>(
         needs_retirement: store.needs_retirement(),
         waiting_for_upload: waiting_for_upload(store, account),
         last_error,
+        ..Health::default()
     }
 }
 

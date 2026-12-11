@@ -183,7 +183,7 @@ maintenance::on_report(store, account, one_time_count: Option<u64>, unused_fallb
 maintenance::upkeep(store, account, now) -> Result<Upkeep, Error>  // NeedsRetirement: nothing rotates until retire()
 maintenance::retire(store, account, now) -> Result<ReusableKeys, Error>  // retire_after_restore; WaitingForUpload while a key is unpublished
 maintenance::waiting_for_upload(store, account) -> bool  // any prekey, Curve25519 one-time or fallback key unpublished: make nothing
-maintenance::health(store, account, last_error: Option<Error>) -> Health  // { needs_retirement, waiting_for_upload, last_error }
+maintenance::health(store, account, last_error: Option<Error>) -> Health  // { needs_retirement, waiting_for_upload, last_error, waiting_reports, rotation_held_back }; the last two are the caller's
 maintenance::upload_objects(store, account, user_id, device_id) -> Result<UploadObjects, Error>  // { one_time_keys, fallback_keys }
 PrekeyStore::adopt(account: &mut Account, now: u64) -> Result<PrekeyStore<K>, Error>  // a store and a new pair; the account's fallback key is kept through the grace
 MAX_ONE_TIME_PREKEYS = 5000  // held at most; the oldest is erased to make one more
