@@ -65,6 +65,7 @@ deploys only a green run.
 | `e2e.yml` | pull requests, and nightly | the run itself / `nightly` |
 | `gitleaks.yml` | every push | the run itself |
 | `computer-helpers.yml`: the Rust computer helpers on Linux and Windows, and the sandbox desktop image driven end to end | `computer-helper-rs/` or the shared protocol fixtures change | the run itself |
+| `pqolm.yml`: the hybrid handshake package (`packages/pqolm/verify.sh`: Rust format, lint and tests with the handshake, NIST ACVP and Wycheproof vectors; the WebAssembly builds and their Node tests; the Go cross-check) | `packages/pqolm/` changes | the run itself |
 
 A scheduled failure opens one issue with its label, comments on it on later
 failures, and closes it when a run is green again
@@ -167,12 +168,15 @@ fix.
 
 ## Which checks for which change
 
-`npm run verify` covers every gating check. These run separately:
+`npm run verify` covers every gating check. These run separately
+(`npm run verify -- pqolm` is opt-in and never part of the default run, because
+`pqolm.yml` does not gate the deploy):
 
 | You changed | Also run |
 |---|---|
 | `backend/schema.sql` or `backend/migrations/` | `npm run test:stack --prefix backend`; the `schema-drift` workflow runs on push |
 | A `Dockerfile`, `.dockerignore`, tsconfig, or a cross-package import | `npm run verify -- --full` |
 | `word-addin/` | `npm run typecheck --prefix word-addin` and `npm run test:e2e --prefix word-addin` |
+| `packages/pqolm/` | `npm run verify -- pqolm` (runs `packages/pqolm/verify.sh`; needs rustup, wasm-pack, the wasm-bindgen CLI at the version its `Cargo.lock` pins, Go and Node; see `packages/pqolm/README.md`) |
 | A dormant feature | `npm run test:dormant --prefix backend` and `--prefix frontend` |
 | A browser flow | the relevant Playwright spec: `npm run test:e2e -- e2e/<spec>` (`docs/frontend-testing.md`) |

@@ -5,6 +5,9 @@
 //   npm run verify                  everything ci.yml runs except the Docker images
 //   npm run verify -- --full        also build the three Docker images
 //   npm run verify -- backend       one package: backend or frontend
+//   npm run verify -- pqolm         the handshake package (packages/pqolm/verify.sh);
+//                                   not part of the default run, as it does not
+//                                   gate CI (its own workflow, pqolm.yml)
 //   npm run verify -- --workers 2   cap the test workers (a shared machine)
 //
 // Quick checks (types, lint, builds) run before the test suites, the way CI
@@ -22,8 +25,10 @@ const workersAt = args.indexOf("--workers");
 const workers = workersAt === -1 ? null : Number(args[workersAt + 1]);
 if (workersAt !== -1 && !(workers > 0)) usage("--workers needs a positive number");
 const packages = args.filter((arg, i) => !arg.startsWith("--") && (workersAt === -1 || i !== workersAt + 1));
-for (const name of packages) if (!["backend", "frontend"].includes(name)) usage(`unknown package ${name}`);
+for (const name of packages) if (!["backend", "frontend", "pqolm"].includes(name)) usage(`unknown package ${name}`);
 const wants = (name) => packages.length === 0 || packages.includes(name);
+// Opt-in only: named on the command line, never part of the default run.
+const named = (name) => packages.includes(name);
 
 const testArgs = workers ? ["--", `--maxWorkers=${workers}`] : [];
 const steps = [];
@@ -31,6 +36,7 @@ const npm = (cwd, script, extra = []) => steps.push({ label: `${cwd}: npm run ${
 
 // Quick checks first, in CI's order within each job.
 if (packages.length === 0) steps.push({ label: "npm run typecheck:e2e", cwd: ".", command: "npm", args: ["run", "typecheck:e2e"] });
+if (named("pqolm")) steps.push({ label: "packages/pqolm/verify.sh", cwd: "packages/pqolm", command: "bash", args: ["verify.sh"] });
 if (wants("backend")) {
     npm("backend", "typecheck:test");
     npm("backend", "typecheck:contracts");
@@ -74,6 +80,6 @@ for (const [index, step] of steps.entries()) {
 console.log(`\n✓ All ${steps.length} checks passed in ${Math.round((Date.now() - started) / 1000)}s.`);
 
 function usage(message) {
-    console.error(`${message}\nusage: npm run verify -- [backend|frontend] [--full] [--workers N]`);
+    console.error(`${message}\nusage: npm run verify -- [backend|frontend|pqolm] [--full] [--workers N]`);
     process.exit(2);
 }

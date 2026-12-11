@@ -1,0 +1,53 @@
+# CI: the hybrid handshake package (packages/pqolm/): Rust format, lint and
+# tests (handshake positive and negative vectors, NIST ACVP and Wycheproof
+# ML-KEM-768), the WebAssembly builds and their Node tests, and the Go
+# cross-check, all through packages/pqolm/verify.sh. Nothing deploys this
+# package yet, so it does not gate the staging deploy; it runs when its files
+# change. See docs/ci.md.
+name: pqolm
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "packages/pqolm/**"
+      - ".github/workflows/pqolm.yml"
+  pull_request:
+    paths:
+      - "packages/pqolm/**"
+      - ".github/workflows/pqolm.yml"
+
+concurrency:
+  group: pqolm-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Handshake crate (native, wasm, Go)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: packages/pqolm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@v7.0.0
+        with:
+          node-version: 22
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: packages/pqolm/gocross/go.mod
+          cache: false
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install
+      - name: wasm-pack and the wasm-bindgen CLI Cargo.lock pins
+        run: |
+          bindgen=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/"/, "", $3); print $3 }' Cargo.lock)
+          cargo install --locked wasm-pack --version 0.14.0
+          cargo install --locked wasm-bindgen-cli --version "$bindgen"
+      - name: verify.sh
+        run: ./verify.sh
