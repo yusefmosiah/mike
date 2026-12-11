@@ -337,8 +337,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 patch scaffold (9815d91c), S3.1 handshake-crate persistence and two-phase accept (8a9989d7; first review sent it back, second independent review passed), S4a local two-home federation harness (a598934e; 42 assertions pass on the orchestrator's rerun, Synapse+Synapse). In motion: S3.1b (accept atomicity with the room key, batching, review follow-ups) in an Opus 5.5 lane. Nothing is pushed."
-  source_ref: "main (local, S3.1 + S4a + lockfile commit; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 patch scaffold (9815d91c), S3.1 handshake-crate persistence and two-phase accept (8a9989d7), S3.1b atomic accept with the room key, batching, write-id recovery and keyed replay-row digest (0ed0dedc; one independent review seat passed it, follow-up delta read by the orchestrator), S4a local two-home federation harness (a598934e). In motion: S3.2 (names and records patch), sent back to hold the hybrid-room enabling half until hybrid sessions exist and to move tests out of upstream files. Nothing is pushed."
+  source_ref: "main 0ed0dedc (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
