@@ -600,16 +600,21 @@ client that integrates it, and why:
 
 - **Durability, the lock and the transaction (sections 9 and 13).** The
   crate's responder only reads the account and the prekey store. It
-  returns a pending exchange holding the session, its record, the
-  account and prekey store as they must be after step 11, and the
-  plaintext held back; the plaintext is released only by a commit step
-  that the caller calls after its own write succeeded, and a pending
-  exchange that is dropped spends nothing. The account and the prekey
-  store pickle together (seeds, replay records, publication and rotation
-  state), and loading checks that they agree. Writing those pickles,
-  the session and its record as one durable transaction, under a lock
-  that excludes every other user of the store, belongs to the client's
-  crypto store.
+  returns a pending exchange holding the session, its record and the
+  plaintext held back. A prepare step checks the exchange against the
+  current state and gives the account and prekey store as they must be
+  after step 11, with the store's generation before and after. The
+  generation is a counter kept in the store's pickle and moved by every
+  change. The plaintext is released only by a commit step the caller
+  calls after its own write succeeded; a dropped exchange spends
+  nothing, and a stale commit hands the exchange back. The account and
+  the prekey store pickle together (seeds, replay records inline or as
+  separate rows, publication and rotation state, the account's identity
+  key). Writing those pickles, the session and its record as one durable
+  transaction belongs to the client's crypto store. So do the lock that
+  excludes every other user of the stored state and a compare-and-swap
+  on the stored generation. The crate's own check sees one process's
+  memory only (README, "Accepting a first message").
 - **Which session opens a message (section 9), and section 1's
   condition on the device store.** The crate takes the device object the
   caller's store holds; it does not look devices up, hold messages for
@@ -630,8 +635,10 @@ client that integrates it, and why:
   account keeps one-time keys and fallback keys apart, and the crate
   reads `FB` from that split. The prekey store keeps no second list; it
   notes the fallback key made with each last-resort prekey only to check
-  that the two still pair up, and refuses to load or rotate if they do
-  not.
+  that the two still pair up. If they do not (a fallback key made or
+  forgotten outside the store), the store still loads, refuses to rotate,
+  and asks for the section 11 retirement, which brings the two back into
+  line.
 - **Erasure** uses the libraries' zeroing (vodozemac's keys and shared
   secrets, ml-kem's decapsulation key, `zeroize` for the crate's own
   buffers). HKDF's internal pseudorandom key and the stack copies the
@@ -656,6 +663,19 @@ And these, which change nothing on the wire:
 
 - A symbolic model. Appendix T is an argument; until a model exists
   the protocol is "argued", not "analysed".
+- **One-time keys after a restore from an older copy.** Section 11
+  retires the reusable keys after a restore but keeps the one-time
+  ML-KEM prekeys and Curve25519 one-time keys the copy holds. Some of
+  them may have been used after the copy was taken. A first message
+  under such a pair, already accepted before the restore, can then be
+  accepted again by the restored device: the replay record protects only
+  last-resort prekeys, and a one-time key's only protection is that it is
+  gone. Also retiring every one-time ML-KEM prekey in the post-restore
+  retirement would close this. The cost is up to the supply target (50)
+  of exchanges in flight to those prekeys being refused, their senders
+  starting again with new keys, and a full top-up of the supply. The
+  package does not do this now (`retire_after_restore` keeps one-time
+  prekeys). The choice is the owner's.
 - The reviewer's provisional ruling on the KEM: keep the present
   crate, add two more Rust implementations and Go's as test-only
   cross-checks on the browser build and both phones' builds, keep the
