@@ -16,6 +16,10 @@ crate-type = ["cdylib", "rlib"]
 # decapsulation key. They exist for the standard's vectors and the handshake
 # vectors only. A shipped build leaves this off (see README "Builds").
 kat = []
+# The wasm-bindgen exports of src/web.rs: this package's own WebAssembly
+# build and its Node tests (verify.sh turns it on). Off by default, so that a
+# crate linking this one (the matrix-sdk-crypto binding) gets none of them.
+wasm = ["dep:wasm-bindgen"]
 
 [dependencies]
 vodozemac = { version = "=0.12.0", features = ["low-level-api", "wasm_js", "experimental-session-config"] }
@@ -26,7 +30,7 @@ getrandom = { version = "0.4", features = ["wasm_js"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 zeroize = "1"
-wasm-bindgen = "=0.2.130"
+wasm-bindgen = { version = "=0.2.130", optional = true }
 
 [dev-dependencies]
 # The integration tests need the known-answer entry points.

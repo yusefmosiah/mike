@@ -10,16 +10,21 @@
 //! forgotten behind the store's back is noticed
 //! ([`PrekeyStore::needs_retirement`]).
 //!
-//! Every change to the store increments its [`PrekeyStore::generation`], a
-//! counter kept in the pickle: the value a caller compares-and-swaps on when
-//! it writes the stored state.
+//! The stored state carries a [`PrekeyStore::generation`]: the number of
+//! the write that stored it. Every write goes through a
+//! [`crate::PreparedBatch`], which compares-and-swaps on the stored
+//! generation and stores the next one, whatever changed in memory (the
+//! account, this store, or nothing). Changes in memory do not move it, so a
+//! caller never has to report a change for the next write to be safe.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::marker::PhantomData;
 
+use hkdf::Hkdf;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::Sha256;
 use vodozemac::{
     olm::{Account, AccountPickle},
     Curve25519PublicKey, Curve25519SecretKey,
@@ -184,6 +189,83 @@ pub(crate) struct Reusable {
     pub(crate) retired_at: Option<u64>,
     /// `SHA256(EK_A ‖ CT)` of every exchange accepted under this prekey.
     pub(crate) seen: HashSet<[u8; 32]>,
+    /// [`replay_digest`] of `seen`, kept up to date entry by entry.
+    pub(crate) digest: [u8; 32],
+}
+
+impl Reusable {
+    fn new(fallback_key: Curve25519PublicKey) -> Self {
+        Self {
+            fallback_key,
+            used: false,
+            retired_at: None,
+            seen: HashSet::new(),
+            digest: [0; 32],
+        }
+    }
+}
+
+// ---- the replay record's digest ---------------------------------------------------
+
+/// The salt of the key the replay record's digest is computed under.
+const REPLAY_DIGEST_LABEL: &str = "x.mlkem768 replay record digest";
+
+/// The most write ids a store keeps ([`PrekeyStore::generation`]'s writes,
+/// newest last), for [`crate::PreparedBatch::recover`].
+pub const WRITE_HISTORY: usize = 16;
+
+/// The key a last-resort prekey's replay digest is computed under:
+/// HKDF-SHA-256 extracted from the prekey's 64-byte seed with
+/// [`REPLAY_DIGEST_LABEL`] as the salt. One-way: it reveals nothing about
+/// the seed, and it lives and dies with it.
+fn replay_key(seed: &[u8; crate::kem::SEED_LEN]) -> Hkdf<Sha256> {
+    Hkdf::<Sha256>::new(Some(REPLAY_DIGEST_LABEL.as_bytes()), seed)
+}
+
+/// One entry's term: HKDF-Expand of the key with the entry as `info`, 32
+/// bytes, which is HMAC-SHA-256 under the key: a pseudorandom function.
+fn replay_term(key: &Hkdf<Sha256>, tag: &[u8; 32]) -> [u8; 32] {
+    let mut out = [0u8; 32];
+    if key.expand(tag, &mut out).is_err() {
+        unreachable!("HKDF-SHA-256 can always produce 32 bytes");
+    }
+    out
+}
+
+/// `acc += term` modulo 2^256, both big-endian.
+fn add_mod_2_256(acc: &mut [u8; 32], term: &[u8; 32]) {
+    let mut carry = 0u16;
+    for i in (0..32).rev() {
+        let sum = u16::from(acc[i]) + u16::from(term[i]) + carry;
+        acc[i] = sum.to_be_bytes()[1];
+        carry = sum >> 8;
+    }
+}
+
+/// The replay record's digest: the sum, modulo 2^256, of a keyed
+/// pseudorandom function of each entry, under a key derived from the
+/// prekey's seed. Order-independent (a set has one digest however it is
+/// stored) and updated entry by entry on accept.
+///
+/// Why this one (README, "Replay rows"): the key is secret (it comes from
+/// the seed, which is only in the encrypted pickle), so someone who can
+/// change the separately stored rows but cannot read the pickle does not
+/// know any entry's term and can match the digest only by guessing 256
+/// bits. An unkeyed sum or XOR of SHA-256 values would not hold: with up to
+/// 10,000 entries of their choosing, the generalized-birthday and linear-
+/// algebra attacks on such sums are cheap. Someone who can read the pickle
+/// holds the seeds and can rewrite the digest itself, which no digest
+/// stored beside the rows could prevent.
+pub(crate) fn replay_digest<'a>(
+    seed: &[u8; crate::kem::SEED_LEN],
+    tags: impl IntoIterator<Item = &'a [u8; 32]>,
+) -> [u8; 32] {
+    let key = replay_key(seed);
+    let mut acc = [0u8; 32];
+    for tag in tags {
+        add_mod_2_256(&mut acc, &replay_term(&key, tag));
+    }
+    acc
 }
 
 pub(crate) struct KemSecret {
@@ -241,15 +323,47 @@ pub enum RotationReason {
     Expired,
 }
 
-/// What an accepted exchange changes in the store; applied by the commit or
-/// written into the pickle the caller persists before it.
+/// What one write changes in the store beyond memory: the accepted
+/// exchanges folded into it, the generation it stores and its id. Written
+/// into the pickle the caller persists, and applied to memory by the commit.
 pub(crate) struct StoreDelta {
-    pub(crate) kem_key_id: String,
-    pub(crate) last_resort: bool,
-    pub(crate) tag: [u8; 32],
-    pub(crate) mark_used: bool,
+    /// One-time prekeys erased (`LR` = 0).
+    erased: HashSet<String>,
+    /// Replay entries added, by last-resort prekey, with the digest after.
+    added: HashMap<String, Added>,
+    /// The current pair becomes used.
+    mark_used: bool,
     pub(crate) generation: u64,
     pub(crate) write_id: [u8; 16],
+}
+
+struct Added {
+    tags: HashSet<[u8; 32]>,
+    digest: [u8; 32],
+}
+
+/// The write history after one more write: the newest [`WRITE_HISTORY`]
+/// ids, oldest first.
+fn with_write(writes: &[[u8; 16]], id: [u8; 16]) -> Vec<[u8; 16]> {
+    let skip = (writes.len() + 1).saturating_sub(WRITE_HISTORY);
+    writes
+        .iter()
+        .skip(skip)
+        .copied()
+        .chain(std::iter::once(id))
+        .collect()
+}
+
+impl StoreDelta {
+    pub(crate) fn new(generation: u64, write_id: [u8; 16]) -> Self {
+        Self {
+            erased: HashSet::new(),
+            added: HashMap::new(),
+            mark_used: false,
+            generation,
+            write_id,
+        }
+    }
 }
 
 /// The responder's ML-KEM prekey secrets (64-byte seeds, never an expanded
@@ -269,10 +383,18 @@ pub(crate) struct StoreDelta {
 pub struct PrekeyStore<K: Kem = DefaultKem> {
     pub(crate) secrets: HashMap<String, KemSecret>,
     made: u64,
+    /// The generation of the stored state this memory was loaded from or
+    /// last committed as.
     generation: u64,
+    /// Changes made in memory since then (not stored).
+    unwritten: u64,
     identity: Curve25519PublicKey,
-    last_accept: Option<[u8; 16]>,
+    /// Ids of the last [`WRITE_HISTORY`] writes, oldest first.
+    writes: Vec<[u8; 16]>,
     needs_retirement: bool,
+    /// Last-resort prekeys absent from the pickle whose replay rows were
+    /// passed in at load: rows to delete.
+    replay_rows_to_delete: Vec<String>,
     kem: PhantomData<K>,
 }
 
@@ -280,6 +402,7 @@ impl<K: Kem> fmt::Debug for PrekeyStore<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PrekeyStore")
             .field("generation", &self.generation)
+            .field("unwritten", &self.unwritten)
             .field("kem_prekeys", &self.secrets.len())
             .field("last_resort", &self.last_resort_ids())
             .field("needs_retirement", &self.needs_retirement)
@@ -294,9 +417,11 @@ impl<K: Kem> PrekeyStore<K> {
             secrets: HashMap::new(),
             made: 0,
             generation: 0,
+            unwritten: 0,
             identity: account.curve25519_key(),
-            last_accept: None,
+            writes: Vec::new(),
             needs_retirement: false,
+            replay_rows_to_delete: Vec::new(),
             kem: PhantomData,
         }
     }
@@ -306,15 +431,44 @@ impl<K: Kem> PrekeyStore<K> {
         self.identity
     }
 
-    /// The store's generation: incremented by every change to it, stored in
-    /// its pickle. It is the compare-and-swap value of the caller's writes:
-    /// a write of state derived from generation `g` succeeds only if the
-    /// stored generation is still `g` (README, "The responder's state").
+    /// The generation of the stored state this memory was loaded from, or
+    /// last committed as: the stored generation the next write must find
+    /// (compare-and-swap). A new store is at 0, which stands for "nothing
+    /// stored yet". Every write stores the next generation
+    /// ([`crate::PreparedBatch`]); changes in memory, to the account or to
+    /// this store, do not move it (README, "The responder's state").
     pub fn generation(&self) -> u64 {
         self.generation
     }
 
-    /// The generation the next change will have.
+    /// Whether this store changed in memory since it was loaded or last
+    /// committed (the account's own changes are not counted here; a write
+    /// carries the account as it is in memory either way).
+    pub fn has_unwritten_changes(&self) -> bool {
+        self.unwritten != 0
+    }
+
+    /// Changes in memory since the last load or commit: with the
+    /// generation, what tells a prepared write that this store moved.
+    pub(crate) fn unwritten(&self) -> u64 {
+        self.unwritten
+    }
+
+    /// Records a change in memory.
+    fn touch(&mut self) {
+        self.unwritten = self.unwritten.wrapping_add(1);
+    }
+
+    /// Last-resort prekeys that are not in the stored pickle but whose
+    /// replay rows were passed to [`PrekeyStore::from_pickle_with_replay`]:
+    /// the rows a rotation erased with their prekey and the caller's write
+    /// left behind. They were ignored at load; the caller deletes them.
+    /// Sorted; empty unless the store was loaded with separate rows.
+    pub fn replay_rows_to_delete(&self) -> &[String] {
+        &self.replay_rows_to_delete
+    }
+
+    /// The generation the next write will store.
     pub(crate) fn next_generation(&self) -> Result<u64, Error> {
         self.generation
             .checked_add(1)
@@ -329,20 +483,11 @@ impl<K: Kem> PrekeyStore<K> {
             .ok_or(Error::Exhausted)
     }
 
-    /// Records that the account changed outside this store (one-time keys
-    /// generated or marked published): increments the generation, so that
-    /// an accept prepared before the change no longer matches the stored
-    /// state. Call it with every change to the account that is persisted,
-    /// and persist the store with it. Returns the new generation.
-    pub fn record_account_change(&mut self) -> Result<u64, Error> {
-        self.generation = self.next_generation()?;
-        Ok(self.generation)
-    }
-
-    /// The id of the last accepted exchange written with this store
-    /// (crate-internal: a prepared exchange recognises its own write).
-    pub(crate) fn last_accept(&self) -> Option<[u8; 16]> {
-        self.last_accept
+    /// Whether one of the last [`WRITE_HISTORY`] writes stored with this
+    /// state has this id (crate-internal: a prepared write recognises its
+    /// own write after a reload).
+    pub(crate) fn has_write(&self, write_id: &[u8; 16]) -> bool {
+        self.writes.contains(write_id)
     }
 
     /// Whether the account's fallback keys no longer match this store's
@@ -411,11 +556,11 @@ impl<K: Kem> PrekeyStore<K> {
     /// key)`. It is unpublished until [`PrekeyStore::mark_published`].
     pub fn generate_one_time_prekey(&mut self, now: u64) -> Result<(String, Vec<u8>), Error> {
         check_time(now)?;
-        let (made, generation) = (self.next_made()?, self.next_generation()?);
+        let made = self.next_made()?;
         let (key_id, seed) = self.fresh()?;
         let public = K::public_from_seed(&seed).to_vec();
         self.insert(made, key_id.clone(), seed, now, None);
-        self.generation = generation;
+        self.touch();
         Ok((key_id, public))
     }
 
@@ -459,6 +604,7 @@ impl<K: Kem> PrekeyStore<K> {
         }
         if self.fallback_mismatch(account)? {
             self.needs_retirement = true;
+            self.touch();
             return Err(Error::NeedsRetirement);
         }
         Ok(())
@@ -473,10 +619,12 @@ impl<K: Kem> PrekeyStore<K> {
             Ok(Some(key)) => Ok(key),
             Ok(None) => {
                 self.needs_retirement = true;
+                self.touch();
                 Err(Error::Inconsistent("fallback key"))
             }
             Err(e) => {
                 self.needs_retirement = true;
+                self.touch();
                 Err(e)
             }
         }
@@ -503,7 +651,7 @@ impl<K: Kem> PrekeyStore<K> {
     ) -> Result<ReusableKeys, Error> {
         check_time(now)?;
         self.ready_to_rotate(account)?;
-        let (made, generation) = (self.next_made()?, self.next_generation()?);
+        let made = self.next_made()?;
         let (key_id, seed) = self.fresh()?;
         let kem_public = K::public_from_seed(&seed).to_vec();
         account.generate_fallback_key();
@@ -526,14 +674,9 @@ impl<K: Kem> PrekeyStore<K> {
             key_id.clone(),
             seed,
             now,
-            Some(Reusable {
-                fallback_key,
-                used: false,
-                retired_at: None,
-                seen: HashSet::new(),
-            }),
+            Some(Reusable::new(fallback_key)),
         );
-        self.generation = generation;
+        self.touch();
         Ok(ReusableKeys {
             kem_key_id: key_id,
             kem_public,
@@ -559,10 +702,9 @@ impl<K: Kem> PrekeyStore<K> {
         }) else {
             return Ok(None);
         };
-        let generation = self.next_generation()?;
         self.secrets.remove(&id);
         account.forget_fallback_key();
-        self.generation = generation;
+        self.touch();
         Ok(Some(id))
     }
 
@@ -582,7 +724,7 @@ impl<K: Kem> PrekeyStore<K> {
     ) -> Result<ReusableKeys, Error> {
         check_time(now)?;
         self.check_identity(account)?;
-        let (made, generation) = (self.next_made()?, self.next_generation()?);
+        let made = self.next_made()?;
         let (key_id, seed) = self.fresh()?;
         let kem_public = K::public_from_seed(&seed).to_vec();
         // The new key pushes the current one into the previous slot (and the
@@ -597,15 +739,10 @@ impl<K: Kem> PrekeyStore<K> {
             key_id.clone(),
             seed,
             now,
-            Some(Reusable {
-                fallback_key,
-                used: false,
-                retired_at: None,
-                seen: HashSet::new(),
-            }),
+            Some(Reusable::new(fallback_key)),
         );
         self.needs_retirement = false;
-        self.generation = generation;
+        self.touch();
         Ok(ReusableKeys {
             kem_key_id: key_id,
             kem_public,
@@ -665,11 +802,10 @@ impl<K: Kem> PrekeyStore<K> {
         if self.current().is_none_or(|(_, _, r)| r.used) {
             return Ok(());
         }
-        let generation = self.next_generation()?;
         if let Some(r) = self.current_mut() {
             r.used = true;
         }
-        self.generation = generation;
+        self.touch();
         Ok(())
     }
 
@@ -743,11 +879,10 @@ impl<K: Kem> PrekeyStore<K> {
         if self.secrets.values().all(|s| s.published) {
             return Ok(());
         }
-        let generation = self.next_generation()?;
         for s in self.secrets.values_mut() {
             s.published = true;
         }
-        self.generation = generation;
+        self.touch();
         Ok(())
     }
 
@@ -786,9 +921,8 @@ impl<K: Kem> PrekeyStore<K> {
         {
             return Ok(false);
         }
-        let generation = self.next_generation()?;
         self.secrets.remove(key_id);
-        self.generation = generation;
+        self.touch();
         Ok(true)
     }
 
@@ -811,7 +945,8 @@ impl<K: Kem> PrekeyStore<K> {
     }
 
     /// Every replay entry held, for a caller that stores the replay records
-    /// outside the pickle ([`PrekeyStore::pickle_without_replay`]), sorted.
+    /// outside the pickle
+    /// ([`crate::PreparedBatch::prekey_store_pickle_without_replay`]), sorted.
     pub fn replay_entries(&self) -> Vec<ReplayEntry> {
         let mut out: Vec<ReplayEntry> = self
             .secrets
@@ -861,32 +996,98 @@ impl<K: Kem> PrekeyStore<K> {
         last_resort: bool,
         fallback_key: Curve25519PublicKey,
     ) {
-        let reusable = last_resort.then(|| Reusable {
-            fallback_key,
-            used: false,
-            retired_at: None,
-            seen: HashSet::new(),
-        });
+        let reusable = last_resort.then(|| Reusable::new(fallback_key));
         let made = self.made + 1;
         self.insert(made, key_id.to_owned(), seed_box_from(seed), 0, reusable);
-        self.generation += 1;
+        self.touch();
     }
 
-    // ---- an accepted exchange -------------------------------------------------------
+    // ---- a write ----------------------------------------------------------------------
 
-    /// Puts an accepted exchange's changes into memory. The caller checked
-    /// that the store is at the generation the delta was prepared from.
-    pub(crate) fn apply(&mut self, delta: &StoreDelta) {
-        if delta.last_resort {
-            if let Some(r) = self
-                .secrets
-                .get_mut(&delta.kem_key_id)
-                .and_then(|s| s.reusable.as_mut())
-            {
-                r.seen.insert(delta.tag);
+    /// Steps 9.4 and 9.5 rerun for one exchange against this store with a
+    /// write's earlier exchanges folded in: the prekey is still held, as the
+    /// same kind, and no earlier exchange of the write erased it; for a
+    /// last-resort prekey, the entry is neither in its record nor added by
+    /// an earlier exchange of the write, and the record has room. Changes
+    /// nothing.
+    pub(crate) fn check_accept(
+        &self,
+        delta: &StoreDelta,
+        kem_key_id: &str,
+        made: u64,
+        last_resort: bool,
+        tag: &[u8; 32],
+    ) -> Result<(), Error> {
+        let secret = self
+            .secrets
+            .get(kem_key_id)
+            .filter(|s| {
+                s.made == made
+                    && s.reusable.is_some() == last_resort
+                    && !delta.erased.contains(kem_key_id)
+            })
+            .ok_or(Error::UnknownKemPrekey)?;
+        if let Some(r) = &secret.reusable {
+            let added = delta.added.get(kem_key_id);
+            if r.seen.contains(tag) || added.is_some_and(|a| a.tags.contains(tag)) {
+                return Err(Error::Replay);
             }
-        } else {
-            self.secrets.remove(&delta.kem_key_id);
+            if r.seen.len() + added.map_or(0, |a| a.tags.len()) >= MAX_REPLAY_RECORD {
+                return Err(Error::ReplayRecordFull);
+            }
+        }
+        Ok(())
+    }
+
+    /// Folds an exchange that [`PrekeyStore::check_accept`] passed into the
+    /// write: its seed erased or its entry added (with the record's digest
+    /// updated by that entry's term), and the current pair marked used if
+    /// the exchange used it.
+    pub(crate) fn fold_accept(
+        &self,
+        delta: &mut StoreDelta,
+        kem_key_id: &str,
+        tag: &[u8; 32],
+        mark_used: bool,
+    ) {
+        delta.mark_used |= mark_used;
+        let Some(secret) = self.secrets.get(kem_key_id) else {
+            return;
+        };
+        match &secret.reusable {
+            None => {
+                delta.erased.insert(kem_key_id.to_owned());
+            }
+            Some(r) => {
+                let added = delta
+                    .added
+                    .entry(kem_key_id.to_owned())
+                    .or_insert_with(|| Added {
+                        tags: HashSet::new(),
+                        digest: r.digest,
+                    });
+                add_mod_2_256(
+                    &mut added.digest,
+                    &replay_term(&replay_key(&secret.seed), tag),
+                );
+                added.tags.insert(*tag);
+            }
+        }
+    }
+
+    /// Puts a committed write into memory: the exchanges folded into it,
+    /// its generation and its id. The caller checked that memory is the
+    /// state the write was prepared from, so memory is now exactly what was
+    /// written and has no unwritten change.
+    pub(crate) fn apply(&mut self, delta: StoreDelta) {
+        for id in &delta.erased {
+            self.secrets.remove(id);
+        }
+        for (id, added) in delta.added {
+            if let Some(r) = self.secrets.get_mut(&id).and_then(|s| s.reusable.as_mut()) {
+                r.seen.extend(added.tags);
+                r.digest = added.digest;
+            }
         }
         if delta.mark_used {
             if let Some(r) = self.current_mut() {
@@ -894,46 +1095,43 @@ impl<K: Kem> PrekeyStore<K> {
             }
         }
         self.generation = delta.generation;
-        self.last_accept = Some(delta.write_id);
+        self.writes = with_write(&self.writes, delta.write_id);
+        self.unwritten = 0;
     }
 
     // ---- the pickles ----------------------------------------------------------------
 
-    /// The store as a serializable value, replay records included, for the
-    /// caller to keep with the account under the account's at-rest
-    /// encryption (section 13). Its size grows with the replay records (up
-    /// to 32 bytes × [`MAX_REPLAY_RECORD`] per last-resort prekey); see
-    /// [`PrekeyStore::pickle_without_replay`].
+    /// Known-answer and test builds only: a snapshot of the store, replay
+    /// records inline. It carries the store's generation unchanged, so it
+    /// is not a write: written over stored state, it would defeat the
+    /// compare-and-swap that every write relies on. Shipped builds write
+    /// only through [`crate::PreparedBatch`].
+    #[cfg(feature = "kat")]
     pub fn pickle(&self) -> PrekeyStorePickle {
         self.pickle_with(None, true)
     }
 
-    /// The store without its replay records: each last-resort prekey carries
-    /// only the count of its entries. Its size is bounded by the number of
-    /// prekeys held, not by the replay records, which the caller stores
-    /// separately ([`PrekeyStore::replay_entries`], one row per entry) and
-    /// passes back to [`PrekeyStore::from_pickle_with_replay`].
+    /// Known-answer and test builds only: a snapshot without the replay
+    /// records ([`PrekeyStore::pickle`] says why it is not a write).
+    #[cfg(feature = "kat")]
     pub fn pickle_without_replay(&self) -> PrekeyStorePickle {
         self.pickle_with(None, false)
     }
 
-    /// The pickle of this store, or of this store with `delta` applied.
+    /// The pickle of this store, or of this store with a write's `delta`
+    /// applied. Without the replay records (`inline_replay` false), each
+    /// last-resort prekey carries only their count and digest, and the
+    /// size is bounded by the prekeys held.
     pub(crate) fn pickle_with(
         &self,
         delta: Option<&StoreDelta>,
         inline_replay: bool,
     ) -> PrekeyStorePickle {
-        let erased = delta
-            .filter(|d| !d.last_resort)
-            .map(|d| d.kem_key_id.as_str());
-        let added = delta
-            .filter(|d| d.last_resort)
-            .map(|d| (d.kem_key_id.as_str(), d.tag));
         let mark_used = delta.is_some_and(|d| d.mark_used);
         let mut prekeys: Vec<PrekeyPickle> = self
             .secrets
             .iter()
-            .filter(|(id, _)| Some(id.as_str()) != erased)
+            .filter(|(id, _)| delta.is_none_or(|d| !d.erased.contains(id.as_str())))
             .map(|(id, s)| PrekeyPickle {
                 key_id: id.clone(),
                 seed: seed_box_from(&s.seed),
@@ -941,11 +1139,14 @@ impl<K: Kem> PrekeyStore<K> {
                 created_at: s.created_at,
                 published: s.published,
                 last_resort: s.reusable.as_ref().map(|r| {
-                    let add = added
-                        .filter(|(kid, tag)| *kid == id.as_str() && !r.seen.contains(tag))
-                        .map(|(_, tag)| tag);
+                    let added = delta.and_then(|d| d.added.get(id));
                     let replay = inline_replay.then(|| {
-                        let mut v: Vec<[u8; 32]> = r.seen.iter().copied().chain(add).collect();
+                        let mut v: Vec<[u8; 32]> = r
+                            .seen
+                            .iter()
+                            .chain(added.into_iter().flat_map(|a| a.tags.iter()))
+                            .copied()
+                            .collect();
                         v.sort_unstable();
                         v
                     });
@@ -953,7 +1154,8 @@ impl<K: Kem> PrekeyStore<K> {
                         fallback_key: r.fallback_key,
                         used: r.used || (mark_used && r.retired_at.is_none()),
                         retired_at: r.retired_at,
-                        replay_len: r.seen.len() + usize::from(add.is_some()),
+                        replay_len: r.seen.len() + added.map_or(0, |a| a.tags.len()),
+                        replay_digest: added.map_or(r.digest, |a| a.digest),
                         replay,
                     }
                 }),
@@ -965,7 +1167,10 @@ impl<K: Kem> PrekeyStore<K> {
             identity: self.identity,
             generation: delta.map_or(self.generation, |d| d.generation),
             made: self.made,
-            last_accept: delta.map_or(self.last_accept, |d| Some(d.write_id)),
+            writes: delta.map_or_else(
+                || self.writes.clone(),
+                |d| with_write(&self.writes, d.write_id),
+            ),
             prekeys,
         }
     }
@@ -976,7 +1181,7 @@ impl<K: Kem> PrekeyStore<K> {
     /// Refused: a malformed or out-of-range pickle ([`Error::Malformed`]); a
     /// store that belongs to another account, by identity key
     /// ([`Error::Inconsistent`]); a pickle made by
-    /// [`PrekeyStore::pickle_without_replay`] whose last-resort prekeys have
+    /// [`crate::PreparedBatch::prekey_store_pickle_without_replay`] whose last-resort prekeys have
     /// entries ([`Error::Malformed`]: use
     /// [`PrekeyStore::from_pickle_with_replay`]).
     ///
@@ -987,12 +1192,17 @@ impl<K: Kem> PrekeyStore<K> {
         Self::load(pickle, None, account)
     }
 
-    /// Restores a store from a pickle made by
-    /// [`PrekeyStore::pickle_without_replay`] and the replay entries the
-    /// caller stored separately. Each last-resort prekey must receive exactly
-    /// as many distinct entries as its pickle counts, and every entry must
-    /// name a last-resort prekey in the pickle; otherwise
-    /// [`Error::Inconsistent`]. Otherwise as [`PrekeyStore::from_pickle`].
+    /// Restores a store from a pickle written without the replay records
+    /// and the replay entries the caller stored separately (one row each).
+    /// Each last-resort prekey must receive exactly the set its pickle
+    /// binds: as many distinct entries as it counts, whose digest (a check
+    /// of which entries, not only of how many) is the one it stores;
+    /// otherwise
+    /// [`Error::Inconsistent`]. Rows naming a one-time prekey are
+    /// [`Error::Inconsistent`] too. Rows naming a prekey that is not in the
+    /// pickle at all (left behind when a rotation erased it) are ignored
+    /// and reported by [`PrekeyStore::replay_rows_to_delete`]. Otherwise as
+    /// [`PrekeyStore::from_pickle`].
     pub fn from_pickle_with_replay(
         pickle: PrekeyStorePickle,
         entries: impl IntoIterator<Item = ReplayEntry>,
@@ -1017,12 +1227,17 @@ impl<K: Kem> PrekeyStore<K> {
             identity,
             generation,
             made,
-            last_accept,
+            writes,
             prekeys,
             ..
         } = pickle;
         if made > MAX_COUNTER || generation > MAX_COUNTER {
             return Err(Error::Malformed("prekey store pickle: counter"));
+        }
+        if writes.len() > WRITE_HISTORY
+            || writes.iter().collect::<HashSet<_>>().len() != writes.len()
+        {
+            return Err(Error::Malformed("prekey store pickle: writes"));
         }
         if identity != account.curve25519_key() {
             return Err(Error::Inconsistent("identity key"));
@@ -1069,11 +1284,16 @@ impl<K: Kem> PrekeyStore<K> {
                     if seen.len() != l.replay_len {
                         return Err(Error::Inconsistent("replay entries: count"));
                     }
+                    let digest = replay_digest(&p.seed, &seen);
+                    if digest != l.replay_digest {
+                        return Err(Error::Inconsistent("replay entries: digest"));
+                    }
                     Some(Reusable {
                         fallback_key: l.fallback_key,
                         used: l.used,
                         retired_at: l.retired_at,
                         seen,
+                        digest,
                     })
                 }
             };
@@ -1098,9 +1318,19 @@ impl<K: Kem> PrekeyStore<K> {
                 return Err(Error::Malformed("prekey store pickle: key id"));
             }
         }
-        if entries.is_some_and(|rest| rest.values().any(|tags| !tags.is_empty())) {
-            return Err(Error::Inconsistent("replay entries: unknown prekey"));
+        // Rows left over: under a one-time prekey they cannot be explained;
+        // under a prekey the pickle does not hold, they outlived a rotation.
+        let mut replay_rows_to_delete = Vec::new();
+        for (kid, tags) in entries.into_iter().flatten() {
+            if tags.is_empty() {
+                continue;
+            }
+            if secrets.contains_key(&kid) {
+                return Err(Error::Inconsistent("replay entries: one-time prekey"));
+            }
+            replay_rows_to_delete.push(kid);
         }
+        replay_rows_to_delete.sort_unstable();
         // At most two last-resort prekeys: the current one and, only beside
         // it, the older previous one.
         match (current, retired) {
@@ -1117,9 +1347,11 @@ impl<K: Kem> PrekeyStore<K> {
             secrets,
             made,
             generation,
+            unwritten: 0,
             identity,
-            last_accept,
+            writes,
             needs_retirement: false,
+            replay_rows_to_delete,
             kem: PhantomData,
         };
         // A fallback key changed behind the store's back is recoverable:
@@ -1152,8 +1384,8 @@ pub struct PrekeyStorePickle {
     identity: Curve25519PublicKey,
     generation: u64,
     made: u64,
-    #[serde(with = "pickle::id16_opt")]
-    last_accept: Option<[u8; 16]>,
+    #[serde(with = "pickle::write_ids")]
+    writes: Vec<[u8; 16]>,
     prekeys: Vec<PrekeyPickle>,
 }
 
@@ -1178,6 +1410,10 @@ struct LastResortPickle {
     retired_at: Option<u64>,
     /// Entries in the replay record, whether inline or kept separately.
     replay_len: usize,
+    /// The record's digest ([`replay_digest`]): binds which entries, not
+    /// only how many.
+    #[serde(with = "pickle::b64_32")]
+    replay_digest: [u8; 32],
     /// The replay record inline, or `null` when the caller keeps it
     /// separately.
     #[serde(with = "pickle::replay_opt")]
@@ -1195,35 +1431,6 @@ impl fmt::Debug for PrekeyStorePickle {
 }
 
 impl PrekeyStorePickle {
-    /// A copy (seeds copied heap to heap).
-    pub(crate) fn duplicate(&self) -> Self {
-        Self {
-            version: Version,
-            identity: self.identity,
-            generation: self.generation,
-            made: self.made,
-            last_accept: self.last_accept,
-            prekeys: self
-                .prekeys
-                .iter()
-                .map(|p| PrekeyPickle {
-                    key_id: p.key_id.clone(),
-                    seed: seed_box_from(&p.seed),
-                    made: p.made,
-                    created_at: p.created_at,
-                    published: p.published,
-                    last_resort: p.last_resort.as_ref().map(|l| LastResortPickle {
-                        fallback_key: l.fallback_key,
-                        used: l.used,
-                        retired_at: l.retired_at,
-                        replay_len: l.replay_len,
-                        replay: l.replay.clone(),
-                    }),
-                })
-                .collect(),
-        }
-    }
-
     /// The generation of the store this pickle holds.
     pub fn generation(&self) -> u64 {
         self.generation
@@ -1297,13 +1504,17 @@ impl DevicePickle {
     }
 }
 
-/// Pickles an account and its prekey store together, replay records inline.
+/// Known-answer and test builds only: a snapshot of an account and its
+/// prekey store together, replay records inline. Not a write (see
+/// [`PrekeyStore::pickle`]).
+#[cfg(feature = "kat")]
 pub fn pickle_device<K: Kem>(account: &Account, store: &PrekeyStore<K>) -> DevicePickle {
     DevicePickle::new(account.pickle(), store.pickle())
 }
 
-/// Pickles an account and its prekey store together, replay records left
-/// out ([`PrekeyStore::pickle_without_replay`]).
+/// Known-answer and test builds only: a snapshot of an account and its
+/// prekey store, replay records left out. Not a write.
+#[cfg(feature = "kat")]
 pub fn pickle_device_without_replay<K: Kem>(
     account: &Account,
     store: &PrekeyStore<K>,

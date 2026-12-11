@@ -9,7 +9,7 @@ mod common;
 use common::*;
 use pqolm::*;
 use serde_json::{json, Value};
-use vodozemac::olm::{OlmMessage, PreKeyMessage, Session};
+use vodozemac::olm::{Account, OlmMessage, PreKeyMessage, Session};
 
 /// A sent first message, kept to replay later.
 struct Sent {
@@ -375,8 +375,40 @@ fn malformed_store_pickles_are_refused() {
             edit(&good, |v| v["identity"] = json!("not a key")),
         ),
         (
-            "an undecodable last write",
-            edit(&good, |v| v["last_accept"] = json!("AAAA")),
+            "an undecodable write id",
+            edit(&good, |v| v["writes"][0] = json!("AAAA")),
+        ),
+        (
+            "a repeated write id",
+            edit(&good, |v| {
+                let first = v["writes"][0].clone();
+                v["writes"].as_array_mut().unwrap().push(first);
+            }),
+        ),
+        (
+            "more write ids than the history keeps",
+            edit(&good, |v| {
+                v["writes"] = json!((0..=WRITE_HISTORY)
+                    .map(|i| vodozemac::base64_encode([i as u8; 16]))
+                    .collect::<Vec<_>>());
+            }),
+        ),
+        (
+            "an undecodable replay digest",
+            edit(&good, |v| {
+                let i = lr_index(v, true);
+                v["prekeys"][i]["last_resort"]["replay_digest"] = json!("AAAA");
+            }),
+        ),
+        (
+            "no replay digest",
+            edit(&good, |v| {
+                let i = lr_index(v, true);
+                v["prekeys"][i]["last_resort"]
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("replay_digest");
+            }),
         ),
         (
             "an undecodable fallback key",
@@ -643,11 +675,19 @@ fn counters_and_times_out_of_range_are_refused_without_overflow() {
             Error::Malformed("prekey store pickle: counter")
         );
     }
-    for (made, generation) in [(MAX_COUNTER, 1), (1, MAX_COUNTER)] {
-        let top = edit(&j, |v| {
-            v["prekeys"]["made"] = json!(made);
-            v["prekeys"]["generation"] = json!(generation);
-        });
+    // The generation at the top: changes in memory still work (they do not
+    // move it), and the write that would pass it is refused.
+    let top = edit(&j, |v| v["prekeys"]["generation"] = json!(MAX_COUNTER));
+    let (acct, mut store): (_, PrekeyStore) =
+        unpickle_device(DevicePickle::from_json(&top).unwrap()).unwrap();
+    store.generate_one_time_prekey(NOW).unwrap();
+    assert_eq!(
+        PreparedBatch::new(&acct, &store).unwrap_err(),
+        Error::Exhausted
+    );
+    // The creation counter at the top: the next prekey is refused.
+    {
+        let top = edit(&j, |v| v["prekeys"]["made"] = json!(MAX_COUNTER));
         let (mut acct, mut store): (_, PrekeyStore) =
             unpickle_device(DevicePickle::from_json(&top).unwrap()).unwrap();
         let before = store.pickle().to_json().unwrap();
@@ -878,20 +918,36 @@ fn replay_records_can_be_kept_outside_the_pickle() {
             "{name}"
         );
     }
-    let unknown = vec![ReplayEntry {
-        kem_key_id: "no such prekey".into(),
-        tag: [1; 32],
-    }];
-    let mut all = rows.clone();
-    all.extend(unknown);
+    // One row swapped for another value, the count unchanged: the digest
+    // binds which rows, so this is refused (the reviewer's probe: before,
+    // the swapped row loaded and the original message was accepted again).
+    let mut swapped = rows.clone();
+    swapped[0].tag = [7; 32];
     assert_eq!(
         unpickle_device_with_replay::<pqolm::kem::DefaultKem>(
             DevicePickle::from_json(&lean).unwrap(),
-            all
+            swapped
         )
         .map(|_| ())
         .unwrap_err(),
-        Error::Inconsistent("replay entries: unknown prekey")
+        Error::Inconsistent("replay entries: digest")
+    );
+    // Rows under a prekey the pickle does not hold (left behind by a
+    // rotation) are ignored and reported as rows to delete.
+    let mut all = rows.clone();
+    for tag in [[1; 32], [2; 32]] {
+        all.push(ReplayEntry {
+            kem_key_id: "gone".into(),
+            tag,
+        });
+    }
+    let (_, store): (_, PrekeyStore) =
+        unpickle_device_with_replay(DevicePickle::from_json(&lean).unwrap(), all).unwrap();
+    assert_eq!(store.replay_rows_to_delete(), ["gone".to_owned()]);
+    assert_eq!(
+        store.replay_entries(),
+        rows,
+        "the leftover rows are not loaded"
     );
     // A full pickle given rows as well is refused: one source only.
     assert!(matches!(
@@ -907,7 +963,11 @@ fn replay_records_can_be_kept_outside_the_pickle() {
     let p = prepared(&alice, &bob, &m, &id, &o.kem_ciphertext).unwrap();
     let row = p.changes().replay_entry.clone().unwrap();
     assert_eq!(row.kem_key_id, id);
-    let lean_after = p.device_pickle_without_replay().to_json().unwrap();
+    let lean_after = p
+        .device_pickle_without_replay(&bob.store)
+        .unwrap()
+        .to_json()
+        .unwrap();
     let mut rows_after = rows.clone();
     rows_after.push(row);
     let (acct, store): (_, PrekeyStore) =
@@ -928,55 +988,99 @@ fn replay_records_can_be_kept_outside_the_pickle() {
     let _ = accepted;
 }
 
+/// Writes `bob`'s memory as it is (a batch with no exchange) and commits it;
+/// returns the generation written.
+fn write_all(bob: &mut Dev) -> u64 {
+    let batch: PreparedBatch = PreparedBatch::new(&bob.acct, &bob.store).unwrap();
+    assert!(batch.is_current(&bob.acct, &bob.store));
+    let g = batch.generation();
+    assert!(batch
+        .commit(&mut bob.acct, &mut bob.store)
+        .unwrap()
+        .is_empty());
+    g
+}
+
 #[test]
-fn every_change_to_the_store_moves_its_generation_and_a_no_op_does_not() {
+fn a_write_moves_the_generation_and_a_change_in_memory_does_not() {
     let (alice, mut bob) = (Dev::new("@a:x", "A"), Dev::new("@b:y", "B"));
-    let mut g = bob.store.generation();
-    assert_eq!(g, 0);
-    let moved = |bob: &Dev, g: &mut u64, what: &str| {
-        assert_eq!(bob.store.generation(), *g + 1, "{what}");
-        *g = bob.store.generation();
+    assert_eq!(bob.store.generation(), 0, "nothing stored yet");
+    assert!(!bob.store.has_unwritten_changes());
+    // Each change is unwritten, leaves the generation alone, and makes an
+    // earlier batch stale; the next write stores generation + 1 and clears it.
+    let changed = |bob: &mut Dev, what: &str| {
+        let g = bob.store.generation();
+        assert!(bob.store.has_unwritten_changes(), "{what}");
+        assert_eq!(write_all(bob), g + 1, "{what}");
+        assert_eq!(bob.store.generation(), g + 1, "{what}");
+        assert!(!bob.store.has_unwritten_changes(), "{what}");
     };
+    let unchanged = |bob: &Dev, what: &str| {
+        assert!(!bob.store.has_unwritten_changes(), "{what}");
+    };
+    let before: PreparedBatch = PreparedBatch::new(&bob.acct, &bob.store).unwrap();
     let (one, _) = bob.store.generate_one_time_prekey(NOW).unwrap();
-    moved(&bob, &mut g, "one-time prekey");
+    assert!(
+        !before.is_current(&bob.acct, &bob.store),
+        "a change makes it stale"
+    );
+    assert_eq!(
+        bob.store.generation(),
+        0,
+        "a change in memory is not a write"
+    );
+    changed(&mut bob, "one-time prekey");
     bob.store.rotate_reusable_keys(&mut bob.acct, NOW).unwrap();
-    moved(&bob, &mut g, "rotation");
+    changed(&mut bob, "rotation");
     bob.store.mark_published().unwrap();
-    moved(&bob, &mut g, "published");
+    changed(&mut bob, "published");
     bob.store.mark_published().unwrap();
-    assert_eq!(bob.store.generation(), g, "nothing left to publish");
+    unchanged(&bob, "nothing left to publish");
     bob.store.mark_reusable_keys_used().unwrap();
-    moved(&bob, &mut g, "used");
+    changed(&mut bob, "used");
     bob.store.mark_reusable_keys_used().unwrap();
-    assert_eq!(bob.store.generation(), g, "already used");
+    unchanged(&bob, "already used");
     assert!(bob.store.remove_one_time_prekey(&one).unwrap());
-    moved(&bob, &mut g, "removed");
+    changed(&mut bob, "removed");
     assert!(!bob.store.remove_one_time_prekey(&one).unwrap());
-    assert_eq!(bob.store.generation(), g, "nothing removed");
-    bob.store.record_account_change().unwrap();
-    moved(&bob, &mut g, "account change");
+    unchanged(&bob, "nothing removed");
     bob.store
         .rotate_reusable_keys(&mut bob.acct, NOW + 1)
         .unwrap();
-    moved(&bob, &mut g, "second rotation");
+    changed(&mut bob, "second rotation");
     assert_eq!(
         bob.store
             .erase_expired_reusable_keys(&mut bob.acct, NOW + 2)
             .unwrap(),
         None
     );
-    assert_eq!(bob.store.generation(), g, "nothing expired");
+    unchanged(&bob, "nothing expired");
     bob.store
         .erase_expired_reusable_keys(&mut bob.acct, NOW + 1 + REUSABLE_GRACE_SECS)
         .unwrap()
         .unwrap();
-    moved(&bob, &mut g, "erased");
+    changed(&mut bob, "erased");
     bob.store.retire_after_restore(&mut bob.acct, NOW).unwrap();
-    moved(&bob, &mut g, "retired");
+    changed(&mut bob, "retired");
     bob.acct.mark_keys_as_published();
     bob.store.mark_published().unwrap();
-    moved(&bob, &mut g, "published");
+    changed(&mut bob, "published");
+
+    // An account change needs no report: a batch made before it is stale,
+    // and the next write carries the account as it is in memory.
+    let before: PreparedBatch = PreparedBatch::new(&bob.acct, &bob.store).unwrap();
+    let new_key = bob.acct.generate_one_time_keys(1).created[0];
+    assert!(!before.is_current(&bob.acct, &bob.store));
+    let batch: PreparedBatch = PreparedBatch::new(&bob.acct, &bob.store).unwrap();
+    let written = Account::from_pickle(batch.account_pickle());
+    assert!(written.find_one_time_key(&new_key).is_some());
+    let g = bob.store.generation();
+    batch.commit(&mut bob.acct, &mut bob.store).unwrap();
+    assert_eq!(bob.store.generation(), g + 1);
+
+    // An accept is a write too.
     let (o, m, id) = start(&alice, &mut bob, false, false);
+    write_all(&mut bob);
     let g0 = bob.store.generation();
     accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap();
     assert_eq!(bob.store.generation(), g0 + 1, "accept");
@@ -986,6 +1090,7 @@ fn every_change_to_the_store_moves_its_generation_and_a_no_op_does_not() {
     assert_eq!(pickle.generation(), g0 + 1);
     let (_, store): (_, PrekeyStore) = unpickle_device(pickle).unwrap();
     assert_eq!(store.generation(), g0 + 1);
+    assert!(!store.has_unwritten_changes());
 }
 
 // ---- the session record -----------------------------------------------------------------
@@ -1075,4 +1180,103 @@ fn a_malformed_or_foreign_session_record_is_refused() {
             "{name}"
         );
     }
+}
+
+// ---- mutated pickles (the reviewer's probe, kept) ---------------------------------------
+
+fn leaf_paths(v: &Value, path: Vec<String>, out: &mut Vec<Vec<String>>) {
+    match v {
+        Value::Object(m) => {
+            for (k, x) in m {
+                if k == "account" {
+                    continue; // vodozemac's
+                }
+                let mut p = path.clone();
+                p.push(k.clone());
+                leaf_paths(x, p, out);
+            }
+        }
+        Value::Array(a) if a.len() < 20 => {
+            for (i, x) in a.iter().enumerate() {
+                let mut p = path.clone();
+                p.push(i.to_string());
+                leaf_paths(x, p, out);
+            }
+        }
+        _ => out.push(path),
+    }
+}
+
+fn at_path<'a>(v: &'a mut Value, p: &[String]) -> &'a mut Value {
+    p.iter()
+        .fold(v, |v, k| match (k.parse::<usize>(), v.is_array()) {
+            (Ok(i), true) => &mut v[i],
+            _ => &mut v[k.as_str()],
+        })
+}
+
+/// Every scalar of a mid-life device pickle (store side) replaced by each of
+/// a set of awkward values: loading and then every operation either refuses
+/// or works, and nothing panics.
+#[test]
+fn mutated_pickles_never_panic() {
+    let (_, mut bob, _) = mid_life();
+    bob.store.generate_one_time_prekey(NOW).unwrap();
+    let base: Value =
+        serde_json::from_str(&pickle_device(&bob.acct, &bob.store).to_json().unwrap()).unwrap();
+    let mut paths = Vec::new();
+    leaf_paths(&base, Vec::new(), &mut paths);
+    let values = [
+        json!(0),
+        json!(1),
+        json!(MAX_TIME),
+        json!(MAX_TIME + 1),
+        json!(MAX_COUNTER),
+        json!(MAX_COUNTER + 1),
+        json!(u64::MAX),
+        json!(true),
+        json!(null),
+        json!(-1),
+        json!("AAAA"),
+        json!([]),
+    ];
+    let (mut tried, mut loaded) = (0, 0);
+    for p in &paths {
+        for v in &values {
+            let mut j = base.clone();
+            *at_path(&mut j, p) = v.clone();
+            let s = j.to_string();
+            tried += 1;
+            let r = std::panic::catch_unwind(|| {
+                let Ok(dp) = DevicePickle::from_json(&s) else {
+                    return false;
+                };
+                let Ok((mut a, mut st)) = unpickle_device::<pqolm::kem::DefaultKem>(dp) else {
+                    return false;
+                };
+                for now in [0, NOW, MAX_TIME] {
+                    let _ = st.rotation_due(now);
+                    let _ = st.next_deadline();
+                    let _ = st.erase_expired_reusable_keys(&mut a, now);
+                    let _ = st.generate_one_time_prekey(now);
+                    let _ = st.mark_published();
+                    let _ = st.mark_reusable_keys_used();
+                    let _ = st.rotate_reusable_keys(&mut a, now);
+                    let _ = st.retire_after_restore(&mut a, now);
+                    let _ = st.check_consistency(&a);
+                    if let Ok(b) = PreparedBatch::new(&a, &st) {
+                        let _ = b.device_pickle(&st).map(|p| p.to_json());
+                        let _ = b.commit(&mut a, &mut st);
+                    }
+                }
+                true
+            });
+            match r {
+                Ok(true) => loaded += 1,
+                Ok(false) => {}
+                Err(_) => panic!("panic at {p:?} = {v}"),
+            }
+        }
+    }
+    assert!(tried > 500 && loaded > 0, "tried {tried}, loaded {loaded}");
 }

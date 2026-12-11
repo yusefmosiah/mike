@@ -186,28 +186,55 @@ pub(crate) mod replay_opt {
     }
 }
 
-/// Serde for an optional 16-byte value as unpadded base64.
-pub(crate) mod id16_opt {
+fn fixed_b64<const N: usize, E: de::Error>(s: &str) -> Result<[u8; N], E> {
+    vodozemac::base64_decode(s)
+        .ok()
+        .and_then(|b| <[u8; N]>::try_from(b.as_slice()).ok())
+        .ok_or_else(|| E::custom(format_args!("{N}-byte value")))
+}
+
+/// Serde for a list of 16-byte write ids, each as unpadded base64. The
+/// length is checked by the store when it loads.
+pub(crate) mod write_ids {
     use super::*;
 
-    pub(crate) fn serialize<S: Serializer>(v: &Option<[u8; 16]>, s: S) -> Result<S::Ok, S::Error> {
-        match v {
-            Some(v) => s.serialize_str(&vodozemac::base64_encode(v)),
-            None => s.serialize_none(),
-        }
+    pub(crate) fn serialize<S: Serializer>(ids: &[[u8; 16]], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(ids.iter().map(vodozemac::base64_encode))
     }
 
-    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Option<[u8; 16]>, D::Error> {
-        Option::<String>::deserialize(d)?
-            .map(|s| {
-                vodozemac::base64_decode(&s)
-                    .ok()
-                    .and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
-                    .ok_or_else(|| de::Error::custom("16-byte id"))
-            })
-            .transpose()
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 16]>, D::Error> {
+        struct V;
+        impl<'de> Visitor<'de> for V {
+            type Value = Vec<[u8; 16]>;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "at most {} write ids", crate::store::WRITE_HISTORY)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::new();
+                while let Some(s) = seq.next_element::<String>()? {
+                    // Bounded while reading: a long list is refused here.
+                    if out.len() == crate::store::WRITE_HISTORY {
+                        return Err(de::Error::invalid_length(out.len() + 1, &self));
+                    }
+                    out.push(fixed_b64::<16, A::Error>(&s)?);
+                }
+                Ok(out)
+            }
+        }
+        d.deserialize_seq(V)
+    }
+}
+
+/// Serde for a 32-byte public value as unpadded base64.
+pub(crate) mod b64_32 {
+    use super::*;
+
+    pub(crate) fn serialize<S: Serializer>(v: &[u8; 32], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&vodozemac::base64_encode(v))
+    }
+
+    pub(crate) fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; 32], D::Error> {
+        fixed_b64::<32, D::Error>(&String::deserialize(d)?)
     }
 }
 

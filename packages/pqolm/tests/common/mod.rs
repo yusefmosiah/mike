@@ -140,6 +140,17 @@ pub fn start(
     last_resort: bool,
     fallback: bool,
 ) -> (Outbound, PreKeyMessage, String) {
+    start_with(alice, bob, last_resort, fallback, "room key")
+}
+
+/// [`start`] with a chosen first message.
+pub fn start_with(
+    alice: &Dev,
+    bob: &mut Dev,
+    last_resort: bool,
+    fallback: bool,
+    text: &str,
+) -> (Outbound, PreKeyMessage, String) {
     let dev = bob.verified();
     let otk =
         CurveOneTimeKey::from_signed_json(&if fallback { bob.fallback() } else { bob.otk() }, &dev)
@@ -147,7 +158,7 @@ pub fn start(
     let (id, obj, _) = bob.kem(last_resort);
     let kem = KemPrekey::from_signed_json(&obj, &id, &dev).unwrap();
     let mut o = create_outbound(&alice.acct, &alice.user, &alice.device, &dev, &otk, &kem).unwrap();
-    let m = first(&mut o, "room key");
+    let m = first(&mut o, text);
     (o, m, id)
 }
 

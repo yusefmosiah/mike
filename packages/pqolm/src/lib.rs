@@ -17,6 +17,7 @@ pub mod kem;
 mod pickle;
 mod schedule;
 mod store;
+#[cfg(feature = "wasm")]
 mod web;
 
 #[cfg(feature = "kat")]
@@ -30,12 +31,14 @@ use schedule::{schedule, Transcript};
 
 pub use schedule::Party;
 pub use store::{
-    fallback_keys, is_fallback_key, pickle_device, pickle_device_without_replay, supply_shortfall,
-    unpickle_device, unpickle_device_with_replay, DevicePickle, FallbackKeys, PrekeyStore,
-    PrekeyStorePickle, ReplayEntry, ReusableKeys, RotationReason, DEVICE_PICKLE_VERSION,
-    MAX_COUNTER, MAX_TIME, PREKEY_STORE_PICKLE_VERSION, REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS,
-    ROTATE_AFTER_USE_SECS, SUPPLY_LOW_WATER, SUPPLY_TARGET,
+    fallback_keys, is_fallback_key, supply_shortfall, unpickle_device, unpickle_device_with_replay,
+    DevicePickle, FallbackKeys, PrekeyStore, PrekeyStorePickle, ReplayEntry, ReusableKeys,
+    RotationReason, DEVICE_PICKLE_VERSION, MAX_COUNTER, MAX_TIME, PREKEY_STORE_PICKLE_VERSION,
+    REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS, ROTATE_AFTER_USE_SECS, SUPPLY_LOW_WATER,
+    SUPPLY_TARGET, WRITE_HISTORY,
 };
+#[cfg(feature = "kat")]
+pub use store::{pickle_device, pickle_device_without_replay};
 
 use std::fmt;
 use std::marker::PhantomData;
@@ -1054,9 +1057,8 @@ impl<K: Kem> PendingInbound<K> {
         self.session.session_id()
     }
 
-    /// Step 11 against the caller's current state: checks that this exchange
-    /// can still be accepted from `account` and `store` as they are now, and
-    /// returns the state to persist.
+    /// Step 11 against the caller's current state, as a write of its own: a
+    /// [`PreparedBatch`] of this one exchange ([`PreparedInbound`]).
     ///
     /// The checks are those of steps 9.2 to 9.6 that depend on the state,
     /// rerun: `account` is the store's and the one this exchange was read
@@ -1075,143 +1077,182 @@ impl<K: Kem> PendingInbound<K> {
         account: &Account,
         store: &PrekeyStore<K>,
     ) -> Result<PreparedInbound<K>, (Error, Self)> {
-        match self.check_and_build(account, store) {
-            Ok(built) => Ok(built.with(self)),
+        let mut state = match WriteState::new(account, store) {
+            Ok(state) => state,
+            Err(e) => return Err((e, self)),
+        };
+        match state.fold(store, &self) {
+            Ok(changes) => Ok(PreparedInbound {
+                state,
+                entry: BatchEntry {
+                    pending: self,
+                    changes,
+                },
+            }),
             Err(e) => Err((e, self)),
         }
     }
+}
 
-    fn check_and_build(&self, account: &Account, store: &PrekeyStore<K>) -> Result<Built, Error> {
-        if account.curve25519_key() != self.identity || store.identity_key() != self.identity {
+/// What a write is made of, apart from its exchanges: the state it was
+/// prepared from, the account after the exchanges, and the store's delta.
+struct WriteState<K: Kem> {
+    identity: Curve25519PublicKey,
+    base_generation: u64,
+    base_unwritten: u64,
+    account_digest: [u8; 32],
+    fallback_keys: FallbackKeys,
+    current_last_resort: Option<String>,
+    next_account: Account,
+    delta: StoreDelta,
+    kem: PhantomData<K>,
+}
+
+impl<K: Kem> WriteState<K> {
+    fn new(account: &Account, store: &PrekeyStore<K>) -> Result<Self, Error> {
+        let identity = account.curve25519_key();
+        if store.identity_key() != identity {
             return Err(Error::Inconsistent("identity key"));
         }
-        let secret = store
-            .secrets
-            .get(&self.kem_key_id)
-            .filter(|s| s.made == self.kem_made && s.reusable.is_some() == self.last_resort)
-            .ok_or(Error::UnknownKemPrekey)?;
-        if let Some(r) = &secret.reusable {
-            if r.seen.contains(&self.tag) {
-                return Err(Error::Replay);
-            }
-            if r.seen.len() >= MAX_REPLAY_RECORD {
-                return Err(Error::ReplayRecordFull);
-            }
-        }
-        account
-            .find_one_time_key(&self.one_time_key)
-            .ok_or(Error::UnknownOneTimeKey)?;
-        // The account after step 11, built from the account as it is now.
-        let mut next_account = copy_account(account);
-        if next_account
-            .remove_one_time_key(self.one_time_key)
-            .is_none()
-            != self.one_time_fallback
-        {
-            // A key does not change kind; refuse rather than guess.
-            return Err(Error::UnknownOneTimeKey);
-        }
-        let current_fallback = fallback_keys(account)?.current;
-        let reusable_keys_used = (self.one_time_fallback
-            && current_fallback == Some(self.one_time_key))
-            || (self.last_resort
-                && store.current_last_resort_id() == Some(self.kem_key_id.as_str()));
-        let account_digest = account_digest(account).ok_or(Error::Malformed("account pickle"))?;
-        let delta = StoreDelta {
-            kem_key_id: self.kem_key_id.clone(),
-            last_resort: self.last_resort,
-            tag: self.tag,
-            mark_used: reusable_keys_used,
-            generation: store.next_generation()?,
-            write_id: *random::<16>()?,
-        };
-        let store_pickle = store.pickle_with(Some(&delta), false);
-        let changes = InboundChanges {
-            removed_one_time_key: (!self.one_time_fallback).then_some(self.one_time_key),
-            erased_kem_prekey: (!self.last_resort).then(|| self.kem_key_id.clone()),
-            replay_entry: self.last_resort.then(|| ReplayEntry {
-                kem_key_id: self.kem_key_id.clone(),
-                tag: self.tag,
-            }),
-            reusable_keys_used,
-        };
-        Ok(Built {
+        Ok(Self {
+            identity,
             base_generation: store.generation(),
-            account_digest,
-            next_account,
-            store_pickle,
-            delta,
-            changes,
+            base_unwritten: store.unwritten(),
+            account_digest: account_digest(account).ok_or(Error::Malformed("account pickle"))?,
+            fallback_keys: fallback_keys(account)?,
+            current_last_resort: store.current_last_resort_id().map(str::to_owned),
+            next_account: copy_account(account),
+            delta: StoreDelta::new(store.next_generation()?, *random::<16>()?),
+            kem: PhantomData,
         })
     }
-}
 
-/// What [`PendingInbound::prepare`] builds.
-struct Built {
-    base_generation: u64,
-    account_digest: [u8; 32],
-    next_account: Account,
-    store_pickle: PrekeyStorePickle,
-    delta: StoreDelta,
-    changes: InboundChanges,
-}
+    /// `store` is the state this write was prepared from (the account is
+    /// checked by digest in [`WriteState::is_current`]).
+    fn is_base(&self, store: &PrekeyStore<K>) -> bool {
+        store.generation() == self.base_generation
+            && store.unwritten() == self.base_unwritten
+            && store.identity_key() == self.identity
+    }
 
-impl Built {
-    fn with<K: Kem>(self, pending: PendingInbound<K>) -> PreparedInbound<K> {
-        PreparedInbound {
-            pending,
-            base_generation: self.base_generation,
-            account_digest: self.account_digest,
-            next_account: self.next_account,
-            store_pickle: self.store_pickle,
-            delta: self.delta,
-            changes: self.changes,
+    fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool {
+        self.is_base(store) && account_digest(account) == Some(self.account_digest)
+    }
+
+    /// Steps 9.4 to 9.6 rerun for `p` against the state with this write's
+    /// earlier exchanges folded in, then step 11 folded in. Nothing changes
+    /// on refusal.
+    fn fold(
+        &mut self,
+        store: &PrekeyStore<K>,
+        p: &PendingInbound<K>,
+    ) -> Result<InboundChanges, Error> {
+        if p.identity != self.identity {
+            return Err(Error::Inconsistent("identity key"));
         }
+        if !self.is_base(store) {
+            return Err(Error::Stale);
+        }
+        store.check_accept(
+            &self.delta,
+            &p.kem_key_id,
+            p.kem_made,
+            p.last_resort,
+            &p.tag,
+        )?;
+        // 9.6 against the account after the earlier exchanges. Accepts only
+        // remove one-time keys, so the fallback keys read at the start
+        // still hold. A key does not change kind; refuse rather than guess.
+        if self
+            .next_account
+            .find_one_time_key(&p.one_time_key)
+            .is_none()
+            || self.fallback_keys.contains(&p.one_time_key) != p.one_time_fallback
+        {
+            return Err(Error::UnknownOneTimeKey);
+        }
+        if !p.one_time_fallback
+            && self
+                .next_account
+                .remove_one_time_key(p.one_time_key)
+                .is_none()
+        {
+            // Held and not a fallback key, so it is a one-time key.
+            return Err(Error::UnknownOneTimeKey);
+        }
+        let reusable_keys_used = (p.one_time_fallback
+            && self.fallback_keys.current == Some(p.one_time_key))
+            || (p.last_resort
+                && self.current_last_resort.as_deref() == Some(p.kem_key_id.as_str()));
+        store.fold_accept(&mut self.delta, &p.kem_key_id, &p.tag, reusable_keys_used);
+        Ok(InboundChanges {
+            removed_one_time_key: (!p.one_time_fallback).then_some(p.one_time_key),
+            erased_kem_prekey: (!p.last_resort).then(|| p.kem_key_id.clone()),
+            replay_entry: p.last_resort.then(|| ReplayEntry {
+                kem_key_id: p.kem_key_id.clone(),
+                tag: p.tag,
+            }),
+            reusable_keys_used,
+        })
+    }
+
+    fn store_pickle(
+        &self,
+        store: &PrekeyStore<K>,
+        inline_replay: bool,
+    ) -> Result<PrekeyStorePickle, Error> {
+        if !self.is_base(store) {
+            return Err(Error::Stale);
+        }
+        Ok(store.pickle_with(Some(&self.delta), inline_replay))
+    }
+
+    fn device_pickle(
+        &self,
+        store: &PrekeyStore<K>,
+        inline_replay: bool,
+    ) -> Result<DevicePickle, Error> {
+        Ok(DevicePickle::new(
+            self.next_account.pickle(),
+            self.store_pickle(store, inline_replay)?,
+        ))
+    }
+
+    /// The in-memory commit: `account` and `store` must be the state this
+    /// was prepared from.
+    #[allow(clippy::result_large_err)]
+    fn commit(self, account: &mut Account, store: &mut PrekeyStore<K>) -> Result<(), Self> {
+        if !self.is_current(account, store) {
+            return Err(self);
+        }
+        *account = self.next_account;
+        store.apply(self.delta);
+        Ok(())
+    }
+
+    fn landed(&self, store: &PrekeyStore<K>) -> bool {
+        store.identity_key() == self.identity && store.has_write(&self.delta.write_id)
     }
 }
 
-/// An accepted exchange checked against the state it was prepared from, with
-/// that state after step 11 ready to persist. The only value that gives out
-/// state to write.
-///
-/// The caller, holding its lock (section 9) from [`create_inbound`] to the
-/// commit:
-///
-/// 1. calls [`PreparedInbound::is_current`] immediately before writing, and
-///    if it is false does not write (`into_pending`, then prepare again);
-/// 2. writes the account pickle, the store pickle, the session pickle and the
-///    record in one transaction that succeeds only if the stored generation
-///    is still [`PreparedInbound::base_generation`], and stores
-///    [`PreparedInbound::generation`];
-/// 3. after that transaction committed, calls [`PreparedInbound::commit`].
-///
-/// If the transaction failed because the stored generation moved, the
-/// caller reloads the stored state and prepares again (or reruns
-/// [`create_inbound`] for the same message). Dropping this value instead
-/// spends nothing. README, "The responder's state", has the whole protocol.
-pub struct PreparedInbound<K: Kem = DefaultKem> {
+/// One accepted exchange of a write: its session, record and changes, and
+/// its plaintext for the write's own transaction only.
+pub struct BatchEntry<K: Kem = DefaultKem> {
     pending: PendingInbound<K>,
-    base_generation: u64,
-    account_digest: [u8; 32],
-    next_account: Account,
-    store_pickle: PrekeyStorePickle,
-    delta: StoreDelta,
     changes: InboundChanges,
 }
 
-impl<K: Kem> fmt::Debug for PreparedInbound<K> {
+impl<K: Kem> fmt::Debug for BatchEntry<K> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PreparedInbound")
+        f.debug_struct("BatchEntry")
             .field("session_id", &self.pending.session.session_id())
             .field("record", &self.pending.record)
-            .field("base_generation", &self.base_generation)
-            .field("generation", &self.delta.generation)
             .field("changes", &self.changes)
             .finish_non_exhaustive()
     }
 }
 
-impl<K: Kem> PreparedInbound<K> {
+impl<K: Kem> BatchEntry<K> {
     /// The record to store with the session.
     pub fn record(&self) -> &SessionRecord {
         &self.pending.record
@@ -1228,104 +1269,332 @@ impl<K: Kem> PreparedInbound<K> {
     pub fn session_pickle(&self) -> SessionPickle {
         self.pending.session.pickle()
     }
-    /// The store generation this was prepared from: the stored generation
-    /// the caller's write must find (compare-and-swap).
-    pub fn base_generation(&self) -> u64 {
-        self.base_generation
+    /// The first message's plaintext, for the caller's storage transaction
+    /// only, as a copy erased on drop.
+    ///
+    /// It exists so that what the first message carries (a room key) is
+    /// stored in the same transaction as the spent keys: derive from it
+    /// only state written in the same transaction as this write's pickles.
+    /// It MUST NOT reach the application, and nothing may be done on it (no
+    /// event emitted, no key shared, no reply sent) until that transaction
+    /// committed and [`PreparedBatch::commit`] (or
+    /// [`PreparedBatch::recover`]) returned the exchange. If the
+    /// transaction fails, everything derived from it is discarded with the
+    /// transaction. SPEC.md section 16, "The plaintext in the storage
+    /// transaction", records this reading of section 9 for the audit.
+    pub fn plaintext_for_durable_write(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(self.pending.plaintext.to_vec())
     }
-    /// The store generation after this exchange: what the write stores.
-    pub fn generation(&self) -> u64 {
-        self.delta.generation
-    }
-    /// The account as it must be stored: the one-time key removed if `FB`
-    /// was 0.
-    pub fn account_pickle(&self) -> AccountPickle {
-        self.next_account.pickle()
-    }
-    /// The prekey store as it must be stored, without its replay records
-    /// ([`PrekeyStore::pickle_without_replay`]): the seed erased if `LR` was
-    /// 0, the entry counted if 1. A caller storing the replay records
-    /// separately also writes [`InboundChanges::replay_entry`].
-    pub fn prekey_store_pickle_without_replay(&self) -> PrekeyStorePickle {
-        self.store_pickle.duplicate()
-    }
-    /// The account and prekey store as one pickle, without the replay
-    /// records.
-    pub fn device_pickle_without_replay(&self) -> DevicePickle {
-        DevicePickle::new(self.account_pickle(), self.store_pickle.duplicate())
-    }
-    /// The prekey store as it must be stored, replay records inline, built
-    /// from `store`, which must be the state this was prepared from (else
-    /// [`Error::Stale`]). Its cost grows with the replay records.
-    pub fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error> {
-        if store.generation() != self.base_generation {
-            return Err(Error::Stale);
+    fn into_inbound(self) -> Inbound {
+        let p = self.pending;
+        Inbound {
+            session: p.session,
+            record: p.record,
+            plaintext: p.plaintext,
         }
-        Ok(store.pickle_with(Some(&self.delta), true))
     }
-    /// The account and prekey store as one pickle, replay records inline
-    /// (see [`PreparedInbound::prekey_store_pickle`]).
-    pub fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error> {
-        Ok(DevicePickle::new(
-            self.account_pickle(),
-            self.prekey_store_pickle(store)?,
-        ))
+}
+
+/// One write of the device's state: the account and the prekey store as
+/// they are in memory, with any number of accepted first messages folded
+/// in (step 11 of each), stored in one transaction under one
+/// compare-and-swap. The only value that hands out state to write.
+///
+/// One sync can deliver several first messages, and a client saves once
+/// per sync: [`PreparedBatch::add`] folds the exchanges one by one, each
+/// checked against the state the earlier ones will leave (their spent
+/// one-time keys, erased seeds and new replay entries). Two first messages
+/// of one batch that repeat each other give one accept and one refusal; a
+/// refused message spends nothing and leaves the batch as it was. With no
+/// exchange at all, a batch is how any other change (new keys, a rotation,
+/// publication) is written.
+///
+/// The caller's protocol (README, "Accepting first messages"), holding its
+/// lock (section 9) throughout:
+///
+/// 1. [`PreparedBatch::new`] on the account and store, then
+///    [`create_inbound`] and [`PreparedBatch::add`] for each first message
+///    (a refusal of either spends nothing; carry on with the next);
+/// 2. [`PreparedBatch::is_current`] immediately before writing; if false,
+///    do not write ([`PreparedBatch::into_pending`], and start again);
+/// 3. one transaction, which succeeds only if the stored generation is
+///    [`PreparedBatch::base_generation`] and stores
+///    [`PreparedBatch::generation`]: the account and store pickles, each
+///    entry's session and record, the replay rows and deletions its
+///    changes name, and the state derived from each entry's
+///    [`BatchEntry::plaintext_for_durable_write`];
+/// 4. after it committed, [`PreparedBatch::commit`]; only then is anything
+///    released to the application.
+pub struct PreparedBatch<K: Kem = DefaultKem> {
+    state: WriteState<K>,
+    entries: Vec<BatchEntry<K>>,
+}
+
+impl<K: Kem> fmt::Debug for PreparedBatch<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedBatch")
+            .field("base_generation", &self.state.base_generation)
+            .field("generation", &self.state.delta.generation)
+            .field("entries", &self.entries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Kem> PreparedBatch<K> {
+    /// A write of `account` and `store` as they are now, with no exchange
+    /// yet. Refused if the store is not the account's
+    /// ([`Error::Inconsistent`]), if the generation would pass
+    /// [`MAX_COUNTER`] ([`Error::Exhausted`]), or if randomness fails (the
+    /// write's 16-byte id).
+    pub fn new(account: &Account, store: &PrekeyStore<K>) -> Result<Self, Error> {
+        Ok(Self {
+            state: WriteState::new(account, store)?,
+            entries: Vec::new(),
+        })
     }
 
+    /// Folds one accepted exchange into the write: checks it against
+    /// `store` with the earlier exchanges of this write applied (the checks
+    /// of [`PendingInbound::prepare`]), then adds its step 11. `store` must
+    /// be the state the batch was made from ([`Error::Stale`] otherwise).
+    /// On refusal the pending value comes back with the error, and the
+    /// batch is unchanged.
+    #[allow(clippy::result_large_err)]
+    pub fn add(
+        &mut self,
+        store: &PrekeyStore<K>,
+        pending: PendingInbound<K>,
+    ) -> Result<&BatchEntry<K>, (Error, PendingInbound<K>)> {
+        match self.state.fold(store, &pending) {
+            Ok(changes) => {
+                self.entries.push(BatchEntry { pending, changes });
+                Ok(&self.entries[self.entries.len() - 1])
+            }
+            Err(e) => Err((e, pending)),
+        }
+    }
+
+    /// The exchanges folded in, in the order added.
+    pub fn entries(&self) -> &[BatchEntry<K>] {
+        &self.entries
+    }
+    /// The stored generation the write must find (compare-and-swap): the
+    /// store's [`PrekeyStore::generation`] when the batch was made.
+    pub fn base_generation(&self) -> u64 {
+        self.state.base_generation
+    }
+    /// The generation the write stores: one more than the base.
+    pub fn generation(&self) -> u64 {
+        self.state.delta.generation
+    }
     /// Whether `account` and `store` are still exactly the state this was
-    /// prepared from: the store's generation is the base generation and the
-    /// account is unchanged. The caller MUST check this immediately before
-    /// writing and must not write if it is false. Its cost is the account's
-    /// serialization, never the replay records.
+    /// made from: the same generation, no change to the store since, and
+    /// the account unchanged (by digest). The caller MUST check this
+    /// immediately before writing and must not write if it is false.
     ///
     /// This sees only this process's memory. It does not protect the stored
     /// state from another process or another copy: that is the caller's
     /// lock and its compare-and-swap on the stored generation.
     pub fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool {
-        store.generation() == self.base_generation
-            && store.identity_key() == self.pending.identity
-            && account_digest(account) == Some(self.account_digest)
+        self.state.is_current(account, store)
+    }
+    /// The account as it must be stored: as it is in memory, with each
+    /// exchange's one-time key removed if its `FB` was 0.
+    pub fn account_pickle(&self) -> AccountPickle {
+        self.state.next_account.pickle()
+    }
+    /// The prekey store as it must be stored, without its replay records:
+    /// each last-resort prekey carries their count and digest. Bounded by
+    /// the prekeys held. A caller keeping the records as rows also writes
+    /// each entry's [`InboundChanges::replay_entry`]. `store` must be the
+    /// state the batch was made from ([`Error::Stale`] otherwise).
+    pub fn prekey_store_pickle_without_replay(
+        &self,
+        store: &PrekeyStore<K>,
+    ) -> Result<PrekeyStorePickle, Error> {
+        self.state.store_pickle(store, false)
+    }
+    /// The prekey store as it must be stored, replay records inline. Its
+    /// cost grows with the replay records. As above otherwise.
+    pub fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error> {
+        self.state.store_pickle(store, true)
+    }
+    /// The account and prekey store as one pickle, without the replay
+    /// records.
+    pub fn device_pickle_without_replay(
+        &self,
+        store: &PrekeyStore<K>,
+    ) -> Result<DevicePickle, Error> {
+        self.state.device_pickle(store, false)
+    }
+    /// The account and prekey store as one pickle, replay records inline.
+    pub fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error> {
+        self.state.device_pickle(store, true)
     }
 
-    /// After the caller's transaction committed: puts the written state into
-    /// memory and returns the session, its record and the plaintext.
+    /// After the caller's transaction committed: puts the written state
+    /// into memory in place (memory then equals what was written, with no
+    /// unwritten change) and returns each exchange's session, record and
+    /// plaintext, for the application.
     ///
-    /// Two states are accepted. Either `account` and `store` are the state
-    /// this was prepared from ([`PreparedInbound::is_current`]), and step 11
-    /// is applied to them in place; or they were reloaded from storage after
-    /// this exchange's own write (the store is at
-    /// [`PreparedInbound::generation`] and its last write is this one), and
-    /// nothing is changed. Anything else is [`Error::Stale`], and the
-    /// prepared value comes back with it, plaintext unread, so nothing is
-    /// lost: if the write did land, reload and commit again; if it did not,
-    /// [`PreparedInbound::into_pending`] and prepare again.
+    /// `account` and `store` must be the state this was made from
+    /// ([`PreparedBatch::is_current`]); otherwise [`Error::Stale`], and the
+    /// batch comes back unchanged: reload the stored state and use
+    /// [`PreparedBatch::recover`]. This check sees memory only: it cannot
+    /// know whether the write landed, so a caller that commits after a
+    /// failed or unknown write releases plaintext for a write that may not
+    /// exist (README, "If the write fails").
+    #[allow(clippy::result_large_err)]
+    pub fn commit(
+        self,
+        account: &mut Account,
+        store: &mut PrekeyStore<K>,
+    ) -> Result<Vec<Inbound>, (Error, Self)> {
+        let Self { state, entries } = self;
+        match state.commit(account, store) {
+            Ok(()) => Ok(entries.into_iter().map(BatchEntry::into_inbound).collect()),
+            Err(state) => Err((Error::Stale, Self { state, entries })),
+        }
+    }
+
+    /// After a reload of the stored state, when the caller does not know
+    /// whether this write landed (the transaction's outcome was unknown, or
+    /// [`PreparedBatch::commit`] was [`Error::Stale`]): matches on the
+    /// write's random id, which the stored state keeps among its last
+    /// [`WRITE_HISTORY`] writes, whatever else changed since.
+    ///
+    /// `Ok`: the write landed; its exchanges come back for the application
+    /// (their derived state was stored with them) and nothing is changed.
+    /// `Err`: the id is not there; the exchanges come back pending. Either
+    /// the write did not land, or more than [`WRITE_HISTORY`] writes
+    /// landed after it. Prepare them again: success means it did not land;
+    /// [`Error::Replay`], [`Error::UnknownKemPrekey`] or
+    /// [`Error::UnknownOneTimeKey`] means the message was accepted by a
+    /// write that also stored its derived state, so nothing is lost.
+    #[allow(clippy::result_large_err)]
+    pub fn recover(self, store: &PrekeyStore<K>) -> Result<Vec<Inbound>, Vec<PendingInbound<K>>> {
+        if self.state.landed(store) {
+            Ok(self
+                .entries
+                .into_iter()
+                .map(BatchEntry::into_inbound)
+                .collect())
+        } else {
+            Err(self.into_pending())
+        }
+    }
+
+    /// Back to the pending exchanges, to fold into another write.
+    pub fn into_pending(self) -> Vec<PendingInbound<K>> {
+        self.entries.into_iter().map(|e| e.pending).collect()
+    }
+}
+
+/// A write of one accepted exchange: [`PreparedBatch`] with exactly one
+/// entry, from [`PendingInbound::prepare`]. The same protocol, written for
+/// one first message.
+pub struct PreparedInbound<K: Kem = DefaultKem> {
+    state: WriteState<K>,
+    entry: BatchEntry<K>,
+}
+
+impl<K: Kem> fmt::Debug for PreparedInbound<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PreparedInbound")
+            .field("session_id", &self.entry.pending.session.session_id())
+            .field("record", &self.entry.pending.record)
+            .field("base_generation", &self.state.base_generation)
+            .field("generation", &self.state.delta.generation)
+            .field("changes", &self.entry.changes)
+            .finish_non_exhaustive()
+    }
+}
+
+impl<K: Kem> PreparedInbound<K> {
+    /// The record to store with the session.
+    pub fn record(&self) -> &SessionRecord {
+        self.entry.record()
+    }
+    /// What the exchange changes.
+    pub fn changes(&self) -> &InboundChanges {
+        self.entry.changes()
+    }
+    /// The new session's id.
+    pub fn session_id(&self) -> String {
+        self.entry.session_id()
+    }
+    /// The new session's pickle, to store with its record.
+    pub fn session_pickle(&self) -> SessionPickle {
+        self.entry.session_pickle()
+    }
+    /// See [`BatchEntry::plaintext_for_durable_write`]: for the write's own
+    /// transaction only, never the application before the commit.
+    pub fn plaintext_for_durable_write(&self) -> Zeroizing<Vec<u8>> {
+        self.entry.plaintext_for_durable_write()
+    }
+    /// See [`PreparedBatch::base_generation`].
+    pub fn base_generation(&self) -> u64 {
+        self.state.base_generation
+    }
+    /// See [`PreparedBatch::generation`].
+    pub fn generation(&self) -> u64 {
+        self.state.delta.generation
+    }
+    /// See [`PreparedBatch::is_current`].
+    pub fn is_current(&self, account: &Account, store: &PrekeyStore<K>) -> bool {
+        self.state.is_current(account, store)
+    }
+    /// See [`PreparedBatch::account_pickle`].
+    pub fn account_pickle(&self) -> AccountPickle {
+        self.state.next_account.pickle()
+    }
+    /// See [`PreparedBatch::prekey_store_pickle_without_replay`].
+    pub fn prekey_store_pickle_without_replay(
+        &self,
+        store: &PrekeyStore<K>,
+    ) -> Result<PrekeyStorePickle, Error> {
+        self.state.store_pickle(store, false)
+    }
+    /// See [`PreparedBatch::prekey_store_pickle`].
+    pub fn prekey_store_pickle(&self, store: &PrekeyStore<K>) -> Result<PrekeyStorePickle, Error> {
+        self.state.store_pickle(store, true)
+    }
+    /// See [`PreparedBatch::device_pickle_without_replay`].
+    pub fn device_pickle_without_replay(
+        &self,
+        store: &PrekeyStore<K>,
+    ) -> Result<DevicePickle, Error> {
+        self.state.device_pickle(store, false)
+    }
+    /// See [`PreparedBatch::device_pickle`].
+    pub fn device_pickle(&self, store: &PrekeyStore<K>) -> Result<DevicePickle, Error> {
+        self.state.device_pickle(store, true)
+    }
+    /// See [`PreparedBatch::commit`].
     #[allow(clippy::result_large_err)]
     pub fn commit(
         self,
         account: &mut Account,
         store: &mut PrekeyStore<K>,
     ) -> Result<Inbound, (Error, Self)> {
-        if self.is_current(account, store) {
-            *account = self.next_account;
-            store.apply(&self.delta);
-        } else if !(store.generation() == self.delta.generation
-            && store.last_accept() == Some(self.delta.write_id)
-            && store.identity_key() == self.pending.identity
-            && account.curve25519_key() == self.pending.identity)
-        {
-            return Err((Error::Stale, self));
+        let Self { state, entry } = self;
+        match state.commit(account, store) {
+            Ok(()) => Ok(entry.into_inbound()),
+            Err(state) => Err((Error::Stale, Self { state, entry })),
         }
-        let p = self.pending;
-        Ok(Inbound {
-            session: p.session,
-            record: p.record,
-            plaintext: p.plaintext,
-        })
     }
-
+    /// See [`PreparedBatch::recover`].
+    #[allow(clippy::result_large_err)]
+    pub fn recover(self, store: &PrekeyStore<K>) -> Result<Inbound, PendingInbound<K>> {
+        if self.state.landed(store) {
+            Ok(self.entry.into_inbound())
+        } else {
+            Err(self.entry.pending)
+        }
+    }
     /// Back to the pending exchange, to prepare against another state.
     pub fn into_pending(self) -> PendingInbound<K> {
-        self.pending
+        self.entry.pending
     }
 }
 
