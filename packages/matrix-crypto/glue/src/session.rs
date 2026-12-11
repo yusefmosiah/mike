@@ -43,3 +43,14 @@ pub fn create_outbound(
         &kem,
     )
 }
+
+/// Whether a session's hybrid record (if any) belongs to it: an Olm v2
+/// session with the peer the record names. A session whose record does not
+/// could not be loaded again.
+pub fn record_fits(
+    record: Option<&pqolm::SessionRecord>,
+    sender_key: vodozemac::Curve25519PublicKey,
+    olm_version: u8,
+) -> bool {
+    record.is_none_or(|r| r.peer_curve25519 == sender_key && olm_version == 2)
+}

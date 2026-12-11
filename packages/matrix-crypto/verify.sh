@@ -12,6 +12,10 @@
 # Needs: git, rustup (the toolchain is pinned in rust-toolchain.toml and
 # installed on first use, with the wasm32 target), and network access to
 # github.com (apply.sh clones upstream anonymously over https) and crates.io.
+# The IndexedDB tests need wasm-pack and Google Chrome (wasm-pack fetches the
+# matching chromedriver). Without them this script fails, unless
+# MATRIX_CRYPTO_SKIP_BROWSER=1 acknowledges that the browser tests are
+# skipped; the skip is then printed in the result.
 # Build output goes to target/ in this directory; the clones to .upstream/.
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -113,7 +117,7 @@ series_guards() {
 	local brand files
 	brand=$(sed -n 's/^ *"name": *"\([^"]*\)".*/\1/p' "$here/../brand/brand.json")
 	# The patches, and the crates of ours they build with.
-	files=$(series_files sdk; series_files wasm; find "$here/glue" "$here/series-tests" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*')
+	files=$(series_files sdk; series_files wasm; find "$here/glue" "$here/series-tests" "$here/idb-tests" -type f \( -name '*.rs' -o -name 'Cargo.toml' \) -not -path '*/target/*')
 	# Protocol and code identifiers stay free of the product name (and of any
 	# claim the audit has not cleared).
 	# shellcheck disable=SC2086
@@ -143,6 +147,11 @@ series_guards() {
 	[ -z "$extra" ] || die "series-tests/Cargo.lock resolves packages that locks/sdk.Cargo.lock does not:
 $extra"
 	echo "  series-tests: every package as in locks/sdk.Cargo.lock"
+	extra=$(comm -23 <(lock_entries "$here/idb-tests/Cargo.lock") <(lock_entries "$(lock_file sdk)") |
+		grep -v '^name = "matrix-crypto-idb-tests"' || true)
+	[ -z "$extra" ] || die "idb-tests/Cargo.lock resolves packages that locks/sdk.Cargo.lock does not:
+$extra"
+	echo "  idb-tests: every package as in locks/sdk.Cargo.lock"
 }
 # One line per [[package]] entry of a lockfile: name, version and source.
 lock_entries() { awk '/^\[\[package\]\]/ {if (e) print e; e = ""; next} /^(name|version|source) = / {e = e $0 " "} END {if (e) print e}' "$1" | sort; }
@@ -246,83 +255,90 @@ series_tests_off=(
 )
 series_tests_on=(
 	algorithms::test_device_keys_list_only_the_hybrid_algorithms
-	classical::test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim
 	classical::test_a_hybrid_only_peer_gets_a_claim_of_each_kind
+	classical::test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim
 	dehydration::test_creating_a_dehydrated_device_is_refused
 	dehydration::test_rehydrating_is_refused_before_the_data_is_read
 	initiator::test_a_classical_only_device_gets_no_hybrid_claim
 	initiator::test_a_classical_session_is_never_chosen_for_a_hybrid_device
+	initiator::test_a_device_that_keeps_failing_is_claimed_only_at_its_back_off
 	initiator::test_a_device_waiting_for_its_second_answer_is_not_claimed_again
 	initiator::test_a_failed_server_in_the_second_answer_drops_the_pair
 	initiator::test_a_first_answer_without_the_device_drops_the_pair_and_fails_the_device
 	initiator::test_a_hybrid_device_gets_a_claim_of_each_kind
+	initiator::test_a_hybrid_session_that_lost_its_ct_before_a_reply_is_replaced
 	initiator::test_a_new_call_supersedes_unanswered_claims
 	initiator::test_a_second_answer_without_the_device_fails_the_device_in_either_order
+	initiator::test_a_secret_request_from_our_own_hybrid_device_gets_one_pair_and_its_secret
 	initiator::test_a_session_from_real_claimed_objects_in_all_four_flag_combinations
+	initiator::test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced
 	initiator::test_an_unanswered_first_claim_does_not_wedge_the_device
+	initiator::test_answers_no_claim_asked_for_make_no_classical_session
 	initiator::test_both_answers_pair_in_either_order
+	initiator::test_calling_get_missing_sessions_until_none_claims_both_before_a_share
 	initiator::test_every_refusal_makes_no_session_and_fails_the_device
 	initiator::test_invalid_answers_make_no_session_and_fail_the_device
 	initiator::test_repeated_and_replayed_answers_change_nothing
 	initiator::test_the_claims_wait_for_a_pending_keys_query
-	initiator::test_x_kem_goes_with_every_pre_key_message_across_a_restart_and_none_after_a_reply
-	initiator::test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced
-	initiator::test_a_secret_request_from_our_own_hybrid_device_gets_one_pair_and_its_secret
-	initiator::test_a_device_that_keeps_failing_is_claimed_only_at_its_back_off
-	initiator::test_answers_no_claim_asked_for_make_no_classical_session
-	initiator::test_a_hybrid_session_that_lost_its_ct_before_a_reply_is_replaced
 	initiator::test_the_first_message_after_a_restart_carries_x_kem
-	initiator::test_calling_get_missing_sessions_until_none_claims_both_before_a_share
-	prekeys::test_the_first_upload_carries_the_signed_prekeys
-	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
-	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
-	prekeys::test_a_count_the_homeserver_omits_is_zero
-	prekeys::test_an_upload_response_without_the_hybrid_count_means_none
-	prekeys::test_a_failed_upload_marks_nothing_and_the_next_request_resends_the_same_objects
-	prekeys::test_the_pair_rotates_after_use
-	prekeys::test_a_sync_reporting_the_fallback_key_handed_out_rotates_the_pair
-	prekeys::test_the_pair_rotates_after_7_days_and_the_previous_pair_is_erased_after_14
-	prekeys::test_nothing_is_made_while_a_request_carrying_the_pair_is_in_flight
-	prekeys::test_the_pair_is_not_replaced_while_a_request_carrying_one_time_keys_is_in_flight
-	prekeys::test_curve25519_and_hybrid_keys_wait_for_each_other
-	prekeys::test_retire_after_restore_replaces_both_reusable_keys_at_once
-	prekeys::test_needing_retirement_is_reported_until_retired
-	prekeys::test_the_prekeys_survive_save_and_load_on_the_memory_store
-	prekeys::test_every_pickle_is_a_prepared_write
-	prekeys::test_the_pickle_round_trips_through_json_and_named_messagepack
+	initiator::test_x_kem_goes_with_every_pre_key_message_across_a_restart_and_none_after_a_reply
 	prekeys::test_a_classical_account_gets_its_store_when_loaded
+	prekeys::test_a_count_the_homeserver_omits_is_zero
+	prekeys::test_a_failed_upload_marks_nothing_and_the_next_request_resends_the_same_objects
 	prekeys::test_a_migrated_account_uploads_a_new_pair_on_its_first_sync
+	prekeys::test_a_sync_reporting_the_fallback_key_handed_out_rotates_the_pair
+	prekeys::test_an_upload_response_without_the_hybrid_count_means_none
 	prekeys::test_an_upstream_format_account_is_saved_before_its_prekeys_can_be_uploaded
-	prekeys::test_sliding_sync_tops_up_a_supply_the_homeserver_leaves_out
+	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
+	prekeys::test_curve25519_and_hybrid_keys_wait_for_each_other
+	prekeys::test_every_pickle_is_a_prepared_write
 	prekeys::test_health_counts_reports_waiting_and_a_rotation_held_back
-	responder::test_a_first_message_is_accepted_in_all_four_flag_combinations_and_the_session_works
-	responder::test_first_messages_of_one_sync_share_one_write_and_later_ones_wait_for_it
-	responder::test_a_repeated_first_message_is_refused_later_after_a_restart_and_in_the_same_sync
-	responder::test_the_stored_prekeys_refuse_a_repeat_where_the_session_is_gone
-	responder::test_a_first_message_failing_its_tag_spends_nothing_and_does_not_poison_the_write
-	responder::test_every_refused_first_message_is_undecryptable_answers_nothing_and_spends_nothing
-	responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys
-	responder::test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session
+	prekeys::test_needing_retirement_is_reported_until_retired
+	prekeys::test_nothing_is_made_while_a_request_carrying_the_pair_is_in_flight
+	prekeys::test_retire_after_restore_replaces_both_reusable_keys_at_once
+	prekeys::test_sliding_sync_tops_up_a_supply_the_homeserver_leaves_out
+	prekeys::test_the_first_upload_carries_the_signed_prekeys
+	prekeys::test_the_pair_is_not_replaced_while_a_request_carrying_one_time_keys_is_in_flight
+	prekeys::test_the_pair_rotates_after_7_days_and_the_previous_pair_is_erased_after_14
+	prekeys::test_the_pair_rotates_after_use
+	prekeys::test_the_pickle_round_trips_through_json_and_named_messagepack
+	prekeys::test_the_prekeys_survive_save_and_load_on_the_memory_store
+	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
 	responder::test_a_failing_store_write_never_spends_twice_or_releases_unwritten_memory
 	responder::test_a_failing_store_write_never_spends_twice_or_releases_unwritten_memory_on_sqlite
-	responder::test_two_machines_on_one_memory_store_accept_each_first_message_once
-	responder::test_two_machines_on_one_sqlite_store_accept_each_first_message_once
+	responder::test_a_first_message_failing_its_tag_spends_nothing_and_does_not_poison_the_write
+	responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys
+	responder::test_a_first_message_is_accepted_in_all_four_flag_combinations_and_the_session_works
+	responder::test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer
+	responder::test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer_on_sqlite
+	responder::test_a_held_first_message_asks_once_and_waits_for_its_device
+	responder::test_a_held_first_message_retried_by_a_refused_write_is_retried_again
+	responder::test_a_new_session_is_not_in_the_cache_before_its_write_lands
+	responder::test_a_repeated_first_message_is_refused_later_after_a_restart_and_in_the_same_sync
+	responder::test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session
+	responder::test_every_refused_first_message_is_undecryptable_answers_nothing_and_spends_nothing
+	responder::test_first_messages_of_one_sync_share_one_write_and_later_ones_wait_for_it
+	responder::test_prekeys_dropped_by_a_build_without_the_feature_are_treated_as_a_restore
 	responder::test_the_memory_store_refuses_a_write_of_a_replaced_generation
 	responder::test_the_sqlite_store_refuses_a_write_of_a_replaced_generation
-	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
-	room::hybrid::test_a_hybrid_room_event_keeps_its_own_name
+	responder::test_the_stored_prekeys_refuse_a_repeat_where_the_session_is_gone
+	responder::test_two_machines_on_one_memory_store_accept_each_first_message_once
+	responder::test_two_machines_on_one_sqlite_store_accept_each_first_message_once
+	responder::test_two_sqlite_instances_racing_accept_each_first_message_once
 	room::hybrid::test_a_hybrid_room_event_does_not_decrypt_with_its_megolm_session
-	room::hybrid::test_no_room_key_is_made_or_shared_for_a_hybrid_room
+	room::hybrid::test_a_hybrid_room_event_keeps_its_own_name
 	room::hybrid::test_a_withheld_notice_for_a_hybrid_room_does_not_panic
-	session_record::test_record_survives_the_pickle
+	room::hybrid::test_no_room_key_is_made_or_shared_for_a_hybrid_room
+	room::test_a_hybrid_labelled_room_event_does_not_decrypt_with_a_stock_room_key
+	session_record::test_a_record_that_does_not_match_its_session_is_refused
+	session_record::test_a_refused_send_leaves_the_session_unchanged
 	session_record::test_a_session_without_a_record_is_never_hybrid
 	session_record::test_an_old_pickle_without_the_record_member_loads
-	session_record::test_a_record_that_does_not_match_its_session_is_refused
 	session_record::test_record_survives_the_memory_store
-	session_record::test_a_refused_send_leaves_the_session_unchanged
-	to_device::hybrid::test_pre_key_content_round_trips_against_the_session_crate
-	to_device::hybrid::test_normal_content_round_trips_against_the_session_crate
+	session_record::test_record_survives_the_pickle
 	to_device::hybrid::test_content_with_a_malformed_x_kem_is_refused
+	to_device::hybrid::test_normal_content_round_trips_against_the_session_crate
+	to_device::hybrid::test_pre_key_content_round_trips_against_the_session_crate
 )
 # The series' glue crate's unit tests (glue/, outside upstream), run on the
 # series tests' lockfile.
@@ -337,9 +353,12 @@ glue_tests=(
 	claims::tests::classical_devices_of_a_first_claim_pass_through
 	claims::tests::nothing_is_begun_without_a_first_claim_or_devices
 	claims::tests::repeated_and_replayed_answers_change_nothing
-	responder::tests::a_held_message_is_retried_until_its_time_runs_out
-	responder::tests::a_write_stores_the_generation_after_the_stored_one
+	responder::tests::a_held_message_is_retried_once_its_device_is_known_until_its_time_runs_out
+	responder::tests::a_write_must_follow_the_stored_state
+	responder::tests::nothing_changes_until_the_pass_that_saw_it_committed
+	responder::tests::pending_contents_and_events_are_kept_apart_and_forgotten_by_event
 	responder::tests::released_events_go_back_where_they_arrived
+	responder::tests::the_bounds_drop_the_oldest_and_report_it
 	responder::tests::the_sender_is_the_one_stored_device_with_its_key
 )
 tmp=$(mktemp -d)
@@ -451,6 +470,59 @@ same "series tests, feature on" "$(expect ok "${series_tests_on[@]}" | sort)" "$
 run "the series' glue crate's unit tests" glue_unit_tests "$tmp/glue.log"
 same "glue crate tests" "$(expect ok "${glue_tests[@]}" | sort)" "$(outcomes "$tmp/glue.log")"
 
+# ---- 7. IndexedDB in a real browser (headless Chrome, through wasm-pack):
+# the series' own tests (idb-tests/: two store instances on one database, the
+# account write's compare-and-swap and its single transaction), and
+# upstream's matrix-sdk-indexeddb suite with the feature off and on, which
+# must give the same outcome test by test. Firefox is not used: geckodriver
+# could not start it on the machine these were written on (README).
+idb_tests=(
+	a_write_from_a_second_instance_holding_a_replaced_state_stores_nothing
+	a_write_from_a_second_instance_holding_a_replaced_state_stores_nothing_with_the_cipher
+	a_put_that_fails_after_the_check_stores_nothing_of_the_write
+	a_request_that_fails_after_the_check_stores_nothing_of_the_write
+	two_tabs_accept_two_first_messages_at_once
+	two_tabs_given_the_same_first_message_at_once_accept_it_once
+)
+# wasm-bindgen-test's default of 20 s per test is too short for a debug build.
+export WASM_BINDGEN_TEST_TIMEOUT=${WASM_BINDGEN_TEST_TIMEOUT:-900}
+has_chrome() {
+	command -v google-chrome >/dev/null || command -v google-chrome-stable >/dev/null ||
+		command -v chromium >/dev/null || [ -d "/Applications/Google Chrome.app" ]
+}
+browser=skipped
+if command -v wasm-pack >/dev/null && has_chrome; then
+	browser=chrome
+elif [ "${MATRIX_CRYPTO_SKIP_BROWSER:-}" != 1 ]; then
+	die "the IndexedDB tests need wasm-pack and Google Chrome; install them, or set MATRIX_CRYPTO_SKIP_BROWSER=1 to skip these tests knowingly"
+fi
+# Sums every result line of a run: "<passed> passed; <failed> failed; <ignored> ignored".
+totals() {
+	sed -nE 's/^test result: [a-zA-Z]+\. ([0-9]+) passed; ([0-9]+) failed; ([0-9]+) ignored.*/\1 \2 \3/p' "$1" |
+		awk '{p += $1; f += $2; i += $3} END {printf "%d passed; %d failed; %d ignored", p, f, i}'
+}
+idb_series() {
+	(cd "$here/idb-tests" && CARGO_TARGET_DIR="$here/target/idb" wasm-pack test --headless --chrome -- --locked) 2>&1 | tee "$1"
+	[ "${PIPESTATUS[0]}" = 0 ]
+}
+idb_upstream() {
+	local out=$1 features=$2
+	(cd "$sdk" && CARGO_TARGET_DIR="$here/target/idb-upstream" wasm-pack test --headless --chrome \
+		crates/matrix-sdk-indexeddb --no-default-features --features "$features" --locked) 2>&1 | tee "$out"
+	[ "${PIPESTATUS[0]}" = 0 ]
+}
+if [ "$browser" = chrome ]; then
+	run "IndexedDB series tests in headless Chrome" idb_series "$tmp/idb.log"
+	same "IndexedDB series tests" "$(expect ok "${idb_tests[@]}" | sort)" \
+		"$(outcomes "$tmp/idb.log" | sed -E 's/ [a-z_]+::/ /')"
+	run "matrix-sdk-indexeddb tests in headless Chrome, feature off" idb_upstream "$tmp/idb-off.log" e2e-encryption,testing
+	run "matrix-sdk-indexeddb tests in headless Chrome, feature on" idb_upstream "$tmp/idb-on.log" e2e-encryption,testing,x-hybrid-olm
+	# Upstream's result at the pin: 97 passed, 0 failed, 3 ignored (its own).
+	[ "$(totals "$tmp/idb-off.log")" = "97 passed; 0 failed; 3 ignored" ] ||
+		die "matrix-sdk-indexeddb, feature off: expected upstream's 97 passed, 0 failed, 3 ignored; got $(totals "$tmp/idb-off.log")"
+	same "matrix-sdk-indexeddb, feature on" "$(outcomes "$tmp/idb-off.log")" "$(outcomes "$tmp/idb-on.log")"
+fi
+
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
 echo "upstream matrix-sdk-crypto tests: feature on:  $(counts "$tmp/on.log")"
@@ -460,6 +532,13 @@ echo "                                  feature on:  $(counts "$tmp/b-on.log")"
 echo "series tests:                     feature off: $(counts "$tmp/series-off.log")"
 echo "series tests:                     feature on:  $(counts "$tmp/series-on.log")"
 echo "glue crate unit tests:                         $(counts "$tmp/glue.log")"
+if [ "$browser" = chrome ]; then
+	echo "IndexedDB series tests (headless Chrome):       $(totals "$tmp/idb.log")"
+	echo "upstream matrix-sdk-indexeddb (headless Chrome): feature off: $(totals "$tmp/idb-off.log")"
+	echo "                                                 feature on:  $(totals "$tmp/idb-on.log")"
+else
+	echo "IndexedDB browser tests: SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1): not verified"
+fi
 echo
 echo "step times:"
 printf '  %s\n' "${summary[@]}"

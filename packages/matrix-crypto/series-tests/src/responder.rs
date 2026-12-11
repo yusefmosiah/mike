@@ -36,7 +36,7 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::faulty_store::{Fault, FaultyStore};
+use crate::faulty_store::{Fault, FaultyStore, Then};
 
 const KEM: &str = pqolm::KEM_KEY_ALGORITHM;
 const CURVE: &str = pqolm::SIGNED_CURVE25519;
@@ -458,9 +458,10 @@ async fn test_first_messages_of_one_sync_share_one_write_and_later_ones_wait_for
     );
     assert_eq!(sessions(&*store, &alice).await, 1);
     assert_eq!(sessions(&*store, &carol).await, 1);
-    // One write accepted both first messages; one more is the second
-    // pass's, for the message that waited for it.
-    assert_eq!(generation(&*store).await, before + 2);
+    // One write accepted both first messages and kept Alice's first content
+    // and her second message; one forgot that content once handled; one is
+    // the second pass's, for the message that waited.
+    assert_eq!(generation(&*store).await, before + 3);
 }
 
 // ---- replays ----------------------------------------------------------------------
@@ -779,7 +780,7 @@ where
     let (alice, bob) = pair(store.clone(), (true, true), 0).await;
     let key = share(&alice, &bob).await;
     let before = generation(&*store).await;
-    store.fail(Fault::Before, 2);
+    store.fail(Fault::Before, 3);
     assert!(
         bob.machine
             .receive_sync_changes(changes(&[key.clone()]), &untrusted())
@@ -944,4 +945,522 @@ async fn test_the_memory_store_refuses_a_write_of_a_replaced_generation() {
 async fn test_the_sqlite_store_refuses_a_write_of_a_replaced_generation() {
     let (_dir, store) = sqlite().await;
     compare_and_swap(store).await;
+}
+
+// ---- what a first message carries, through every point of the sync ---------------
+
+/// Alice's second device asks her first for a room key and a backup key; the
+/// first has no session with it, claims the pair, and sends the forwarded key
+/// and the secret: both pre-key messages of one new hybrid session. The
+/// second device's machine runs on `store`.
+struct OwnDevices {
+    first: Dev,
+    second: Dev,
+    /// The forwarded room key, then the secret.
+    events: [Value; 2],
+    message: Raw<EncryptedEvent>,
+}
+
+async fn own_devices<S>(store: Arc<FaultyStore<S>>) -> OwnDevices
+where
+    S: CryptoStore + 'static,
+    S::Error: Into<matrix_sdk_crypto::store::CryptoStoreError> + std::fmt::Debug,
+{
+    let first = Dev::new(alice_ids()).await;
+    let second = Dev::on((alice_ids().0, device_id!("ALICE2")), store).await;
+    let bob = Dev::new(bob_ids()).await;
+    for alice in [&first, &second] {
+        learn_all(&alice.machine, &[&first, &second]).await;
+        learn(&alice.machine, &bob).await;
+    }
+    learn_all(&bob.machine, &[&first, &second]).await;
+    claim(&bob, &first, (false, false), 0).await;
+    assert_eq!(
+        sync(&first.machine, &[share(&bob, &first).await]).await,
+        ["m.room_key"]
+    );
+    let message = room_message(&bob, "forwarded").await;
+    for (machine, other) in [(&first.machine, &second), (&second.machine, &first)] {
+        let device = machine
+            .get_device(other.ids.0, other.ids.1, None)
+            .await
+            .unwrap()
+            .unwrap();
+        device
+            .set_local_trust(matrix_sdk_crypto::LocalTrust::Verified)
+            .await
+            .unwrap();
+    }
+    // The second device's requests: the room key, and its missing secrets.
+    second
+        .machine
+        .request_room_key(&message, room())
+        .await
+        .unwrap();
+    assert!(
+        second
+            .machine
+            .query_missing_secrets_from_other_sessions()
+            .await
+            .unwrap()
+    );
+    let mut asked = vec![];
+    let mut backup = None;
+    let requests = second.machine.outgoing_requests().await.unwrap();
+    for request in &requests {
+        let AnyOutgoingRequest::ToDeviceRequest(r) = request.request() else {
+            continue;
+        };
+        let Some(content) = r
+            .messages
+            .get(alice_ids().0)
+            .and_then(|m| m.values().next())
+        else {
+            continue;
+        };
+        let content: Value = serde_json::from_str(content.json().get()).unwrap();
+        if content["name"] == "m.megolm_backup.v1" {
+            backup = Some(content["request_id"].as_str().unwrap().to_owned());
+        }
+        if r.event_type.to_string() == "m.room_key_request" {
+            let event_type = r.event_type.to_string();
+            asked.push(json!({ "sender": alice_ids().0, "type": event_type, "content": content }));
+        }
+        let response = ToDeviceResponse::new();
+        second
+            .machine
+            .mark_request_as_sent(request.request_id(), &response)
+            .await
+            .unwrap();
+    }
+    let backup = backup.expect("a request for the backup key");
+    assert_eq!(sync(&first.machine, &asked).await, ["plain"]);
+    claim(&first, &second, (false, false), 0).await;
+    assert!(sync(&first.machine, &[]).await.is_empty());
+    let requests = first.machine.outgoing_requests().await.unwrap();
+    let forward = requests
+        .iter()
+        .find_map(|r| match r.request() {
+            AnyOutgoingRequest::ToDeviceRequest(t)
+                if t.event_type.to_string() == "m.room.encrypted" =>
+            {
+                let c = t.messages.get(second.ids.0)?.values().next()?;
+                Some(event(&first, c.json().get()))
+            }
+            _ => None,
+        })
+        .expect("the forwarded key");
+    let secret = json!({ "request_id": backup, "secret": "the backup key" });
+    let secret = send(&first, &second, "m.secret.send", secret).await;
+    for e in [&forward, &secret] {
+        assert!(
+            e["content"].get("x.kem").is_some(),
+            "pre-key messages of a new session"
+        );
+    }
+    OwnDevices {
+        first,
+        second,
+        events: [forward, secret],
+        message,
+    }
+}
+
+/// Whether the second device has both: it reads Bob's message, and holds the
+/// backup key in its secret inbox.
+async fn has_both(machine: &OlmMachine, message: &Raw<EncryptedEvent>) -> bool {
+    let inbox = machine
+        .store()
+        .get_secrets_from_inbox(&ruma::events::secret::request::SecretName::RecoveryKey)
+        .await
+        .unwrap();
+    reads(machine, message, "forwarded").await && inbox.len() == 1
+}
+
+/// Drives `sync` until the store stops the process, then drops it.
+async fn until_crash<S>(store: &FaultyStore<S>, sync: impl Future) {
+    tokio::select! {
+        _ = sync => panic!("the sync returned; the process was to stop first"),
+        _ = store.crashed.notified() => {}
+    }
+}
+
+const BOTH: [&str; 2] = ["m.forwarded_room_key", "m.secret.send"];
+
+async fn carried<S>(new: impl AsyncFn() -> S)
+where
+    S: CryptoStore + 'static,
+    S::Error: Into<matrix_sdk_crypto::store::CryptoStoreError> + std::fmt::Debug,
+{
+    let restart =
+        |store: &Arc<FaultyStore<S>>| open((alice_ids().0, device_id!("ALICE2")), store.clone());
+
+    // As it should go: the forward is handled once its session is stored,
+    // the secret on that session in the pass after.
+    let store = Arc::new(FaultyStore::new(new().await));
+    let own = own_devices(store.clone()).await;
+    assert_eq!(sync(&own.second.machine, &own.events).await, BOTH);
+    assert!(has_both(&own.second.machine, &own.message).await);
+    let _ = own.first;
+
+    // Another writer stores the account between the write that accepted the
+    // session (and kept both) and the one that forgets the handled forward:
+    // that one is refused, and reloads; nothing is lost.
+    let store = Arc::new(FaultyStore::new(new().await));
+    let own = own_devices(store.clone()).await;
+    store.then(Then::Interlope, 0);
+    assert_eq!(sync(&own.second.machine, &own.events).await, BOTH);
+    assert!(has_both(&own.second.machine, &own.message).await);
+    assert!(sync(&own.second.machine, &[]).await.is_empty(), "once");
+
+    // The process stops right after that write: the next start handles both.
+    let store = Arc::new(FaultyStore::new(new().await));
+    let own = own_devices(store.clone()).await;
+    store.then(Then::CrashAfter, 0);
+    let second = &own.second.machine;
+    until_crash(
+        &store,
+        second.receive_sync_changes(changes(&own.events), &untrusted()),
+    )
+    .await;
+    let second = restart(&store).await;
+    assert_eq!(sync(&second, &[]).await, BOTH);
+    assert!(has_both(&second, &own.message).await);
+    assert!(sync(&second, &[]).await.is_empty(), "once");
+
+    // It stops after the forward was handled and saved, before it was
+    // forgotten: the next start handles it again (at least once); nothing is
+    // lost.
+    let store = Arc::new(FaultyStore::new(new().await));
+    let own = own_devices(store.clone()).await;
+    store.then(Then::CrashBefore, 1);
+    let second = &own.second.machine;
+    until_crash(
+        &store,
+        second.receive_sync_changes(changes(&own.events), &untrusted()),
+    )
+    .await;
+    let second = restart(&store).await;
+    assert_eq!(sync(&second, &[]).await, BOTH);
+    assert!(has_both(&second, &own.message).await);
+    assert!(sync(&second, &[]).await.is_empty(), "then forgotten");
+
+    // It stops before the write that accepts the session lands: nothing of
+    // it was stored; the sync comes again (the client did not advance its
+    // token), and both are handled.
+    let store = Arc::new(FaultyStore::new(new().await));
+    let own = own_devices(store.clone()).await;
+    store.then(Then::CrashBefore, 0);
+    let second = &own.second.machine;
+    until_crash(
+        &store,
+        second.receive_sync_changes(changes(&own.events), &untrusted()),
+    )
+    .await;
+    let second = restart(&store).await;
+    assert_eq!(sync(&second, &own.events).await, BOTH);
+    assert!(has_both(&second, &own.message).await);
+}
+
+#[async_test]
+async fn test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer() {
+    Box::pin(carried(async || MemoryStore::new())).await;
+}
+
+#[async_test]
+async fn test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer_on_sqlite()
+ {
+    let dirs: std::sync::Mutex<Vec<tempfile::TempDir>> = Default::default();
+    let new = async || {
+        let (dir, store) = sqlite().await;
+        dirs.lock().unwrap().push(dir);
+        store
+    };
+    Box::pin(carried(new)).await;
+}
+
+// ---- the hold of section 9.1 ------------------------------------------------------
+
+/// The keys queries `machine` would send for `user`, answered with no device
+/// of theirs.
+async fn queries_for(machine: &OlmMachine, user: &UserId) -> usize {
+    let mut n = 0;
+    for r in machine.outgoing_requests().await.unwrap() {
+        let AnyOutgoingRequest::KeysQuery(q) = r.request() else {
+            continue;
+        };
+        if q.device_keys.contains_key(user) {
+            n += 1;
+            let none = json!({ "device_keys": { user: {} } });
+            let answer: get_keys::v3::Response = ruma_response_from_json(&none);
+            machine
+                .mark_request_as_sent(r.request_id(), &answer)
+                .await
+                .unwrap();
+        }
+    }
+    n
+}
+
+#[async_test]
+async fn test_a_held_first_message_asks_once_and_waits_for_its_device() {
+    let bob = Dev::new(bob_ids()).await;
+    let alice = Dev::new(alice_ids()).await;
+    learn(&alice.machine, &bob).await;
+    claim(&alice, &bob, (false, false), 0).await;
+    let key = share(&alice, &bob).await;
+    assert!(sync(&bob.machine, &[key.clone()]).await.is_empty());
+    assert_eq!(queries_for(&bob.machine, alice.ids.0).await, 1);
+    // The answer did not have the device: not processed again, and not asked
+    // again, by later syncs or by the same message arriving once more.
+    for events in [vec![], vec![key.clone()], vec![]] {
+        assert!(sync(&bob.machine, &events).await.is_empty());
+        assert_eq!(queries_for(&bob.machine, alice.ids.0).await, 0);
+    }
+    // Once the device is known: processed, once.
+    learn(&bob.machine, &alice).await;
+    assert_eq!(sync(&bob.machine, &[]).await, ["m.room_key"]);
+    assert!(sync(&bob.machine, &[]).await.is_empty());
+}
+
+#[async_test]
+async fn test_a_held_first_message_retried_by_a_refused_write_is_retried_again() {
+    let store = Arc::new(FaultyStore::new(MemoryStore::new()));
+    let bob = Dev::on(bob_ids(), store.clone()).await;
+    let alice = Dev::new(alice_ids()).await;
+    learn(&alice.machine, &bob).await;
+    claim(&alice, &bob, (false, false), 0).await;
+    assert!(
+        sync(&bob.machine, &[share(&alice, &bob).await])
+            .await
+            .is_empty()
+    );
+    learn(&bob.machine, &alice).await;
+    // Its retry's write is refused once: the hold changes only with the
+    // write that committed, so the next attempt retries it again.
+    store.fail(Fault::Before, 1);
+    assert_eq!(sync(&bob.machine, &[]).await, ["m.room_key"]);
+    assert_eq!(sessions(&*store, &alice).await, 1);
+    // Every attempt refused: the sync fails, the message is still held.
+    let store = Arc::new(FaultyStore::new(MemoryStore::new()));
+    let bob = Dev::on(bob_ids(), store.clone()).await;
+    let alice = Dev::new(alice_ids()).await;
+    learn(&alice.machine, &bob).await;
+    claim(&alice, &bob, (false, false), 0).await;
+    assert!(
+        sync(&bob.machine, &[share(&alice, &bob).await])
+            .await
+            .is_empty()
+    );
+    learn(&bob.machine, &alice).await;
+    store.fail(Fault::Before, 3);
+    assert!(
+        bob.machine
+            .receive_sync_changes(changes(&[]), &untrusted())
+            .await
+            .is_err()
+    );
+    assert_eq!(sync(&bob.machine, &[]).await, ["m.room_key"]);
+}
+
+// ---- the session cache -------------------------------------------------------------
+
+#[async_test]
+async fn test_a_new_session_is_not_in_the_cache_before_its_write_lands() {
+    let store = Arc::new(FaultyStore::new(MemoryStore::new()));
+    let (alice, bob) = pair(store.clone(), (false, false), 0).await;
+    let key = share(&alice, &bob).await;
+    store.then(Then::CrashBefore, 0);
+    let settings = untrusted();
+    let sync = bob.machine.receive_sync_changes(changes(&[key]), &settings);
+    let mut sync = std::pin::pin!(sync);
+    tokio::select! {
+        _ = &mut sync => panic!("the write was to stop before the store"),
+        _ = store.crashed.notified() => {}
+    }
+    // The write is under way: its session is not in the cache, so nothing
+    // can be sent on it yet.
+    let (user, device) = alice.ids;
+    let alice = bob
+        .machine
+        .get_device(user, device, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let content = json!({});
+    let reply = alice.encrypt_event_raw("org.example", &content, CollectStrategy::AllDevices);
+    assert!(reply.await.is_err(), "no session to send on");
+}
+
+// ---- two processes of one device racing on SQLite ----------------------------------
+
+/// What a sync came out as, or its error.
+fn outcome<K, E: std::fmt::Display>(
+    result: &Result<(Vec<ProcessedToDeviceEvent>, K), E>,
+) -> Result<Vec<String>, String> {
+    result
+        .as_ref()
+        .map(|(e, _)| kinds(e))
+        .map_err(|e| e.to_string())
+}
+
+/// Two `SqliteCryptoStore` instances on one file (two processes of one
+/// device), their machines syncing at once on a multi-thread runtime: two
+/// different first messages, then one to both. A sync that fails is
+/// delivered again (the client keeps its token). Each first message is
+/// accepted exactly once; how many syncs failed is printed (README item 32).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn test_two_sqlite_instances_racing_accept_each_first_message_once() {
+    let mut failed = 0;
+    let rounds = 20;
+    for _ in 0..rounds {
+        let dir = tempfile::tempdir().unwrap();
+        let one = Arc::new(SqliteCryptoStore::open(dir.path(), None).await.unwrap());
+        let two = SqliteCryptoStore::open(dir.path(), None).await.unwrap();
+        let bob = Dev::on(bob_ids(), one.clone()).await;
+        let other = open(bob_ids(), two).await;
+        let (alice, carol, dave) = (
+            Dev::new(alice_ids()).await,
+            Dev::new(carol_ids()).await,
+            Dev::new(dave_ids()).await,
+        );
+        for (n, x) in [&alice, &carol, &dave].into_iter().enumerate() {
+            introduce(x, &bob).await;
+            claim(x, &bob, (false, false), n).await;
+        }
+        assert!(sync(&bob.machine, &[]).await.is_empty());
+        assert!(sync(&other, &[]).await.is_empty());
+        let mut race =
+            async |a: Value, b: Value| {
+                let (m1, m2) = (bob.machine.clone(), other.clone());
+                let (e1, e2) = (a.clone(), b.clone());
+                let s = untrusted();
+                let t1 = tokio::spawn(async move {
+                    outcome(&m1.receive_sync_changes(changes(&[e1]), &s).await)
+                });
+                let s = untrusted();
+                let t2 = tokio::spawn(async move {
+                    outcome(&m2.receive_sync_changes(changes(&[e2]), &s).await)
+                });
+                let mut out = vec![];
+                for (t, machine, e) in [(t1, &bob.machine, a), (t2, &other, b)] {
+                    match t.await.unwrap() {
+                        Ok(kinds) => out.extend(kinds),
+                        Err(_) => {
+                            failed += 1;
+                            out.extend(sync(machine, &[e]).await);
+                        }
+                    }
+                }
+                out.sort();
+                out
+            };
+        let (a, c) = (share(&alice, &bob).await, share(&carol, &bob).await);
+        assert_eq!(race(a, c).await, ["m.room_key", "m.room_key"]);
+        let d = share(&dave, &bob).await;
+        assert_eq!(race(d.clone(), d).await, ["m.room_key", "utd"]);
+        for x in [&alice, &carol, &dave] {
+            assert_eq!(sessions(&*one, x).await, 1);
+        }
+    }
+    println!("syncs that failed: {failed} of {} racing", rounds * 4);
+}
+
+// ---- a build without the feature in between ----------------------------------------
+
+/// Writes the stored account as a build without the feature would: the same
+/// pickle without the prekeys (the SQLite store's own row, unencrypted).
+async fn written_without_the_feature(dir: &std::path::Path) {
+    let store = SqliteCryptoStore::open(dir, None).await.unwrap();
+    let mut pickle = stored(&store).await.pickle();
+    (pickle.hybrid_prekeys, pickle.hybrid_kept) = (None, Default::default());
+    let value = rmp_serde::to_vec_named(&pickle).unwrap();
+    let db = rusqlite::Connection::open(dir.join("matrix-sdk-crypto.sqlite3")).unwrap();
+    let n = db
+        .execute("UPDATE kv SET value = ?1 WHERE key = 'account'", [value])
+        .unwrap();
+    assert_eq!(n, 1);
+}
+
+#[async_test]
+async fn test_prekeys_dropped_by_a_build_without_the_feature_are_treated_as_a_restore() {
+    let (dir, store) = sqlite().await;
+    let bob = Dev::on(bob_ids(), store).await;
+    let before = bob.machine.hybrid_prekey_health().await.unwrap();
+    assert!(!before.needs_retirement);
+    drop(bob);
+    written_without_the_feature(dir.path()).await;
+
+    // Started with the feature again: new prekeys, and the restore state
+    // until the reusable keys are retired.
+    let machine = open(
+        bob_ids(),
+        SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
+    )
+    .await;
+    let health = machine.hybrid_prekey_health().await.unwrap();
+    assert!(health.needs_retirement);
+    assert!(matches!(
+        health.last_error,
+        Some(pqolm::Error::NeedsRetirement)
+    ));
+    drop(machine);
+    // It stays so across restarts, until retired.
+    let machine = open(
+        bob_ids(),
+        SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
+    )
+    .await;
+    assert!(
+        machine
+            .hybrid_prekey_health()
+            .await
+            .unwrap()
+            .needs_retirement
+    );
+    // (The new keys made at the load are uploaded first.)
+    first_upload(&machine).await;
+    machine.hybrid_retire_after_restore().await.unwrap();
+    assert!(
+        !machine
+            .hybrid_prekey_health()
+            .await
+            .unwrap()
+            .needs_retirement
+    );
+    drop(machine);
+    let machine = open(
+        bob_ids(),
+        SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
+    )
+    .await;
+    assert!(
+        !machine
+            .hybrid_prekey_health()
+            .await
+            .unwrap()
+            .needs_retirement,
+        "and stays so"
+    );
+
+    // A store that never held prekeys (an upstream build's, before the
+    // switch) gets them without that.
+    let (dir, store) = sqlite().await;
+    drop(open(bob_ids(), store).await);
+    written_without_the_feature(dir.path()).await;
+    let db = rusqlite::Connection::open(dir.path().join("matrix-sdk-crypto.sqlite3")).unwrap();
+    db.execute("DELETE FROM kv WHERE key LIKE '%x-hybrid-olm%'", ())
+        .unwrap();
+    let machine = open(
+        bob_ids(),
+        SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
+    )
+    .await;
+    assert!(
+        !machine
+            .hybrid_prekey_health()
+            .await
+            .unwrap()
+            .needs_retirement
+    );
 }

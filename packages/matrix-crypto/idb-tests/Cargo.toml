@@ -1,0 +1,30 @@
+# Browser tests of the series on IndexedDB, kept out of the upstream files as
+# series-tests/ is: two store instances on one database (two tabs of one
+# device, no lock between them), the account write's compare-and-swap, and
+# its single transaction. Run in a real browser by wasm-pack (verify.sh:
+# `wasm-pack test --headless --chrome`). Its own workspace, depending on the
+# patched checkout in ../.upstream/ by path, with its Cargo.lock seeded from
+# locks/sdk.Cargo.lock.
+[package]
+name = "matrix-crypto-idb-tests"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+futures-util = { version = "0.3.34", default-features = false, features = ["std"] }
+js-sys = { version = "0.3.107", default-features = false, features = ["std"] }
+matrix-sdk-common = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-common", features = ["js"] }
+matrix-sdk-crypto = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-crypto", features = ["js", "testing", "x-hybrid-olm"] }
+matrix-sdk-indexeddb = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-indexeddb", default-features = false, features = ["e2e-encryption", "testing", "x-hybrid-olm"] }
+matrix-sdk-test = { path = "../.upstream/matrix-rust-sdk/testing/matrix-sdk-test" }
+pqolm = { path = "../../pqolm" }
+ruma = "0.18.0"
+serde_json = "1.0.154"
+wasm-bindgen-test = { version = "0.3.80", default-features = false, features = ["std"] }
+
+[workspace]
+
+# The same source as the upstream workspace's own [patch] for this crate.
+[patch.crates-io]
+const_panic = { git = "https://github.com/jplatte/const_panic", rev = "e0b317a9a7bde2d48a7d15b6a60d70e4a41d3b5f" }

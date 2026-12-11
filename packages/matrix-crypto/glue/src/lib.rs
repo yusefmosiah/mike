@@ -16,9 +16,11 @@ pub mod claims;
 pub mod prekeys;
 pub mod responder;
 mod session;
+#[doc(hidden)]
+pub mod testing;
 
 pub use prekeys::Prekeys;
-pub use session::create_outbound;
+pub use session::{create_outbound, record_fits};
 
 /// One-time or fallback key objects by key id, as `/keys/claim` and
 /// `/keys/upload` carry them.

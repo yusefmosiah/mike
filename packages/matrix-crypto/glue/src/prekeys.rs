@@ -29,6 +29,27 @@ struct Upkeep {
     adopted: bool,
 }
 
+/// What the account's pickle keeps for this crate beside the prekey store
+/// (`PickledAccount::hybrid_kept`).
+#[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
+pub struct Kept {
+    /// Events whose handling waits for a write ([`crate::responder::Pending`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending: Vec<crate::responder::Pending>,
+    /// The stored prekeys went back ([`Prekeys::require_retirement`]), until
+    /// retired: the prekey store does not keep that state itself (it derives
+    /// it from the account at load).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restored: bool,
+}
+
+impl Kept {
+    /// Nothing kept: the member is left out of the pickle.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty() && !self.restored
+    }
+}
+
 /// An account's prekey store, the write prepared for its next save, and what
 /// its upkeep could not do.
 #[derive(Debug)]
@@ -36,6 +57,8 @@ pub struct Prekeys {
     pub(crate) store: PrekeyStore,
     pub(crate) write: Option<PreparedBatch>,
     upkeep: Upkeep,
+    /// What the account's pickle keeps for this crate.
+    pub kept: Kept,
 }
 
 fn secs(now: MilliSecondsSinceUnixEpoch) -> u64 {
@@ -62,6 +85,7 @@ impl Prekeys {
                 last_error,
                 ..Default::default()
             },
+            kept: Kept::default(),
         }
     }
 
@@ -70,27 +94,34 @@ impl Prekeys {
     /// account does, with its fallback key kept through the grace period
     /// beside the new pair; the caller saves them before anything is
     /// uploaded ([`Prekeys::adopted`]), so that every later load finds the
-    /// same keys.
+    /// same keys. `kept` is what was saved with them ([`Kept`]).
     pub fn load(
         account: &mut Account,
         pickle: Option<PrekeyStorePickle>,
+        kept: Kept,
         now: MilliSecondsSinceUnixEpoch,
     ) -> Result<Self, Error> {
         let Some(pickle) = pickle else {
             let mut prekeys = Self::new(account, now);
             prekeys.upkeep.adopted = true;
+            prekeys.kept = kept;
             return Ok(prekeys);
         };
         let store = PrekeyStore::from_pickle(pickle, account)?;
         let last_error = store.needs_retirement().then_some(Error::NeedsRetirement);
-        Ok(Self {
+        let mut prekeys = Self {
             store,
             write: None,
             upkeep: Upkeep {
                 last_error,
                 ..Default::default()
             },
-        })
+            kept,
+        };
+        if prekeys.kept.restored {
+            prekeys.require_retirement();
+        }
+        Ok(prekeys)
     }
 
     /// The prekey store.
@@ -113,7 +144,16 @@ impl Prekeys {
             store: self.store.copy_beside(account)?,
             write: None,
             upkeep: self.upkeep.clone(),
+            kept: self.kept.clone(),
         })
+    }
+
+    /// Puts the prekeys into the needs-retirement state: the stored account
+    /// went back (see [`crate::responder::PREKEYS_MARK`]).
+    pub fn require_retirement(&mut self) {
+        self.store.require_retirement();
+        self.upkeep.last_error = Some(Error::NeedsRetirement);
+        self.kept.restored = true;
     }
 
     /// Takes over what `other`'s upkeep could not do: for a copy of an
@@ -186,6 +226,7 @@ impl Prekeys {
     ) -> Result<(), Error> {
         maintenance::retire(&mut self.store, account, secs(now))?;
         self.upkeep.last_error = None;
+        self.kept.restored = false;
         Ok(())
     }
 

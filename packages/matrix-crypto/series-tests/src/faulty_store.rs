@@ -1,9 +1,11 @@
 //! A store that fails the sync's write on purpose: it wraps another store
 //! and, for a save that carries the account, returns an error before
 //! handing it on (nothing is written) or after (it is written, and the
-//! caller cannot tell). Everything else is the inner store's. The
-//! delegation is upstream's own (`store/traits.rs`), as in
-//! `upstream_format_store.rs`.
+//! caller cannot tell). Around a later save of the account it can also let
+//! another writer store the account, or stop the process (the save never
+//! returns: the test drops the caller, as a crash would). Everything else is
+//! the inner store's. The delegation is upstream's own
+//! (`store/traits.rs`), as in `upstream_format_store.rs`.
 
 use std::{collections::HashMap, sync::Mutex};
 
@@ -30,6 +32,18 @@ use ruma::{
 use vodozemac::Curve25519PublicKey;
 use zeroize::Zeroizing;
 
+/// What happens around a later save of the account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Then {
+    /// Another writer (another process of the device) loads the account and
+    /// stores it once more, just after it.
+    Interlope,
+    /// The process stops just before the save reaches the store.
+    CrashBefore,
+    /// The process stops just after the save was stored.
+    CrashAfter,
+}
+
 /// Where a save of the account fails.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fault {
@@ -55,6 +69,10 @@ pub struct FaultyStore<S> {
     pub inner: S,
     /// The fault for the next saves of the account: how many.
     fault: Mutex<Option<(Fault, usize)>>,
+    /// What happens at a later save of the account: after how many others.
+    then: Mutex<Option<(Then, usize)>>,
+    /// Told when the process stopped.
+    pub crashed: tokio::sync::Notify,
 }
 
 impl<S> FaultyStore<S> {
@@ -62,7 +80,56 @@ impl<S> FaultyStore<S> {
         Self {
             inner,
             fault: Mutex::new(None),
+            then: Mutex::new(None),
+            crashed: tokio::sync::Notify::new(),
         }
+    }
+
+    /// `then` happens at the save of the account after the next `skip`.
+    pub fn then(&self, then: Then, skip: usize) {
+        *self.then.lock().unwrap() = Some((then, skip));
+    }
+
+    fn take_then(&self, has_account: bool) -> Option<Then> {
+        let mut guard = self.then.lock().unwrap();
+        let (then, skip) = guard.as_mut().filter(|_| has_account)?;
+        if *skip > 0 {
+            *skip -= 1;
+            return None;
+        }
+        let then = *then;
+        *guard = None;
+        Some(then)
+    }
+
+    /// Runs `save` of a write (carrying the account or not) with `then`.
+    async fn around(&self, has_account: bool, save: impl Future<Output = Result<()>>) -> Result<()>
+    where
+        S: CryptoStore,
+        S::Error: Into<CryptoStoreError>,
+    {
+        let then = self.take_then(has_account);
+        if then == Some(Then::CrashBefore) {
+            return self.crash().await;
+        }
+        save.await?;
+        match then {
+            Some(Then::CrashAfter) => self.crash().await,
+            Some(Then::Interlope) => {
+                let other = self.inner.load_account().await.map_err(Into::into)?;
+                let changes = PendingChanges { account: other };
+                self.inner
+                    .save_pending_changes(changes)
+                    .await
+                    .map_err(Into::into)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    async fn crash(&self) -> Result<()> {
+        self.crashed.notify_one();
+        std::future::pending().await
     }
 
     /// Fails the next `times` saves of the account at `fault`.
@@ -95,10 +162,14 @@ where
     }
 
     async fn save_pending_changes(&self, changes: PendingChanges) -> Result<()> {
-        self.inner
-            .save_pending_changes(changes)
-            .await
-            .map_err(Into::into)
+        let has_account = changes.account.is_some();
+        let save = async {
+            self.inner
+                .save_pending_changes(changes)
+                .await
+                .map_err(Into::into)
+        };
+        self.around(has_account, save).await
     }
 
     async fn load_identity(&self) -> Result<Option<PrivateCrossSigningIdentity>> {
@@ -110,7 +181,9 @@ where
         if fault == Some(Fault::Before) {
             return Err(CryptoStoreError::backend(Injected));
         }
-        self.inner.save_changes(changes).await.map_err(Into::into)?;
+        let has_account = changes.account.is_some();
+        let save = async { self.inner.save_changes(changes).await.map_err(Into::into) };
+        self.around(has_account, save).await?;
         if fault == Some(Fault::After) {
             return Err(CryptoStoreError::backend(Injected));
         }

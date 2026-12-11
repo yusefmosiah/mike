@@ -2,11 +2,13 @@
 # pinned matrix-rust-sdk and matrix-sdk-crypto-wasm commits from GitHub
 # (anonymous, read-only), applies the series, enforces the containment
 # tripwires, checks the crates natively and on wasm32 with and without the
-# x-hybrid-olm feature, and runs upstream's matrix-sdk-crypto unit tests with
-# the feature off and on, all through packages/matrix-crypto/verify.sh. The
-# series builds against packages/pqolm by path, so it also runs when that
-# crate changes. Nothing deploys this package yet, so it does not gate the
-# staging deploy. See docs/ci.md.
+# x-hybrid-olm feature, runs upstream's matrix-sdk-crypto unit tests with
+# the feature off and on, and runs the IndexedDB tests (the series' own and
+# upstream's matrix-sdk-indexeddb suite, off and on) in headless Chrome, all
+# through packages/matrix-crypto/verify.sh. The series builds against
+# packages/pqolm by path, so it also runs when that crate changes. Nothing
+# deploys this package yet, so it does not gate the staging deploy. See
+# docs/ci.md.
 name: matrix-crypto
 
 on:
@@ -32,9 +34,9 @@ permissions:
 
 jobs:
   verify:
-    name: Upstream crypto patch series (native, wasm32, upstream tests)
+    name: Upstream crypto patch series (native, wasm32, upstream tests, IndexedDB in Chrome)
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 90
     env:
       # Incremental artefacts only bloat the cache on a one-shot runner.
       CARGO_INCREMENTAL: "0"
@@ -45,6 +47,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup toolchain install
+      # The IndexedDB tests run in the runner's Google Chrome through
+      # wasm-pack, which fetches the matching chromedriver.
+      - name: wasm-pack
+        run: cargo install --locked wasm-pack --version 0.14.0
       # Downloaded crates and the build output. The key covers everything
       # that decides what gets compiled: the pins, the series, the lockfiles,
       # the toolchain and the linked crate. A miss restores the newest older
@@ -56,7 +62,7 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
             packages/matrix-crypto/target
-          key: matrix-crypto-${{ runner.os }}-${{ hashFiles('packages/matrix-crypto/UPSTREAM', 'packages/matrix-crypto/rust-toolchain.toml', 'packages/matrix-crypto/locks/*', 'packages/matrix-crypto/patches/**', 'packages/pqolm/Cargo.toml', 'packages/pqolm/src/**', 'packages/matrix-crypto/glue/**') }}
+          key: matrix-crypto-${{ runner.os }}-${{ hashFiles('packages/matrix-crypto/UPSTREAM', 'packages/matrix-crypto/rust-toolchain.toml', 'packages/matrix-crypto/locks/*', 'packages/matrix-crypto/patches/**', 'packages/pqolm/Cargo.toml', 'packages/pqolm/src/**', 'packages/matrix-crypto/glue/**', 'packages/matrix-crypto/idb-tests/**') }}
           restore-keys: matrix-crypto-${{ runner.os }}-
       - name: verify.sh
         run: ./verify.sh
