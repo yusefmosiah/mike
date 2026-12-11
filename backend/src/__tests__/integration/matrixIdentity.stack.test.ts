@@ -414,7 +414,7 @@ maybeDescribe("matrix_accounts on Postgres", () => {
     expect(await stackSql("select id from public.matrix_accounts where id = $1", [row.id])).toHaveLength(1);
   });
 
-  it("runs the documented SQL that purges stored passwords (never the sink's) and retires a reset sink", async () => {
+  it("runs the documented SQL that purges stored passwords (never the sink's), counts open resets, and retires a reset sink", async () => {
     const store = dbAccountStore(db);
     const home = `retire-${randomUUID().slice(0, 8)}.test`;
     const sealed = { reauth_secret_ciphertext: "c", reauth_secret_iv: "i", reauth_secret_tag: "t" };
@@ -429,6 +429,12 @@ maybeDescribe("matrix_accounts on Postgres", () => {
     const [kept] = await stackSql("select reauth_secret_ciphertext from public.matrix_accounts where id = $1", [sink.data.id]);
     expect(person.reauth_secret_ciphertext).toBeNull();
     expect(kept.reauth_secret_ciphertext).toBe("c");
+
+    // Before rotating the secret: the open-reset check counts a recorded session.
+    const openResets = async () => Number((await stackSql(operatorSql("open-reset-sessions")))[0].open_resets);
+    const before = await openResets();
+    expect(await store.takeResetSlot(row.id, sealedSession(1), LIMITS)).toEqual({ ok: true, data: "taken" });
+    expect(await openResets()).toBe(before + 1);
 
     await stackSql(operatorSql("retire-reset-sink"), [home]);
     const [retired] = await stackSql("select state, reauth_secret_ciphertext from public.matrix_accounts where id = $1", [sink.data.id]);

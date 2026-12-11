@@ -532,7 +532,7 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     const unchanged = await p.masterKeys();
     // Two minutes later, the job runs.
     const at = Date.now() + 3 * 60 * 1000;
-    await closeDueIdentityReset(state.db as Db, { payload: { matrix_account_id: row.id } }, { store: memory.store, now: () => new Date(at), log: () => undefined });
+    await closeDueIdentityReset(state.db as Db, { id: "job-1", payload: { matrix_account_id: row.id } }, { store: memory.store, now: () => new Date(at), log: () => undefined });
     expect(rowOf(p.owner).identity_reset_session_ciphertext).toBeNull();
     const refused = await p.upload({ ...crossSigningFor(p.userId), auth: { session: s1 } });
     expect(refused.status).not.toBe(200);

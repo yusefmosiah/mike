@@ -63,13 +63,22 @@ import { resetNoticeSender, type ResetNoticeSender } from "./matrixIdentity.noti
 import { openReauthSecret, openResetSession, sealResetSession } from "./matrixIdentity.secrets";
 import { matrixUserId, secretBinding, type MatrixAccountRow } from "./matrixIdentity.shared";
 import { resetSink } from "./matrixIdentity.sink";
+import { dbAccountStore } from "./matrixIdentity.store";
 
 export const IDENTITY_RESETS_PER_WINDOW = 3;
 export const IDENTITY_RESET_WINDOW_SECONDS = 24 * 60 * 60;
 /** How long a completed reset session may stay usable before the backend closes it. */
 export const IDENTITY_RESET_CLOSE_AFTER_SECONDS = 2 * 60;
-/** Synapse forgets a session 48 hours after it was opened; closing one later is moot. */
+/**
+ * Synapse forgets a session 48 hours after it was opened, which was before
+ * the backend authorised it; 48 hours after authorisation, closing it is moot.
+ */
 const SESSION_LIFETIME_MS = 48 * 60 * 60 * 1000;
+/** A session the deadline job has failed to close for this long raises an alert. */
+export const IDENTITY_RESET_CLOSE_ALERT_AFTER_MS = 10 * 60 * 1000;
+/** The deadline job's retry interval: the time it has been failing, from 30 seconds up to 5 minutes. */
+const CLOSE_RETRY_MIN_MS = 30 * 1000;
+const CLOSE_RETRY_MAX_MS = 5 * 60 * 1000;
 
 export const IDENTITY_RESET_CLOSE_JOB = "matrix.identity_reset.close";
 
@@ -109,6 +118,10 @@ function defaultScheduleClose(db: Db) {
       // row when the job runs, and the job defers itself until then.
       dedupeKey: `${IDENTITY_RESET_CLOSE_JOB}:${accountId}`,
       runAt: runAt.toISOString(),
+      // The job paces its own retries (closeDueIdentityReset) and ends by
+      // itself 48 hours after authorisation; it must never reach `failed`
+      // while the session could still be used.
+      maxAttempts: 2_147_483_647,
     });
   };
 }
@@ -135,9 +148,7 @@ async function closeRecordedSession(b: Bridge, row: MatrixAccountRow, admin: Adm
   const ids = { account_id: row.id };
   const secret = b.config.reauthEncryptionSecret;
   const session = secret ? openResetSession(secret, row, secretBinding(row)) : null;
-  const expired =
-    row.identity_reset_session_close_after !== null &&
-    b.now().getTime() - Date.parse(row.identity_reset_session_close_after) > SESSION_LIFETIME_MS;
+  const expired = sessionExpired(b, row);
   if (session !== null && !expired) {
     const sink = await resetSink(b);
     if (!sink.ok) return sink;
@@ -153,18 +164,50 @@ async function closeRecordedSession(b: Bridge, row: MatrixAccountRow, admin: Adm
     if (closed.data !== "completed" && closed.data !== "unknown_session") {
       return internalFailure(new Error(`identity-reset session not closed: ${closed.data}`));
     }
-  } else if (session === null) {
-    b.log("a recorded identity-reset session does not decrypt; forgetting it", ids);
   }
   const cleared = await b.store.clearResetSession(row.id, sealed);
   if (!cleared.ok) return internalFailure(cleared.error);
+  if (session === null && !expired) {
+    // The session id cannot be read back (the encryption secret was rotated
+    // or removed while the reset was open, or the row was altered), so it
+    // cannot be closed. Keeping the record would block every later reset
+    // and close nothing; it is forgotten, loudly.
+    b.log(
+      "ALERT a recorded identity-reset session does not decrypt and could not be closed; it may stay usable on the homeserver for up to 48 hours from its authorisation",
+      ids,
+    );
+    await b.audit({
+      userId: row.owner_user_id ?? "",
+      action: "chat.identity_reset.close_failed",
+      surface: "chat",
+      detail: {
+        matrix_account_id: row.id,
+        reason,
+        cause: "session_unreadable",
+        usable_until: authorisedAt(row) === null ? null : new Date(authorisedAt(row)! + SESSION_LIFETIME_MS).toISOString(),
+      },
+    });
+    return ok(null);
+  }
   await b.audit({
     userId: row.owner_user_id ?? "",
     action: "chat.identity_reset.closed",
     surface: "chat",
-    detail: { matrix_account_id: row.id, reason },
+    detail: { matrix_account_id: row.id, reason: expired ? "expired" : reason },
   });
   return ok(null);
+}
+
+/** When the recorded reset was authorised: its close deadline less the grace period. */
+function authorisedAt(row: MatrixAccountRow): number | null {
+  if (!row.identity_reset_session_close_after) return null;
+  return Date.parse(row.identity_reset_session_close_after) - IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000;
+}
+
+/** 48 hours after authorisation: Synapse has forgotten the session, so there is nothing left to close. */
+function sessionExpired(b: Bridge, row: MatrixAccountRow): boolean {
+  const at = authorisedAt(row);
+  return at !== null && b.now().getTime() >= at + SESSION_LIFETIME_MS;
 }
 
 export async function authorizeIdentityReset(
@@ -355,23 +398,55 @@ export async function finishIdentityReset(
  * come, whether or not the client reported back. Throws to be retried;
  * defers itself while the deadline is still ahead.
  */
-export async function closeDueIdentityReset(db: Db, job: Pick<DbJob, "payload">, overrides: BridgeOverrides = {}): Promise<void> {
+export async function closeDueIdentityReset(
+  db: Db,
+  job: Pick<DbJob, "id" | "payload">,
+  overrides: BridgeOverrides = {},
+): Promise<void> {
   const accountId = job.payload.matrix_account_id;
   if (typeof accountId !== "string") return;
-  const b = bridge(db, overrides);
-  if (!b) {
-    // Switched off: nothing can reach the homeserver. Try again later; the
-    // session itself expires on Synapse 48 hours after it was opened.
-    throw new DbJobDeferredError(new Date(Date.now() + 60 * 60 * 1000).toISOString(), "chat_identity_unconfigured");
-  }
-  const found = await b.store.findById(accountId);
+  const ids = { job_id: job.id, account_id: accountId };
+  const found = await (overrides.store ?? dbAccountStore(db)).findById(accountId);
   if (!found.ok) throw found.error instanceof Error ? found.error : new Error("matrix account lookup failed");
   const row = found.data;
   if (!row || !row.identity_reset_session_ciphertext || !row.identity_reset_session_close_after) return;
+  const b = bridge(db, overrides);
+  if (!b) {
+    // Switched off: nothing can reach the homeserver. Try again later; the
+    // session itself expires on Synapse 48 hours after it was opened, and the
+    // first run after the bridge is back forgets the record if it has.
+    console.error(
+      "[matrix-identity] ALERT the chat bridge is switched off while an identity-reset session is open; it cannot be closed until the bridge is back",
+      ids,
+    );
+    throw new DbJobDeferredError(new Date(Date.now() + 60 * 60 * 1000).toISOString(), "chat_identity_unconfigured");
+  }
   const due = Date.parse(row.identity_reset_session_close_after);
-  if (due > b.now().getTime()) throw new DbJobDeferredError(new Date(due).toISOString(), "identity_reset_not_due");
-  const admin = await prepareAdmin(b);
-  if (!admin.ok) throw new Error("identity-reset session not closed: homeserver unavailable");
-  const closed = await closeRecordedSession(b, row, admin.data, "deadline");
-  if (!closed.ok) throw new Error("identity-reset session not closed");
+  const now = b.now().getTime();
+  if (due > now) throw new DbJobDeferredError(new Date(due).toISOString(), "identity_reset_not_due");
+
+  // Past 48 hours from authorisation the record is only forgotten, which
+  // needs no homeserver.
+  let admin: Admin = { adminUserId: "" };
+  let closed: ServiceResult<null>;
+  if (sessionExpired(b, row)) {
+    closed = await closeRecordedSession(b, row, admin, "deadline");
+  } else {
+    const prepared = await prepareAdmin(b);
+    closed = prepared.ok ? await closeRecordedSession(b, row, (admin = prepared.data), "deadline") : prepared;
+  }
+  if (closed.ok) return;
+
+  // Not closed. Retry, on this job's own schedule, until it is closed or
+  // 48 hours have passed since authorisation (the next run then forgets
+  // it): a deferral spends no attempts, so the job cannot reach `failed`
+  // while the session could still be used.
+  const failingFor = now - due;
+  if (failingFor >= IDENTITY_RESET_CLOSE_ALERT_AFTER_MS) {
+    b.log("ALERT an identity-reset session has not been closed for over 10 minutes; it stays usable on the homeserver until it is", ids);
+  } else {
+    b.log("an identity-reset session could not be closed yet; retrying", ids);
+  }
+  const retryIn = Math.min(Math.max(failingFor, CLOSE_RETRY_MIN_MS), CLOSE_RETRY_MAX_MS);
+  throw new DbJobDeferredError(new Date(now + retryIn).toISOString(), "identity_reset_close_retry");
 }

@@ -437,6 +437,8 @@ describe("identity reset", () => {
       payload: { matrix_account_id: memory.rows()[0].id },
       dedupeKey: `matrix.identity_reset.close:${memory.rows()[0].id}`,
       runAt: expect.any(String),
+      // Never `failed` while the session could be used (closeDueIdentityReset paces itself).
+      maxAttempts: 2_147_483_647,
     });
     expect(tables.audit_events).toEqual([
       expect.objectContaining({

@@ -222,8 +222,9 @@ off, `404 chat_account_not_found` when the caller has no active chat account
 yet (they never create one), `409 chat_identity_blocked` and `403
 chat_account_closed` as above, `403 recent_sign_in_required`, `403
 recent_credential_change` (removing devices and identity reset, see
-"Cooling-off after a credential change"), `429`, and the generic `500` for a homeserver or database failure. The identity reset's own
-answers are under "Identity reset".
+"Cooling-off after a credential change"), `429`, and the generic `500` for a
+homeserver or database failure. The identity reset's own answers are under
+"Identity reset".
 
 ## Switching it on
 
@@ -569,6 +570,24 @@ There is no re-encryption tool yet. After a rotation:
    where kind = 'reset_sink' and server_name = '<server name>' and state <> 'deactivated';
   ```
 
+- an identity-reset session still open (authorised in the last two minutes,
+  or not yet closed because the homeserver was down) cannot be read back, so
+  it cannot be closed: the record is forgotten, the log says `ALERT a
+  recorded identity-reset session does not decrypt`, the audit log records
+  `chat.identity_reset.close_failed`, and the session may stay usable on the
+  homeserver for up to 48 hours from its authorisation. **Do not rotate or
+  remove the secret while a reset is open.** Check first; this must return 0:
+
+  <!-- operator-sql: open-reset-sessions -->
+  ```sql
+  select count(*) as open_resets
+    from public.matrix_accounts
+   where identity_reset_session_ciphertext is not null;
+  ```
+
+  Switching identity reset `off`, or the bridge off, is not a way around
+  this: the deadline job then cannot run either.
+
 Rotate only when the old secret has leaked, and expect to purge the stored
 passwords with the SQL above.
 
@@ -698,13 +717,28 @@ keys is refused from the device that started the reset and from another
 device, someone else's is refused, the published identity is unchanged, and
 a new reset still works. Each close is written to the audit log as
 `chat.identity_reset.closed` with its reason (`finished`, `deadline`,
-`superseded`, or why an authorisation was abandoned).
+`superseded`, `expired`, or why an authorisation was abandoned). A recorded
+session that does not decrypt (the encryption secret was rotated or removed
+while the reset was open) cannot be closed: it is forgotten so later resets
+are not blocked, the log says `ALERT a recorded identity-reset session does
+not decrypt`, and the audit log records `chat.identity_reset.close_failed`
+with the time until which it may stay usable (48 hours from authorisation).
 
 **What remains is the window between authorisation and closing**: at most
 two minutes, or until the client calls `finish`, or until the deadline job
-runs (the queue runs due jobs every few seconds; while the homeserver is down
-the job retries and the window lasts until it succeeds; while chat is
-switched off it waits). Within it, whoever holds both the session id and an
+runs. The queue runs due jobs every few seconds. When closing fails (the
+homeserver is down), the job retries on its own schedule, after the time it
+has been failing, from 30 seconds up to every 5 minutes, and logs `ALERT an
+identity-reset session has not been closed for over 10 minutes` with the job
+id and row id once it has been failing that long (first after about 13
+minutes, then at each retry). It never ends in `failed` while the session
+could be used: it defers rather than spending attempts, and is queued with
+an unbounded attempt count besides. 48 hours after authorisation Synapse has
+forgotten the session, and the next run forgets the record without calling
+the homeserver (`chat.identity_reset.closed`, reason `expired`). While chat is
+switched off the job waits an hour at a time and logs an ALERT each time,
+since nothing can close the session; the window then lasts up to those 48
+hours. Within the window, whoever holds both the session id and an
 access token of the person can replace the person's identity again, with
 keys of their choice, without a new authorisation, audit entry or email. The
 id travels only between the person's client, the backend and the homeserver;
@@ -940,6 +974,6 @@ has an active chat account on this install.
 
 | Command | What it covers |
 |---|---|
-| `npm test --prefix backend -- src/modules/matrix-identity src/lib/__tests__/matrixIdentityConfig.test.ts src/middleware/recentSignIn.test.ts src/__tests__/integration/matrixIdentity.routes.test.ts src/__tests__/integration/matrixIdentity.lifecycle.routes.test.ts src/lib/dbq/__tests__/handlers.test.ts` | Localparts, tokens, secrets, the homeserver client against a stub server (a bare 404 is never "not found"), the state machine (races, crash recovery, collisions), devices, identity reset (session checks, order of audit, notice and release, the rolling limit, closing the session on finish, at the deadline and before the next reset, the sink), closing an account (every step failing and resuming, the homeserver check), colleague lookup scope, the fresh-sign-in rule for every `amr` method GoTrue writes, configuration, the routes, and the account-deletion job (the chat step first, deferral, the failure alert). These run in the default suite. |
-| `npm run test:stack --prefix backend` | `matrixIdentity.stack.test.ts`: the unique keys, the compare-and-set lease, the immutability trigger, the format check, the deny-all grants; that an auth user cannot be deleted while their chat account is open, the tombstone afterwards, the delete and reopen guards, deactivation by compare-and-set; reset slots in database time (rolling 24 hours, one open session); the reset sink's constraints; the startup count; and every operator SQL statement in this document, read from it and run as written. `recentSignIn.stack.test.ts`: the fresh-sign-in rule against the real GoTrue (see "Fresh sign-in"). Use `STACK_TEST_FRESH=1` after a schema change. |
+| `npm test --prefix backend -- src/modules/matrix-identity src/lib/__tests__/matrixIdentityConfig.test.ts src/middleware/recentSignIn.test.ts src/__tests__/integration/matrixIdentity.routes.test.ts src/__tests__/integration/matrixIdentity.lifecycle.routes.test.ts src/lib/dbq/__tests__/handlers.test.ts` | Localparts, tokens, secrets, the homeserver client against a stub server (a bare 404 is never "not found"), the state machine (races, crash recovery, collisions), devices, identity reset (session checks, order of audit, notice and release, the rolling limit, closing the session on finish, at the deadline and before the next reset, the deadline job's retries, alert and 48-hour end, an unreadable session, the sink, never minting for the sink), the cooling-off period after a credential change, closing an account (every step failing and resuming, the homeserver check), colleague lookup scope, the fresh-sign-in rule for every `amr` method GoTrue writes, configuration, the routes, and the account-deletion job (the chat step first, deferral, the failure alert). These run in the default suite. |
+| `npm run test:stack --prefix backend` | `matrixIdentity.stack.test.ts`: the unique keys, the compare-and-set lease, the immutability trigger, the format check, the deny-all grants; that an auth user cannot be deleted while their chat account is open, the tombstone afterwards, the delete and reopen guards, deactivation by compare-and-set; reset slots in database time (rolling 24 hours, one open session); the reset sink's constraints; the startup count; and every operator SQL statement in this document, read from it and run as written. `recentSignIn.stack.test.ts`: the fresh-sign-in rule against the real GoTrue (see "Fresh sign-in"). `credentialCooldown.stack.test.ts`: the cooling-off rule against the real GoTrue, both stolen-session attacks refused, the sources that count and do not, and the function's grants (see "Cooling-off after a credential change"). Use `STACK_TEST_FRESH=1` after a schema change. |
 | `npm run test:matrix --prefix backend` | Opt-in. It brings up `infra/matrix-local` with its own scripts and runs `matrixIdentity.harness.test.ts` against real Synapse, then always takes the harness down. The tests check that: <ul><li>a session's token signs in as a device that uploads keys;</li><li>a second session reuses the account;</li><li>home B refuses home A's token;</li><li>the stored password authorises an identity replacement;</li><li>a crash is recovered, and the stored password is dropped;</li><li>a token-login account created <em>before</em> the row, and an admin account, are refused;</li><li>a token-login account created <em>after</em> the row is refused when it has uploaded device keys or a cross-signing identity;</li><li>such an account with no keys <em>is</em> adopted (the residual risk above): the intruder's device and token are revoked and no password is kept;</li><li>the device list matches the homeserver's; removing one device, or all, revokes their access and refresh tokens;</li><li>a client replaces its master key only after the bridge completes its session's password stage, a session on another route is never completed, and an account without a stored password gets the typed refusal;</li><li>until it is closed, a completed session accepts a second replacement with other keys; once closed (on finish, or by the deadline job), the person's retry is refused from any device, so is anyone else's, the identity is unchanged, and a new reset still works;</li><li>closing an account erases it: its tokens die, token login is refused (`M_USER_DEACTIVATED`), the bridge mints nothing more, and the localpart cannot be registered again.</li></ul> |

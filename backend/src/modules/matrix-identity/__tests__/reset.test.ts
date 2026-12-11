@@ -294,7 +294,7 @@ describe("authorizeIdentityReset", () => {
   it("closes the session at the deadline even when the client never reports back", async () => {
     const { t, alice, reset, sinkId } = await setup();
     await reset();
-    const job = { payload: { matrix_account_id: alice.id } };
+    const job = { id: "job-1", payload: { matrix_account_id: alice.id } };
     await expect(closeDueIdentityReset(db, job, t.overrides)).rejects.toBeInstanceOf(DbJobDeferredError);
     expect(personRetry(t, "S1", alice)).toBe(true);
     t.advance(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
@@ -307,17 +307,81 @@ describe("authorizeIdentityReset", () => {
     expect(t.hs.calls.length).toBe(before);
   });
 
-  it("retries the deadline job when the homeserver fails, and defers while the bridge is off", async () => {
+  it("retries the deadline job on its own capped schedule, alerts after 10 minutes, and never gives up early", async () => {
     const { t, alice, reset } = await setup();
     await reset();
     t.advance(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
-    t.hs.failNext("uiaSubmit", { kind: "server_error", status: 502 });
-    const job = { payload: { matrix_account_id: alice.id } };
-    await expect(closeDueIdentityReset(db, job, t.overrides)).rejects.toThrow("identity-reset session not closed");
+    const job = { id: "job-1", payload: { matrix_account_id: alice.id } };
+    const attempt = async () => {
+      t.hs.failNext("uiaSubmit", { kind: "server_error", status: 502 });
+      const error = await closeDueIdentityReset(db, job, t.overrides).then(() => null, (e: unknown) => e);
+      // A deferral, never a thrown failure: it spends no attempts, so the job cannot reach `failed`.
+      expect(error).toBeInstanceOf(DbJobDeferredError);
+      return Date.parse((error as DbJobDeferredError).runAt) - t.now().getTime();
+    };
+    const delays: number[] = [];
+    const alerts = () => t.logs.filter((l) => l.message.startsWith("ALERT an identity-reset session has not been closed")).length;
+    for (let i = 0; i < 8; i += 1) {
+      delays.push(await attempt());
+      if (i === 3) expect(alerts()).toBe(0);
+      t.advance(delays.at(-1)!);
+    }
+    // 30 seconds while young, then the time it has been failing, capped at 5 minutes.
+    expect(delays).toEqual([30_000, 30_000, 60_000, 120_000, 240_000, 300_000, 300_000, 300_000]);
+    expect(alerts()).toBeGreaterThan(0);
+    // The alert names the job and the row, nothing else.
+    expect(t.logs.find((l) => l.message.startsWith("ALERT an identity-reset"))!.fields).toEqual({ job_id: "job-1", account_id: alice.id });
     expect(personRetry(t, "S1", alice)).toBe(true);
+
+    // While the bridge is off it waits an hour at a time.
     await expect(closeDueIdentityReset(db, job, { ...t.overrides, config: null })).rejects.toBeInstanceOf(DbJobDeferredError);
+    // Once the homeserver answers, the session is closed.
     await closeDueIdentityReset(db, job, t.overrides);
     expect(personRetry(t, "S1", alice)).toBe(false);
+    // Nothing left open: with the bridge off the job now simply ends.
+    await expect(closeDueIdentityReset(db, job, { ...t.overrides, config: null })).resolves.toBeUndefined();
+  });
+
+  it("forgets the record 48 hours after authorisation without the homeserver, and only then", async () => {
+    const { t, alice, reset } = await setup();
+    await reset();
+    const job = { id: "job-1", payload: { matrix_account_id: alice.id } };
+    t.advance(48 * 3_600_000 - 1);
+    t.hs.failNext("adminUserId", { kind: "server_error", status: 502 });
+    await expect(closeDueIdentityReset(db, job, t.overrides)).rejects.toBeInstanceOf(DbJobDeferredError);
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_session_ciphertext).not.toBeNull();
+    t.advance(1);
+    const before = t.hs.calls.length;
+    await closeDueIdentityReset(db, job, t.overrides);
+    expect(t.hs.calls.length).toBe(before);
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_session_ciphertext).toBeNull();
+    expect(t.audits.at(-1)).toMatchObject({ action: "chat.identity_reset.closed", detail: { matrix_account_id: alice.id, reason: "expired" } });
+  });
+
+  it("raises an alert and audits close_failed when the recorded session cannot be decrypted", async () => {
+    const { t, alice, reset } = await setup();
+    await reset();
+    t.memory.patch(alice.id, { identity_reset_session_tag: Buffer.alloc(16).toString("base64") });
+    t.advance(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
+    await closeDueIdentityReset(db, { id: "job-1", payload: { matrix_account_id: alice.id } }, t.overrides);
+    expect(t.logs.map((l) => l.message)).toContain(
+      "ALERT a recorded identity-reset session does not decrypt and could not be closed; it may stay usable on the homeserver for up to 48 hours from its authorisation",
+    );
+    expect(t.audits.at(-1)).toEqual({
+      userId: ALICE,
+      action: "chat.identity_reset.close_failed",
+      surface: "chat",
+      detail: {
+        matrix_account_id: alice.id,
+        reason: "deadline",
+        cause: "session_unreadable",
+        usable_until: new Date(Date.parse("2026-12-11T10:00:00.000Z") + 48 * 3_600_000).toISOString(),
+      },
+    });
+    expect(t.audits.some((a) => a.action === "chat.identity_reset.closed")).toBe(false);
+    // Not closed on the homeserver, but forgotten, so a later reset is not blocked.
+    expect(personRetry(t, "S1", alice)).toBe(true);
+    expect(t.memory.rows().find((r) => r.id === alice.id)!.identity_reset_session_ciphertext).toBeNull();
   });
 
   it("closes an earlier reset's session before authorising the next one", async () => {
