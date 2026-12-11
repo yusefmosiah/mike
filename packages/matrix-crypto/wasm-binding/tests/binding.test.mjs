@@ -1,0 +1,350 @@
+// The built binding, end to end from JavaScript: two hybrid machines on an
+// in-memory homeserver (harness.mjs), the whole flow, and every refusal as a
+// caller sees it: each one an error or an empty result, none a trap.
+//
+//   node --test tests/binding.test.mjs                  (the release build)
+//   HYBRID_BINDING_PKG=<dir> node --test tests/...      (another build)
+//
+// The machines use the in-memory store here; IndexedDB is run in Chrome by
+// browser.mjs. verify.sh runs both.
+//
+// What is NOT run here, on purpose: upstream's raw `encryptRoomEvent` (and
+// `encryptStateEvent`) in a room with no usable outbound session. The crypto
+// crate panics there ("Session wasn't created nor shared", open item 42, or
+// "Session expired"), which on WebAssembly is `RuntimeError: unreachable`:
+// the instance is dead, and every later call on any machine of the module
+// fails until it is loaded again (the binding design's probe killed its Node
+// process). The raw calls are not part of the surface a caller may use; the
+// checked variants below are, and the tests show they reject instead.
+import assert from "node:assert/strict";
+import { test, before } from "node:test";
+import { fileURLToPath } from "node:url";
+import { Client, Homeserver, keysOf, pair } from "./harness.mjs";
+
+const pkg =
+    process.env.HYBRID_BINDING_PKG ?? fileURLToPath(new URL("../../target/binding-pkg/release", import.meta.url));
+let b; // the binding module
+
+before(async () => {
+    b = await import(`${pkg}/node.mjs`);
+    await b.initAsync();
+});
+
+const ALICE = { user: "@alice:a.test", device: "ALICEDEV" };
+const BOB = { user: "@bob:b.test", device: "BOBDEV" };
+const ROOM = "!room:a.test";
+
+/** Two machines in a hybrid room: claimed, shared, and Bob holds the key. */
+async function talking() {
+    const hs = new Homeserver();
+    const { A, B } = await pair(b, hs, ALICE, BOB);
+    const shared = await A.share(ROOM, [BOB.user]);
+    await B.sync([ALICE.user]);
+    return { hs, A, B, shared };
+}
+
+/** Asserts a promise rejects with a checked encryption's typed error. */
+async function rejectsNotShared(promise, message) {
+    await assert.rejects(promise, (e) => {
+        assert.equal(e.name, "RoomKeyNotSharedError", `expected RoomKeyNotSharedError, got ${e.name}: ${e.message}`);
+        if (message) assert.match(e.message, message);
+        return true;
+    });
+}
+
+/** The module is alive: a call on a machine still answers. */
+async function alive(client) {
+    assert.equal((await client.m.identityKeys).ed25519.toBase64().length > 0, true);
+    assert.ok(Array.isArray(await client.m.outgoingRequests()));
+}
+
+test("the hybrid room algorithm's name, and the binding value that stands for it", () => {
+    assert.equal(b.hybridRoomAlgorithm(), "x.megolm.v1.aes-sha2.olm-mlkem768");
+    assert.equal(b.hybridEncryptionAlgorithm(), b.EncryptionAlgorithm.MegolmV1AesSha2);
+    // It is the default: no other value shares a room key in this build.
+    assert.equal(new b.EncryptionSettings().algorithm, b.hybridEncryptionAlgorithm());
+});
+
+test("keys upload with the hybrid one-time and fallback keys, and health is a plain object", async () => {
+    const hs = new Homeserver();
+    const A = await Client.open(b, hs, ALICE.user, ALICE.device);
+    const before = await b.hybridPrekeyHealth(A.m);
+    assert.equal(Object.getPrototypeOf(before), Object.prototype, "a plain object, not a class");
+    assert.deepEqual(keysOf(before), ["lastError", "needsRetirement", "rotationHeldBack", "waitingForUpload", "waitingReports"]);
+    assert.equal(before.waitingForUpload, true, "a new account's keys wait for the first upload");
+    await A.pump();
+    const algorithms = new Set(Object.keys(hs.state.oneTimeKeys[ALICE.user][ALICE.device]).map((k) => k.split(":")[0]));
+    assert.deepEqual([...algorithms].sort(), ["signed_curve25519", "x.mlkem768"]);
+    assert.deepEqual(Object.keys(hs.state.fallbackKeys[ALICE.user][ALICE.device]).sort(), ["signed_curve25519", "x.mlkem768"]);
+    const device = hs.state.devices[ALICE.user][ALICE.device];
+    assert.deepEqual(device.algorithms, ["x.olm-mlkem768.v3", "x.megolm.v1.aes-sha2.olm-mlkem768"]);
+    const after = await b.hybridPrekeyHealth(A.m);
+    assert.deepEqual(after, { needsRetirement: false, waitingForUpload: false, waitingReports: 0, rotationHeldBack: null, lastError: null });
+});
+
+test("two machines: cross-signing, the claim loop (two rounds), share, checked encrypt, decrypt, reply", async () => {
+    const hs = new Homeserver();
+    const { A, B } = await pair(b, hs, ALICE, BOB);
+    // Each knows the other's identity and device, signed by its owner.
+    const bobAtAlice = await A.m.getIdentity(A.userId(BOB.user));
+    assert.ok(bobAtAlice, "Alice knows Bob's identity");
+    assert.equal(bobAtAlice.identityNeedsUserApproval(), false);
+    assert.equal((await A.m.getDevice(A.userId(BOB.user), new b.DeviceId(BOB.device))).isCrossSignedByOwner(), true);
+    assert.equal((await A.m.crossSigningStatus()).hasMaster, true);
+
+    // The room: settings under the hybrid algorithm, read back as set.
+    const settings = new b.RoomSettings();
+    settings.algorithm = b.hybridEncryptionAlgorithm();
+    await A.m.setRoomSettings(new b.RoomId(ROOM), settings);
+    assert.equal((await A.m.getRoomSettings(new b.RoomId(ROOM))).algorithm, b.hybridEncryptionAlgorithm());
+
+    const { rounds, requests } = await A.share(ROOM, [BOB.user]);
+    assert.equal(rounds, 2, "getMissingSessions until nothing: the signed_curve25519 claim, then the x.mlkem768 one");
+    assert.deepEqual(hs.state.claims, [`${ALICE.user} signed_curve25519 one-time`, `${ALICE.user} x.mlkem768 one-time`]);
+    assert.equal(requests, 1);
+    const inbox = hs.state.inbox[BOB.user][BOB.device];
+    assert.deepEqual(inbox.map((e) => `${e.type} ${e.content.algorithm}`), ["m.room.encrypted x.olm-mlkem768.v3"]);
+    assert.ok(inbox[0].content["x.kem"], "the first message carries x.kem");
+
+    const event = await A.encrypt(ROOM, "hello hybrid", "$1");
+    assert.equal(event.content.algorithm, b.hybridRoomAlgorithm());
+
+    await B.sync([ALICE.user]);
+    assert.deepEqual(await B.decrypt(ROOM, event), { body: "hello hybrid", senderDevice: ALICE.device });
+
+    // The reply: Bob shares on the hybrid session Alice's first message
+    // opened (no claim of Alice's keys), encrypts; Alice reads.
+    const reply = await B.share(ROOM, [ALICE.user]);
+    assert.equal(reply.rounds, 0);
+    assert.equal(hs.state.claims.length, 2, "nothing more was claimed");
+    assert.deepEqual(hs.state.inbox[ALICE.user][ALICE.device].map((e) => e.content.algorithm), ["x.olm-mlkem768.v3"]);
+    const answer = await B.encrypt(ROOM, "hello back", "$2");
+    await A.sync([BOB.user]);
+    assert.deepEqual(await A.decrypt(ROOM, answer), { body: "hello back", senderDevice: BOB.device });
+});
+
+test("a decrypted room event is reported as protected by the hybrid room algorithm", async () => {
+    const { A, B } = await talking();
+    const event = await A.encrypt(ROOM, "which algorithm", "$3");
+    await B.decrypt(ROOM, event);
+    assert.equal(await b.hybridRoomEventAlgorithm(B.m, JSON.stringify(event), ROOM), b.hybridRoomAlgorithm());
+    // A stock-labelled copy is not (and does not decrypt).
+    const stock = structuredClone(event);
+    stock.content.algorithm = "m.megolm.v1.aes-sha2";
+    await assert.rejects(b.hybridRoomEventAlgorithm(B.m, JSON.stringify(stock), ROOM), /not a hybrid room event/);
+    await assert.rejects(B.decrypt(ROOM, stock));
+    // An event under a room key not held: rejected, not guessed.
+    const unknown = structuredClone(event);
+    unknown.content.session_id = "AAAA";
+    await assert.rejects(b.hybridRoomEventAlgorithm(B.m, JSON.stringify(unknown), ROOM), /not held/);
+    await alive(B);
+});
+
+test("encryptRoomEventChecked and encryptStateEventChecked reject with no share, and the module lives on", async () => {
+    const hs = new Homeserver();
+    const { A } = await pair(b, hs, ALICE, BOB);
+    await rejectsNotShared(b.encryptRoomEventChecked(A.m, "!none:a.test", "m.room.message", "{}"), /share first/);
+    await rejectsNotShared(b.encryptStateEventChecked(A.m, "!none:a.test", "m.room.topic", "", "{}"), /share first/);
+    // Malformed input is an ordinary error, thrown before anything runs.
+    assert.throws(() => b.encryptRoomEventChecked(A.m, "not a room id", "m.room.message", "{}"), /invalid room id/);
+    await alive(A);
+});
+
+test("a share whose requests were not sent yet is not used", async () => {
+    const hs = new Homeserver();
+    const { A } = await pair(b, hs, ALICE, BOB);
+    await A.claimSessions([BOB.user]);
+    const requests = await A.m.shareRoomKey(new b.RoomId(ROOM), [A.userId(BOB.user)], A.hybridSettings());
+    assert.equal(requests.length, 1);
+    await rejectsNotShared(b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", "{}"), /send its requests/);
+    for (const r of requests) await A.send(r);
+    const content = JSON.parse(await b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", "{}"));
+    assert.equal(content.algorithm, b.hybridRoomAlgorithm());
+});
+
+test("a stock-algorithm share is refused, and encrypting after it rejects instead of trapping (item 42)", async () => {
+    const hs = new Homeserver();
+    const { A } = await pair(b, hs, ALICE, BOB);
+    await A.claimSessions([BOB.user]);
+    for (const algorithm of [b.EncryptionAlgorithm.Unknown, b.EncryptionAlgorithm.OlmV1Curve25519AesSha2]) {
+        const settings = new b.EncryptionSettings();
+        settings.algorithm = algorithm;
+        await assert.rejects(A.m.shareRoomKey(new b.RoomId("!stock:a.test"), [A.userId(BOB.user)], settings));
+    }
+    // The failed share left no usable session: upstream's encryptRoomEvent
+    // would panic here; the checked call rejects.
+    await rejectsNotShared(b.encryptRoomEventChecked(A.m, "!stock:a.test", "m.room.message", "{}"));
+    await rejectsNotShared(b.encryptStateEventChecked(A.m, "!stock:a.test", "m.room.name", "", "{}"));
+    await alive(A);
+});
+
+test("a share before our identity is set up is refused, and encrypting after it rejects", async () => {
+    // No cross-signing: our own identity is not verified, so no room key is
+    // shared (the trust rule), and upstream's encryptRoomEvent would panic.
+    const hs = new Homeserver();
+    const A = await Client.open(b, hs, ALICE.user, ALICE.device);
+    const B = await Client.open(b, hs, BOB.user, BOB.device);
+    for (const c of [A, B]) await c.pump();
+    await A.m.updateTrackedUsers([A.userId(BOB.user)]);
+    await A.pump();
+    await assert.rejects(A.share(ROOM, [BOB.user]), /CrossSigningNotSetup|not set up|cross-signing/i);
+    await rejectsNotShared(b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", "{}"));
+    await alive(A);
+});
+
+test("room settings: Olm is refused, a hybrid room cannot be changed, a stock setting shares nothing", async () => {
+    const hs = new Homeserver();
+    const { A } = await pair(b, hs, ALICE, BOB);
+    const olm = new b.RoomSettings();
+    olm.algorithm = b.EncryptionAlgorithm.OlmV1Curve25519AesSha2;
+    await assert.rejects(A.m.setRoomSettings(new b.RoomId("!olm:a.test"), olm));
+    const hybrid = new b.RoomSettings();
+    hybrid.algorithm = b.hybridEncryptionAlgorithm();
+    await A.m.setRoomSettings(new b.RoomId(ROOM), hybrid);
+    const stock = new b.RoomSettings();
+    stock.algorithm = b.EncryptionAlgorithm.Unknown;
+    await assert.rejects(A.m.setRoomSettings(new b.RoomId(ROOM), stock), "a hybrid room is not changed to stock");
+    // Upstream accepts stock Megolm as a new room's setting (it stores what
+    // the room's state says); nothing can be shared under it.
+    await A.m.setRoomSettings(new b.RoomId("!stock:a.test"), stock);
+    assert.equal((await A.m.getRoomSettings(new b.RoomId("!stock:a.test"))).algorithm, b.EncryptionAlgorithm.Unknown);
+    const settings = new b.EncryptionSettings();
+    settings.algorithm = (await A.m.getRoomSettings(new b.RoomId("!stock:a.test"))).algorithm;
+    await A.claimSessions([BOB.user]);
+    await assert.rejects(A.m.shareRoomKey(new b.RoomId("!stock:a.test"), [A.userId(BOB.user)], settings));
+    await rejectsNotShared(b.encryptRoomEventChecked(A.m, "!stock:a.test", "m.room.message", "{}"));
+    await alive(A);
+});
+
+test("concurrent checked encryptions at a session's message limit reject the one past it", async () => {
+    // Without the binding's one-at-a-time lock all three would pass the check
+    // at count 0, and the third would reach upstream's "Session expired" panic.
+    const hs = new Homeserver();
+    const { A, B } = await pair(b, hs, ALICE, BOB);
+    const settings = A.hybridSettings();
+    settings.rotationPeriodMessages = 2n;
+    await A.share(ROOM, [BOB.user], settings);
+    const results = await Promise.allSettled([1, 2, 3].map((i) => A.encrypt(ROOM, `m${i}`, `$c${i}`)));
+    assert.deepEqual(results.map((r) => r.status), ["fulfilled", "fulfilled", "rejected"]);
+    assert.equal(results[2].reason.name, "RoomKeyNotSharedError");
+    assert.match(results[2].reason.message, /replaced: share again/);
+    // Sharing again rotates the session, and the room works.
+    await A.share(ROOM, [BOB.user], settings);
+    const event = await A.encrypt(ROOM, "after rotation", "$c4");
+    await B.sync([ALICE.user]);
+    assert.equal((await B.decrypt(ROOM, event)).body, "after rotation");
+});
+
+test("an invalidated room key is not used until the room key is shared again", async () => {
+    const { A } = await talking();
+    assert.equal(await A.m.invalidateGroupSession(new b.RoomId(ROOM)), true);
+    await rejectsNotShared(b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", "{}"), /share again/);
+    await A.share(ROOM, [BOB.user]);
+    assert.ok(await b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", "{}"));
+});
+
+test("room keys are not exported: the export is empty and its predicate is never called", async () => {
+    const { A, B } = await talking();
+    const event = await A.encrypt(ROOM, "x", "$e");
+    await B.decrypt(ROOM, event);
+    // A throwing predicate would trap the module if it were called
+    // (upstream `expect`s its result); it is not, since nothing is exported.
+    const exported = await B.m.exportRoomKeys(() => {
+        throw new Error("called");
+    });
+    assert.equal(exported, "[]");
+    await alive(B);
+});
+
+test("room key imports import nothing", async () => {
+    const hs = new Homeserver();
+    const A = await Client.open(b, hs, ALICE.user, ALICE.device);
+    const never = () => {
+        throw new Error("called");
+    };
+    const imported = await A.m.importExportedRoomKeys("[]", never);
+    assert.equal(imported.importedCount, 0);
+    const backedUp = await A.m.importBackedUpRoomKeys(new Map(), never, "1");
+    assert.equal(backedUp.importedCount, 0);
+    assert.deepEqual(JSON.parse(await A.m.importRoomKeys("[]", never)), { imported_count: 0, total_count: 0, keys: {} });
+    await alive(A);
+});
+
+test("key backup is never enabled", async () => {
+    const hs = new Homeserver();
+    const A = await Client.open(b, hs, ALICE.user, ALICE.device);
+    const key = b.BackupDecryptionKey.createRandomKey();
+    await A.m.enableBackupV1(key.megolmV1PublicKey.publicKeyBase64, "1");
+    assert.equal(await A.m.isBackupEnabled(), false);
+    assert.equal(await A.m.backupRoomKeys(), undefined);
+    await A.m.saveBackupDecryptionKey(key, "1");
+    assert.equal((await A.m.getBackupKeys()).decryptionKeyBase64, undefined, "the backup key is not kept");
+    await alive(A);
+});
+
+test("secrets bundles are refused both ways", async () => {
+    const hs = new Homeserver();
+    const { A } = await pair(b, hs, ALICE, BOB);
+    await assert.rejects(A.m.exportSecretsBundle(), /secrets bundle/);
+    const bundle = b.SecretsBundle.from_json({
+        cross_signing: { master_key: "a".repeat(43), self_signing_key: "b".repeat(43), user_signing_key: "c".repeat(43) },
+    });
+    await assert.rejects(A.m.importSecretsBundle(bundle), /secrets bundle/);
+    await alive(A);
+});
+
+test("dehydrated devices are refused", async () => {
+    const hs = new Homeserver();
+    const A = await Client.open(b, hs, ALICE.user, ALICE.device);
+    const devices = A.m.dehydratedDevices();
+    await assert.rejects(devices.create());
+    const key = b.DehydratedDeviceKey.createRandomKey();
+    await assert.rejects(devices.rehydrate(key, new b.DeviceId("DEHYDRATED"), JSON.stringify({ algorithm: "x", device_pickle: "x" })));
+    await alive(A);
+});
+
+/**
+ * A well-formed classical Olm pre-key message (version 3, protobuf fields,
+ * an inner message with its 8-byte MAC): it parses, so what refuses it is
+ * the hybrid build's rule, not the parser. Its keys are arbitrary.
+ */
+function classicalPreKeyBody() {
+    const fill = (n, v) => new Uint8Array(n).fill(v);
+    const field = (tag, bytes) => [tag, bytes.length, ...bytes];
+    const inner = [3, ...field(0x0a, fill(32, 7)), 0x10, 0, ...field(0x22, fill(16, 9)), ...fill(8, 1)];
+    const message = [3, ...field(0x0a, fill(32, 1)), ...field(0x12, fill(32, 2)), ...field(0x1a, fill(32, 3)), ...field(0x22, inner)];
+    return Buffer.from(message).toString("base64").replace(/=+$/, "");
+}
+
+test("a classical Olm to-device event comes out undecryptable", async () => {
+    const hs = new Homeserver();
+    const { A, B } = await pair(b, hs, ALICE, BOB);
+    const content = (type, body) => ({
+        algorithm: "m.olm.v1.curve25519-aes-sha2",
+        sender_key: A.m.identityKeys.curve25519.toBase64(),
+        ciphertext: { [B.m.identityKeys.curve25519.toBase64()]: { type, body } },
+    });
+    hs.deliver(BOB.user, BOB.device, { sender: ALICE.user, type: "m.room.encrypted", content: content(0, classicalPreKeyBody()) });
+    const processed = await B.sync([]);
+    assert.deepEqual(processed.map((e) => e.type), [b.ProcessedToDeviceEventType.UnableToDecrypt]);
+    // A hybrid session still works between them afterwards.
+    await A.share(ROOM, [BOB.user]);
+    const event = await A.encrypt(ROOM, "still hybrid", "$h");
+    await B.sync([ALICE.user]);
+    assert.equal((await B.decrypt(ROOM, event)).body, "still hybrid");
+});
+
+test("retire after restore runs, is refused while keys wait for upload, and health follows", async () => {
+    const hs = new Homeserver();
+    const A = await Client.open(b, hs, ALICE.user, ALICE.device);
+    // Refused while the first upload is still waiting.
+    await assert.rejects(b.hybridRetireAfterRestore(A.m));
+    await A.pump();
+    await b.hybridRetireAfterRestore(A.m);
+    // The new pair waits for upload; once sent, nothing is waiting.
+    assert.equal((await b.hybridPrekeyHealth(A.m)).waitingForUpload, true);
+    const before = hs.state.fallbackKeys[ALICE.user][ALICE.device]["x.mlkem768"].id;
+    await A.pump();
+    assert.notEqual(hs.state.fallbackKeys[ALICE.user][ALICE.device]["x.mlkem768"].id, before, "a new reusable prekey was uploaded");
+    assert.equal((await b.hybridPrekeyHealth(A.m)).waitingForUpload, false);
+});
