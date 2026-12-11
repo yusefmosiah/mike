@@ -6,17 +6,20 @@ import { shipped, kat } from './load.mjs';
 
 test('the shipped build exports only the handshake surface', () => {
   const names = Object.keys(shipped()).sort();
-  assert.deepEqual(names, ['PqAccount', 'PqSession', 'algorithm', 'derivation_label', 'kem_key_algorithm', 'room_algorithm']);
+  assert.deepEqual(names, ['PqAccount', 'PqPendingInbound', 'PqSession', 'algorithm', 'derivation_label', 'kem_key_algorithm', 'room_algorithm']);
   const methods = (cls) => Object.getOwnPropertyNames(cls.prototype).filter((m) => m !== 'constructor' && !m.startsWith('__')).sort();
   const W = shipped();
   assert.deepEqual(methods(W.PqAccount), [
-    'create_inbound', 'create_outbound', 'curve25519_key', 'device_keys', 'ed25519_key', 'free',
-    'generate_fallback_key', 'generate_kem_prekey', 'generate_one_time_key', 'kem_prekeys_held', 'retire_kem_prekey', 'retire_reusable_keys',
+    'commit_inbound', 'create_inbound', 'create_outbound', 'curve25519_key', 'device_keys', 'ed25519_key', 'free',
+    'generate_kem_prekey', 'generate_one_time_key', 'kem_prekeys_held', 'retire_after_restore', 'retire_kem_prekey', 'rotate_reusable_keys',
   ]);
+  // A pending exchange shows what it will be and nothing else: no plaintext
+  // until it is committed.
+  assert.deepEqual(methods(W.PqPendingInbound), ['free', 'record', 'session_id']);
   assert.deepEqual(methods(W.PqSession), [
     'decrypt', 'encrypt', 'first_plaintext', 'free', 'record', 'session_id', 'used_fallback_key', 'used_last_resort',
   ]);
-  for (const n of [...names, ...methods(W.PqAccount), ...methods(W.PqSession)]) {
+  for (const n of [...names, ...methods(W.PqAccount), ...methods(W.PqPendingInbound), ...methods(W.PqSession)]) {
     assert.doesNotMatch(n, /kat|stock|classical|megolm|backup|dehydrat/i, n);
   }
 });

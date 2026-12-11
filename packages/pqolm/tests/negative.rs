@@ -300,7 +300,7 @@ fn s6_6_kem_prekey_altered_after_signing_is_refused() {
 fn s6_7_prekey_algorithm_user_device_or_id_differing_is_refused() {
     let mut bob = Dev::new("@b:y", "B");
     let dev = bob.verified();
-    let (id, public) = bob.store.generate(false).unwrap();
+    let (id, public) = bob.store.generate_one_time_prekey(NOW).unwrap();
     let good = bob.kem_object(&id, &public, false);
     assert!(KemPrekey::from_signed_json(&bob.sign(good.clone()).to_string(), &id, &dev).is_ok());
     assert_eq!(
@@ -392,7 +392,7 @@ fn s6_7_a_prekey_signed_for_another_device_is_refused() {
 fn s6_8_encapsulation_key_of_the_wrong_length_is_refused() {
     let mut bob = Dev::new("@b:y", "B");
     let dev = bob.verified();
-    let (id, public) = bob.store.generate(false).unwrap();
+    let (id, public) = bob.store.generate_one_time_prekey(NOW).unwrap();
     for len in [
         0,
         1,
@@ -425,7 +425,7 @@ fn s6_8_encapsulation_key_of_the_wrong_length_is_refused() {
 fn s6_8_encapsulation_key_failing_the_modulus_check_is_refused() {
     let mut bob = Dev::new("@b:y", "B");
     let dev = bob.verified();
-    let (id, public) = bob.store.generate(false).unwrap();
+    let (id, public) = bob.store.generate_one_time_prekey(NOW).unwrap();
     // First coefficient 0xFFF >= q = 3329; and a last coefficient likewise.
     let mut first = public.clone();
     first[0] = 0xFF;
@@ -518,7 +518,7 @@ fn s9_7_a_low_order_initiator_identity_key_is_refused_and_nothing_is_spent() {
         one_time_key: m.one_time_key(),
     };
     let forged = PreKeyMessage::wrap(keys, m.message().clone());
-    let err = create_inbound(
+    let err = accept_as(
         &mut bob.acct,
         "@b:y",
         "B",
@@ -605,12 +605,24 @@ fn s9_6_unknown_one_time_key_is_refused_and_nothing_is_spent() {
 #[test]
 fn s9_6_a_forgotten_fallback_key_is_unknown() {
     let (alice, mut bob) = pair();
-    let (o, m, id) = start(&alice, &mut bob, true, true);
-    bob.fallback(); // the used key becomes the previous one
-    bob.store.forget_fallback_key(&mut bob.acct);
+    // A one-time prekey with the fallback key, so that 9.4 passes and 9.6 decides.
+    let (o, m, id) = start(&alice, &mut bob, false, true);
+    // The used key becomes the previous one, and its grace ends.
+    bob.store.rotate_reusable_keys(&mut bob.acct, NOW).unwrap();
+    assert!(bob
+        .store
+        .erase_expired_reusable_keys(&mut bob.acct, NOW + REUSABLE_GRACE_SECS)
+        .unwrap());
+    assert!(!is_fallback_key(&bob.acct, &m.one_time_key()));
+    let before = spendable(&bob, &id);
     assert_eq!(
         accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap_err(),
         Error::UnknownOneTimeKey
+    );
+    assert_eq!(
+        spendable(&bob, &id),
+        before,
+        "the one-time ML-KEM prekey was not spent"
     );
 }
 
@@ -667,7 +679,7 @@ fn s9_10_a_ciphertext_altered_and_a_bound_value_altered_fail_alike() {
     let mut ct = o.kem_ciphertext.clone();
     ct[100] ^= 0x40;
     let altered_ct = accept(&alice, &mut bob, &m, &id, &ct).unwrap_err();
-    let wrong_name = create_inbound(
+    let wrong_name = accept_as(
         &mut bob.acct,
         "@b:y",
         "B9",
@@ -720,7 +732,7 @@ fn s9_10_initiator_under_another_user_or_device_fails_the_tag() {
             // The same keys, validly self-signed under another name.
             let alias = a.alias(u, d).verified();
             snap.take(b);
-            create_inbound(
+            accept_as(
                 &mut b.acct,
                 "@b:y",
                 "B",
@@ -744,7 +756,7 @@ fn s9_10_initiator_with_another_signing_key_fails_the_tag() {
         let dev =
             VerifiedDevice::from_signed_json(&other.sign(obj).to_string(), "@a:x", "A").unwrap();
         snap.take(b);
-        create_inbound(
+        accept_as(
             &mut b.acct,
             "@b:y",
             "B",
@@ -762,7 +774,7 @@ fn s9_10_responder_under_another_name_fails_the_tag() {
     for (u, d) in [("@b:y", "B2"), ("@b2:y", "B")] {
         tag_fails(false, false, |a, b, o, m, id, snap| {
             snap.take(b);
-            create_inbound(
+            accept_as(
                 &mut b.acct,
                 u,
                 d,
@@ -808,7 +820,7 @@ fn s9_10_last_resort_flag_disagreement_fails_the_tag() {
 fn s9_10_last_resort_flag_claimed_for_a_one_time_prekey_fails_the_tag() {
     tag_fails(false, false, |a, b, _o, _m, _id, snap| {
         let dev = b.verified();
-        let (kid, public) = b.store.generate(false).unwrap();
+        let (kid, public) = b.store.generate_one_time_prekey(NOW).unwrap();
         let lied = b.sign(b.kem_object(&kid, &public, true));
         let kem = KemPrekey::from_signed_json(&lied.to_string(), &kid, &dev).unwrap();
         let otk = CurveOneTimeKey::from_signed_json(&b.otk(), &dev).unwrap();
@@ -834,10 +846,11 @@ fn s9_10_fallback_flag_hidden_from_the_initiator_fails_the_tag() {
         let kem = KemPrekey::from_signed_json(&obj, &kid, &dev).unwrap();
         let mut o3 = create_outbound(&a.acct, &a.user, &a.device, &dev, &otk, &kem).unwrap();
         let m3 = first(&mut o3, "x");
+        let held = b.store.len();
         snap.take(b);
         let r = accept(a, b, &m3, &kid, &o3.kem_ciphertext);
         assert!(
-            b.store.replay_record_len(id) == 0 && b.store.len() == 2,
+            b.store.replay_record_len(id) == 0 && b.store.len() == held,
             "nothing spent"
         );
         r
@@ -870,8 +883,11 @@ fn s9_10_fallback_flag_claimed_for_a_one_time_key_fails_the_tag() {
 }
 
 #[test]
-fn s9_10_fallback_key_generated_behind_the_stores_back_fails_closed() {
-    // A fallback key the store does not know is taken as a one-time key: the flags disagree and the exchange fails.
+fn s9_6_fb_is_read_from_the_account_even_for_a_fallback_key_made_behind_the_stores_back() {
+    // FB comes from the account's own split between one-time and fallback
+    // keys, so a fallback key made on the account directly is still known as
+    // one and the exchange succeeds with FB = 1. The store notices the
+    // account moved without it: rotation refuses until the keys are retired.
     let (alice, mut bob) = pair();
     bob.acct.generate_fallback_key();
     let k = *bob.acct.fallback_key().values().next().unwrap();
@@ -887,10 +903,27 @@ fn s9_10_fallback_key_generated_behind_the_stores_back_fails_closed() {
     let kem = KemPrekey::from_signed_json(&obj, &id, &dev).unwrap();
     let mut o = create_outbound(&alice.acct, &alice.user, &alice.device, &dev, &otk, &kem).unwrap();
     let m = first(&mut o, "x");
-    assert_eq!(
-        accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap_err(),
-        Error::FirstMessage
+    let i = accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap();
+    assert!(i.record.one_time_fallback, "FB = 1 on both sides");
+    assert!(
+        bob.acct.find_one_time_key(&k).is_some(),
+        "a fallback key is kept"
     );
+    assert_eq!(
+        bob.store.check_consistency(&bob.acct).unwrap_err(),
+        Error::Inconsistent("current fallback key")
+    );
+    let before = state(&bob);
+    assert_eq!(
+        bob.store
+            .rotate_reusable_keys(&mut bob.acct, NOW)
+            .unwrap_err(),
+        Error::Inconsistent("current fallback key")
+    );
+    assert_eq!(state(&bob), before, "the refusal changed nothing");
+    bob.store.retire_after_restore(&mut bob.acct, NOW).unwrap();
+    bob.store.check_consistency(&bob.acct).unwrap();
+    assert!(!is_fallback_key(&bob.acct, &k), "the stray key is gone");
 }
 
 #[test]
@@ -987,7 +1020,7 @@ fn replay_with_both_reusable_keys_is_refused_at_9_5_by_the_record() {
     );
     assert_eq!(bob.store.replay_record_len(&id), 2);
     // Retiring the prekey erases the seed and its record.
-    bob.store.retire_reusable_keys(&mut bob.acct);
+    bob.store.retire_after_restore(&mut bob.acct, NOW).unwrap();
     assert_eq!(
         accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext).unwrap_err(),
         Error::UnknownKemPrekey

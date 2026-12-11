@@ -58,22 +58,95 @@ fn the_guard_rejects_a_branded_label() {
     }
 }
 
+/// String constants in src/ that are not wire names: the known-answer
+/// build's test message and test point. Checked by the guard like the rest.
+const NOT_ON_THE_WIRE: &[&str] = &["END_TO_END_MESSAGE", "LOW_ORDER_POINT"];
+
 #[test]
 fn the_guard_covers_every_label_constant() {
-    // Every `pub const ...: &str` in lib.rs is a wire name and must be in WIRE_NAMES.
-    let src =
-        std::fs::read_to_string(format!("{}/src/lib.rs", env!("CARGO_MANIFEST_DIR"))).unwrap();
-    let consts: Vec<&str> = src
-        .lines()
-        .filter(|l| l.starts_with("pub const ") && l.contains(": &str ="))
-        .collect();
-    assert!(consts.len() >= 6, "{consts:?}");
-    for line in consts {
-        let value = line.split('"').nth(1).unwrap();
-        assert!(
-            WIRE_NAMES.contains(&value),
-            "{value:?} is not in WIRE_NAMES"
-        );
+    // Every `pub const ...: &str` in lib.rs is a wire name and must be in
+    // WIRE_NAMES; one anywhere else in src/ must be named in NOT_ON_THE_WIRE.
+    let mut forbidden: Vec<String> = FORBIDDEN.iter().map(|s| s.to_string()).collect();
+    forbidden.extend(installed_brand_names());
+    let dir = format!("{}/src", env!("CARGO_MANIFEST_DIR"));
+    let mut in_lib = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let src = std::fs::read_to_string(&path).unwrap();
+        for line in src
+            .lines()
+            .map(str::trim_start)
+            .filter(|l| l.starts_with("pub const ") && l.contains(": &str"))
+        {
+            let name = line["pub const ".len()..].split(':').next().unwrap();
+            if path.ends_with("lib.rs") {
+                in_lib += 1;
+                let value = line.split('"').nth(1).unwrap();
+                assert!(
+                    WIRE_NAMES.contains(&value),
+                    "{value:?} is not in WIRE_NAMES"
+                );
+            } else {
+                assert!(
+                    NOT_ON_THE_WIRE.contains(&name),
+                    "{}: {name} is a new string constant",
+                    path.display()
+                );
+            }
+            for word in &forbidden {
+                assert!(!line.to_lowercase().contains(word.as_str()), "{line}");
+            }
+        }
+    }
+    assert!(in_lib >= 6, "{in_lib}");
+}
+
+fn keys(v: &serde_json::Value, out: &mut Vec<String>) {
+    match v {
+        serde_json::Value::Object(m) => {
+            for (k, x) in m {
+                out.push(k.clone());
+                keys(x, out);
+            }
+        }
+        serde_json::Value::Array(a) => a.iter().for_each(|x| keys(x, out)),
+        _ => {}
+    }
+}
+
+#[test]
+fn stored_forms_name_no_product() {
+    // The pickles' and the session record's member names come from Rust
+    // field names, not string literals, so they are checked here as stored.
+    let mut forbidden: Vec<String> = FORBIDDEN.iter().map(|s| s.to_string()).collect();
+    forbidden.extend(installed_brand_names());
+    let mut acct = vodozemac::olm::Account::new();
+    let mut store: PrekeyStore = PrekeyStore::default();
+    store.generate_one_time_prekey(0).unwrap();
+    store.rotate_reusable_keys(&mut acct, 0).unwrap();
+    store.rotate_reusable_keys(&mut acct, 1).unwrap();
+    let device: serde_json::Value =
+        serde_json::from_str(&pickle_device(&acct, &store).to_json().unwrap()).unwrap();
+    let mut names = Vec::new();
+    keys(&device["prekeys"], &mut names);
+    names.push("version".into());
+    let record = SessionRecord::from_json(&serde_json::json!({
+        "algorithm": ALGORITHM, "role": "initiator", "kem_key_id": "k", "kem_last_resort": true,
+        "one_time_fallback": false, "peer_user_id": "@a:x", "peer_device_id": "A",
+        "peer_curve25519": acct.curve25519_key().to_base64(), "peer_ed25519": acct.ed25519_key().to_base64(),
+    }))
+    .unwrap();
+    keys(&serde_json::to_value(&record).unwrap(), &mut names);
+    assert!(
+        names.contains(&"last_resort".to_owned()) && names.contains(&"peer_ed25519".to_owned())
+    );
+    for name in names {
+        for word in &forbidden {
+            assert!(!name.to_lowercase().contains(word.as_str()), "{name}");
+        }
     }
 }
 

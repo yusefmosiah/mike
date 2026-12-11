@@ -522,6 +522,7 @@ dependencies = [
  "hkdf",
  "ml-kem",
  "pqolm",
+ "serde",
  "serde_json",
  "sha2",
  "vodozemac",

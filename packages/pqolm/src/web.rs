@@ -3,6 +3,12 @@
 //! reads and writes the event content. There is no classical Olm entry point
 //! here: no export creates or accepts an `m.olm.v1.curve25519-aes-sha2`
 //! session (`wasm-tests/surface.test.mjs` checks the export list).
+//!
+//! The responder is two-phase, as in the Rust API: `create_inbound` returns
+//! a pending exchange and changes nothing; `commit_inbound` applies it and
+//! only then is the first plaintext readable. Freeing the pending value
+//! instead spends nothing. (Persisting the state in between is the client
+//! integration's; this surface keeps the device in memory.)
 
 use serde_json::{json, Value};
 use vodozemac::{
@@ -14,8 +20,8 @@ use zeroize::Zeroizing;
 
 use crate::{
     create_inbound, create_outbound, event, sign_object, CurveOneTimeKey, Error, KemPrekey,
-    PrekeyStore, SessionRecord, VerifiedDevice, ALGORITHM, KEM_KEY_ALGORITHM, LABEL,
-    ROOM_ALGORITHM, SIGNED_CURVE25519,
+    PendingInbound, PrekeyStore, ReusableKeys, SessionRecord, VerifiedDevice, ALGORITHM,
+    KEM_KEY_ALGORITHM, LABEL, ROOM_ALGORITHM, SIGNED_CURVE25519,
 };
 
 fn je(e: impl ToString) -> JsError {
@@ -62,9 +68,46 @@ pub struct PqSession {
     first_plaintext: Option<Zeroizing<Vec<u8>>>,
 }
 
+/// An accepted first message, not yet committed: nothing is spent and the
+/// plaintext is not readable until `PqAccount.commit_inbound` takes it.
+#[wasm_bindgen]
+pub struct PqPendingInbound {
+    inner: PendingInbound,
+}
+
 impl PqAccount {
     fn signed(&self, object: Value) -> Result<Value, JsError> {
         sign_object(&self.inner, &self.user_id, &self.device_id, object).map_err(je)
+    }
+    /// The new reusable pair's signed objects, as one map, marked published.
+    fn publish_reusable(&mut self, keys: &ReusableKeys) -> Result<String, JsError> {
+        let mut out = serde_json::Map::new();
+        for (id, key) in self.inner.fallback_key() {
+            if key == keys.fallback_key {
+                out.insert(
+                    format!("{SIGNED_CURVE25519}:{}", id.to_base64()),
+                    self.signed(json!({ "key": key.to_base64(), "fallback": true }))?,
+                );
+            }
+        }
+        if out.is_empty() {
+            return Err(je("no fallback key"));
+        }
+        let kem = self
+            .store
+            .signed_prekey(
+                &self.inner,
+                &self.user_id,
+                &self.device_id,
+                &keys.kem_key_id,
+            )
+            .map_err(je)?;
+        if let Value::Object(kem) = kem {
+            out.extend(kem);
+        }
+        self.inner.mark_keys_as_published();
+        self.store.mark_published();
+        Ok(Value::Object(out).to_string())
     }
 }
 
@@ -113,42 +156,46 @@ impl PqAccount {
         self.inner.mark_keys_as_published();
         Ok(Value::Object(out).to_string())
     }
-    /// The signed Curve25519 fallback key, as `{"signed_curve25519:<id>": {...}}`.
-    pub fn generate_fallback_key(&mut self) -> Result<String, JsError> {
-        self.store
-            .generate_fallback_key(&mut self.inner)
-            .ok_or_else(|| je("no fallback key"))?;
-        let mut out = serde_json::Map::new();
-        for (id, key) in self.inner.fallback_key() {
-            out.insert(
-                format!("{SIGNED_CURVE25519}:{}", id.to_base64()),
-                self.signed(json!({ "key": key.to_base64(), "fallback": true }))?,
-            );
-        }
-        self.inner.mark_keys_as_published();
-        Ok(Value::Object(out).to_string())
+    /// Replaces the reusable pair (section 11) at `now` (seconds since the
+    /// Unix epoch): a new last-resort ML-KEM prekey and a new Curve25519
+    /// fallback key, made together. Returns both signed objects as one map,
+    /// `{"x.mlkem768:<id>": {...}, "signed_curve25519:<id>": {...}}`.
+    pub fn rotate_reusable_keys(&mut self, now: u64) -> Result<String, JsError> {
+        let keys = self
+            .store
+            .rotate_reusable_keys(&mut self.inner, now)
+            .map_err(je)?;
+        self.publish_reusable(&keys)
     }
-    /// One signed ML-KEM-768 prekey, as `{"x.mlkem768:<id>": {...}}`.
-    pub fn generate_kem_prekey(&mut self, last_resort: bool) -> Result<String, JsError> {
-        let (key_id, _) = self.store.generate(last_resort).map_err(je)?;
-        Ok(self
+    /// Section 11 after a restore: erases both reusable pairs at once, with
+    /// no grace, and returns a new pair as `rotate_reusable_keys` does.
+    pub fn retire_after_restore(&mut self, now: u64) -> Result<String, JsError> {
+        let keys = self
+            .store
+            .retire_after_restore(&mut self.inner, now)
+            .map_err(je)?;
+        self.publish_reusable(&keys)
+    }
+    /// One signed one-time ML-KEM-768 prekey, made at `now`, as
+    /// `{"x.mlkem768:<id>": {...}}`.
+    pub fn generate_kem_prekey(&mut self, now: u64) -> Result<String, JsError> {
+        let (key_id, _) = self.store.generate_one_time_prekey(now).map_err(je)?;
+        let signed = self
             .store
             .signed_prekey(&self.inner, &self.user_id, &self.device_id, &key_id)
             .map_err(je)?
-            .to_string())
+            .to_string();
+        self.store.mark_published();
+        Ok(signed)
     }
     /// Number of ML-KEM prekeys held.
     pub fn kem_prekeys_held(&self) -> usize {
         self.store.len()
     }
-    /// Retires one ML-KEM prekey (erases its seed and replay record).
-    pub fn retire_kem_prekey(&mut self, key_id: &str) {
-        self.store.remove(key_id);
-    }
-    /// Retires every last-resort prekey and the previous fallback key
-    /// (section 11, after a restore).
-    pub fn retire_reusable_keys(&mut self) {
-        self.store.retire_reusable_keys(&mut self.inner);
+    /// Erases one one-time ML-KEM prekey's seed. Returns whether it was held
+    /// (last-resort prekeys go only with their fallback key, by rotation).
+    pub fn retire_kem_prekey(&mut self, key_id: &str) -> bool {
+        self.store.remove_one_time_prekey(key_id)
     }
     /// The initiator: the target's device object, the claimed Curve25519
     /// object, and the claimed prekey object with the id it came under, all
@@ -184,14 +231,15 @@ impl PqAccount {
         })
     }
     /// The responder: the sender's device object from the device store, and
-    /// the event's content as received. The only way in.
+    /// the event's content as received. The only way in. Changes nothing:
+    /// the result is committed by `commit_inbound`.
     pub fn create_inbound(
-        &mut self,
+        &self,
         their_user: &str,
         their_device: &str,
         device_keys: &str,
         content: &str,
-    ) -> Result<PqSession, JsError> {
+    ) -> Result<PqPendingInbound, JsError> {
         let device =
             VerifiedDevice::from_signed_json(device_keys, their_user, their_device).map_err(je)?;
         let incoming = event::parse_content(content, &self.inner.curve25519_key()).map_err(je)?;
@@ -201,26 +249,36 @@ impl PqAccount {
                 return Err(je(Error::IdentityMismatch));
             }
         }
-        let inbound = create_inbound(
-            &mut self.inner,
+        let inner = create_inbound(
+            &self.inner,
             &self.user_id,
             &self.device_id,
-            &mut self.store,
+            &self.store,
             &device,
             message,
             &kem.key_id,
             &kem.ciphertext,
         )
         .map_err(je)?;
-        // The exchange has spent its keys by now, so nothing after it may
-        // fail: the plaintext is kept as bytes and read by `first_plaintext`.
-        let first = Zeroizing::new(inbound.plaintext.to_vec());
+        Ok(PqPendingInbound { inner })
+    }
+    /// Commits a pending exchange made by `create_inbound` on this device:
+    /// the one-time key and seed are spent (or the replay entry recorded)
+    /// only now, and the session's first plaintext becomes readable. Refused
+    /// with `Stale`, changing nothing, if this device changed in between.
+    pub fn commit_inbound(&mut self, pending: PqPendingInbound) -> Result<PqSession, JsError> {
+        let inbound = pending
+            .inner
+            .commit(&mut self.inner, &mut self.store)
+            .map_err(je)?;
+        // Committed: nothing after this may fail. The plaintext is kept as
+        // bytes and read by `first_plaintext`.
         Ok(PqSession {
             inner: inbound.session,
             record: inbound.record,
             kem_ciphertext: Vec::new(),
             own_key: self.inner.curve25519_key(),
-            first_plaintext: Some(first),
+            first_plaintext: Some(inbound.plaintext),
         })
     }
     /// Signs any object with this device's key (known-answer builds only:
@@ -230,6 +288,18 @@ impl PqAccount {
         Ok(self
             .signed(serde_json::from_str(object).map_err(je)?)?
             .to_string())
+    }
+}
+
+#[wasm_bindgen]
+impl PqPendingInbound {
+    /// The session id the exchange will have.
+    pub fn session_id(&self) -> String {
+        self.inner.session_id()
+    }
+    /// The session's record (section 13), as JSON.
+    pub fn record(&self) -> String {
+        self.inner.record().to_json().to_string()
     }
 }
 

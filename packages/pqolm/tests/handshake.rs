@@ -61,6 +61,7 @@ fn all_four_combinations_of_the_reusable_key_flags() {
         let (alice, mut bob) = (Dev::new("@a:x", "A"), Dev::new("@b:y", "B"));
         let (o, m, id) = start(&alice, &mut bob, last_resort, fallback);
         let otks_before = bob.acct.stored_one_time_key_count();
+        let prekeys_before = bob.store.len();
         let i = accept(&alice, &mut bob, &m, &id, &o.kem_ciphertext)
             .unwrap_or_else(|e| panic!("LR={last_resort} FB={fallback}: {e}"));
         assert_eq!(i.plaintext.as_slice(), b"room key");
@@ -79,8 +80,8 @@ fn all_four_combinations_of_the_reusable_key_flags() {
             "a one-time key is deleted, a fallback key kept"
         );
         assert_eq!(
-            bob.store.len(),
-            usize::from(last_resort),
+            prekeys_before - bob.store.len(),
+            usize::from(!last_resort),
             "a one-time prekey is erased, a last-resort one kept"
         );
         assert_eq!(
@@ -392,7 +393,7 @@ fn the_kem_can_be_swapped_without_touching_the_handshake() {
     let mut store = PrekeyStore::<Counting>::default();
     let dev = bob.verified();
     let otk = CurveOneTimeKey::from_signed_json(&bob.otk(), &dev).unwrap();
-    let (id, _) = store.generate(false).unwrap();
+    let (id, _) = store.generate_one_time_prekey(NOW).unwrap();
     let obj = store
         .signed_prekey(&bob.acct, &bob.user, &bob.device, &id)
         .unwrap()[format!("{KEM_KEY_ALGORITHM}:{id}")]
@@ -400,7 +401,7 @@ fn the_kem_can_be_swapped_without_touching_the_handshake() {
     let kem = KemPrekey::<Counting>::from_signed_json_with(&obj, &id, &dev).unwrap();
     let mut o = create_outbound(&alice.acct, &alice.user, &alice.device, &dev, &otk, &kem).unwrap();
     let m = first(&mut o, "through the trait");
-    let i = create_inbound(
+    let i = accept_as(
         &mut bob.acct,
         "@b:y",
         "B",

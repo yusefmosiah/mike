@@ -2,11 +2,15 @@
 //! it would upload.
 #![allow(dead_code)]
 
+use pqolm::kem::Kem;
 use pqolm::*;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use vodozemac::olm::{Account, OlmMessage, PreKeyMessage};
 
 pub const ROOM: &str = ROOM_ALGORITHM;
+/// The tests' clock: seconds since the Unix epoch.
+pub const NOW: u64 = 1_765_411_200;
 
 pub struct Dev {
     pub acct: Account,
@@ -54,15 +58,43 @@ impl Dev {
         self.acct.mark_keys_as_published();
         self.sign(json!({ "key": k.to_base64() })).to_string()
     }
+    /// Makes the reusable pair if none is held; returns the current one.
+    pub fn reusable(&mut self) -> (String, vodozemac::Curve25519PublicKey) {
+        if self.store.current_last_resort_id().is_none() {
+            self.store
+                .rotate_reusable_keys(&mut self.acct, NOW)
+                .unwrap();
+            self.acct.mark_keys_as_published();
+            self.store.mark_published();
+        }
+        (
+            self.store.current_last_resort_id().unwrap().to_owned(),
+            self.fallback_current(),
+        )
+    }
+    /// The signed current Curve25519 fallback key (made with its pair if
+    /// none is held).
     pub fn fallback(&mut self) -> String {
-        let k = self.store.generate_fallback_key(&mut self.acct).unwrap();
-        self.acct.mark_keys_as_published();
+        let (_, k) = self.reusable();
         self.sign(json!({ "key": k.to_base64(), "fallback": true }))
             .to_string()
     }
-    /// The current Curve25519 fallback key, as the store records it.
+    /// The current Curve25519 fallback key, read from the account.
     pub fn fallback_current(&self) -> vodozemac::Curve25519PublicKey {
-        self.store.fallback_keys()[0]
+        fallback_keys(&self.acct).current.unwrap()
+    }
+    /// The encapsulation key of a held prekey, from its signed object.
+    pub fn kem_public(&self, id: &str) -> Vec<u8> {
+        let signed = self
+            .store
+            .signed_prekey(&self.acct, &self.user, &self.device, id)
+            .unwrap();
+        vodozemac::base64_decode(
+            signed[format!("{KEM_KEY_ALGORITHM}:{id}")]["key"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap()
     }
     pub fn kem_object(&self, id: &str, public: &[u8], last_resort: bool) -> Value {
         let mut o = json!({ "algorithm": KEM_KEY_ALGORITHM, "user_id": self.user, "device_id": self.device, "key_id": id, "key": vodozemac::base64_encode(public) });
@@ -71,9 +103,15 @@ impl Dev {
         }
         o
     }
-    /// (key id, signed object, public key)
+    /// (key id, signed object, public key): a new one-time prekey, or the
+    /// current last-resort prekey (made with its pair if none is held).
     pub fn kem(&mut self, last_resort: bool) -> (String, String, Vec<u8>) {
-        let (id, public) = self.store.generate(last_resort).unwrap();
+        let id = if last_resort {
+            self.reusable().0
+        } else {
+            self.store.generate_one_time_prekey(NOW).unwrap().0
+        };
+        let public = self.kem_public(&id);
         let signed = self
             .store
             .signed_prekey(&self.acct, &self.user, &self.device, &id)
@@ -109,6 +147,41 @@ pub fn start(
     (o, m, id)
 }
 
+/// The responder's two phases at once: create, then (the caller's
+/// transaction having "succeeded") commit.
+#[allow(clippy::too_many_arguments)]
+pub fn accept_as<K: Kem>(
+    acct: &mut Account,
+    user: &str,
+    device: &str,
+    store: &mut PrekeyStore<K>,
+    initiator: &VerifiedDevice,
+    m: &PreKeyMessage,
+    id: &str,
+    ct: &[u8],
+) -> Result<Inbound, Error> {
+    create_inbound(acct, user, device, store, initiator, m, id, ct)?.commit(acct, store)
+}
+
+pub fn pending(
+    alice: &Dev,
+    bob: &Dev,
+    m: &PreKeyMessage,
+    id: &str,
+    ct: &[u8],
+) -> Result<PendingInbound, Error> {
+    create_inbound(
+        &bob.acct,
+        &bob.user,
+        &bob.device,
+        &bob.store,
+        &alice.verified(),
+        m,
+        id,
+        ct,
+    )
+}
+
 pub fn accept(
     alice: &Dev,
     bob: &mut Dev,
@@ -116,17 +189,27 @@ pub fn accept(
     id: &str,
     ct: &[u8],
 ) -> Result<Inbound, Error> {
-    let a = alice.verified();
-    let (user, device) = (bob.user.clone(), bob.device.clone());
-    create_inbound(&mut bob.acct, &user, &device, &mut bob.store, &a, m, id, ct)
+    pending(alice, bob, m, id, ct)?.commit(&mut bob.acct, &mut bob.store)
 }
 
-/// What a refusal must leave unchanged on the responder.
+/// SHA-256 of the responder's whole persisted state (account and prekey
+/// store pickles).
+pub fn state(bob: &Dev) -> String {
+    let json = pickle_device(&bob.acct, &bob.store).to_json().unwrap();
+    Sha256::digest(json.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// What a refusal must leave unchanged on the responder: the counts, and the
+/// whole persisted state.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Spendable {
     pub one_time_keys: usize,
     pub kem_prekeys: usize,
     pub replay_entries: usize,
+    pub state: String,
 }
 
 pub fn spendable(bob: &Dev, kid: &str) -> Spendable {
@@ -134,5 +217,6 @@ pub fn spendable(bob: &Dev, kid: &str) -> Spendable {
         one_time_keys: bob.acct.stored_one_time_key_count(),
         kem_prekeys: bob.store.len(),
         replay_entries: bob.store.replay_record_len(kid),
+        state: state(bob),
     }
 }
