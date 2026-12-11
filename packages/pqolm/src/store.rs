@@ -51,6 +51,15 @@ pub const REUSABLE_GRACE_SECS: u64 = 14 * 24 * 60 * 60;
 /// device next being online (section 11). [`PrekeyStore::rotation_due`]
 /// reports a used pair at once; the caller's tick must run within this time.
 pub const ROTATE_AFTER_USE_SECS: u64 = 60 * 60;
+/// The most one-time ML-KEM prekeys a store holds. Making one more erases
+/// the oldest one-time prekey first (by creation order, published or not),
+/// as vodozemac 0.12 does for Curve25519 one-time keys at the same bound
+/// (100 times the supply target of 50). A home that keeps reporting a low
+/// count, truthfully or not, makes the device's prekeys turn over but never
+/// grow past this. A peer naming an erased prekey is refused
+/// ([`Error::UnknownKemPrekey`]). Last-resort prekeys are not counted:
+/// at most [`crate::MAX_REUSABLE_KEYS`] are held.
+pub const MAX_ONE_TIME_PREKEYS: usize = 100 * SUPPLY_TARGET;
 
 /// The largest time this crate accepts, as seconds since the Unix epoch
 /// (9999-12-31T23:59:59Z). A later `now`, or a pickle holding a later time,
@@ -441,17 +450,47 @@ impl<K: Kem> PrekeyStore<K> {
         }
     }
 
-    /// An empty store for an account that has existed without one (a
-    /// classical account, or one migrated from elsewhere): as if loaded from
-    /// an empty pickle. If the account already holds a Curve25519 fallback
-    /// key (one made outside this store, unpaired with any last-resort
-    /// prekey), the store starts in the [`PrekeyStore::needs_retirement`]
-    /// state, and only [`PrekeyStore::retire_after_restore`] makes its first
-    /// pair; otherwise it is [`PrekeyStore::new`]. Refused only if the
-    /// account's fallback keys cannot be read.
-    pub fn for_existing_account(account: &Account) -> Result<Self, Error> {
+    /// A store for an account that has lived without one (a classical
+    /// account, or one migrated from elsewhere), or for a new account, with
+    /// its first reusable pair made and nothing else: a new last-resort
+    /// prekey and, on `account`, a new Curve25519 fallback key, both
+    /// unpublished.
+    ///
+    /// A fallback key the account already holds as its current one is not
+    /// erased: it becomes the previous pair's, kept for
+    /// [`REUSABLE_GRACE_SECS`] as after a rotation, so that exchanges a
+    /// peer started on it (and messages queued for the device) still
+    /// succeed. Its partner here is a last-resort prekey made for the
+    /// purpose and marked published although it never is: no peer can name
+    /// it, and it is erased with the fallback key. The account's older
+    /// previous fallback key, if any, is dropped (vodozemac keeps two).
+    ///
+    /// Refused, changing nothing, if `now` is past [`MAX_TIME`], the
+    /// account's fallback keys cannot be read, or randomness fails. If the
+    /// new fallback key cannot be read back from the account (vodozemac
+    /// changed its pickle layout), the account has its new fallback key and
+    /// this is an error all the same.
+    pub fn adopt(account: &mut Account, now: u64) -> Result<Self, Error> {
+        check_time(now)?;
         let mut store = Self::new(account);
-        store.needs_retirement = store.fallback_mismatch(account)?;
+        // The store is dropped on any error, so only the account's change
+        // matters: it comes last.
+        if let Some(old) = fallback_keys(account)?.current {
+            let made = store.next_made()?;
+            let (id, seed) = store.fresh()?;
+            let mut reusable = Reusable::new(old);
+            reusable.retired_at = Some(now);
+            store.insert(made, id.clone(), seed, now, Some(reusable));
+            if let Some(s) = store.secrets.get_mut(&id) {
+                s.published = true;
+            }
+        }
+        let made = store.next_made()?;
+        let (key_id, seed) = store.fresh()?;
+        account.generate_fallback_key();
+        let fallback_key = store.new_fallback_key(account)?;
+        store.insert(made, key_id, seed, now, Some(Reusable::new(fallback_key)));
+        store.touch();
         Ok(store)
     }
 
@@ -598,6 +637,18 @@ impl<K: Kem> PrekeyStore<K> {
         let made = self.next_made()?;
         let (key_id, seed) = self.fresh()?;
         let public = K::public_from_seed(&seed).to_vec();
+        let one_time = self.secrets.values().filter(|s| s.reusable.is_none());
+        if one_time.count() >= MAX_ONE_TIME_PREKEYS {
+            let oldest = self
+                .secrets
+                .iter()
+                .filter(|(_, s)| s.reusable.is_none())
+                .min_by_key(|(_, s)| s.made)
+                .map(|(id, _)| id.clone());
+            if let Some(id) = oldest {
+                self.secrets.remove(&id);
+            }
+        }
         self.insert(made, key_id.clone(), seed, now, None);
         self.touch();
         Ok((key_id, public))

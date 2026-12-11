@@ -34,9 +34,9 @@ pub use schedule::Party;
 pub use store::{
     fallback_keys, is_fallback_key, supply_shortfall, unpickle_device, unpickle_device_with_replay,
     DevicePickle, FallbackKeys, PrekeyStore, PrekeyStorePickle, ReplayEntry, ReusableKeys,
-    RotationReason, DEVICE_PICKLE_VERSION, MAX_COUNTER, MAX_TIME, PREKEY_STORE_PICKLE_VERSION,
-    REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS, ROTATE_AFTER_USE_SECS, SUPPLY_LOW_WATER,
-    SUPPLY_TARGET, WRITE_HISTORY,
+    RotationReason, DEVICE_PICKLE_VERSION, MAX_COUNTER, MAX_ONE_TIME_PREKEYS, MAX_TIME,
+    PREKEY_STORE_PICKLE_VERSION, REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS, ROTATE_AFTER_USE_SECS,
+    SUPPLY_LOW_WATER, SUPPLY_TARGET, WRITE_HISTORY,
 };
 #[cfg(feature = "kat")]
 pub use store::{pickle_device, pickle_device_without_replay};
@@ -183,6 +183,11 @@ pub enum Error {
     TimeOutOfRange,
     /// A store counter would pass [`MAX_COUNTER`]. Nothing was changed.
     Exhausted,
+    /// [`maintenance::retire`]: a key made earlier (here or on the account)
+    /// is not yet published, so an upload may be in flight, and a new pair
+    /// made now could be marked published by its response without having
+    /// been sent. Upload first. Nothing was changed.
+    WaitingForUpload,
 }
 
 impl fmt::Display for Error {

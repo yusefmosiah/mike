@@ -178,11 +178,15 @@ event::ToDeviceContent { sender_key, recipient_key, message: OlmMessage, message
 event::KemFields { key_id: String, ciphertext: Vec<u8> }  // serde: exactly these members
 
 // A client library's upkeep (module `maintenance`), around key upload and sync.
-maintenance::new_device<K>(account: &mut Account, now: u64) -> Result<PrekeyStore<K>, Error>  // 50 one-time prekeys and the first pair
+maintenance::new_device<K>(account: &mut Account, now: u64) -> Result<PrekeyStore<K>, Error>  // adopt(), then 50 one-time prekeys
 maintenance::on_report(store, account, one_time_count: Option<u64>, unused_fallback_kinds: Option<&[&str]>, now) -> Result<Upkeep, Error>
-maintenance::upkeep(store, account, now) -> Result<Upkeep, Error>  // NeedsRetirement: nothing rotates until retire_after_restore
+maintenance::upkeep(store, account, now) -> Result<Upkeep, Error>  // NeedsRetirement: nothing rotates until retire()
+maintenance::retire(store, account, now) -> Result<ReusableKeys, Error>  // retire_after_restore; WaitingForUpload while a key is unpublished
+maintenance::waiting_for_upload(store, account) -> bool  // any prekey, Curve25519 one-time or fallback key unpublished: make nothing
+maintenance::health(store, account, last_error: Option<Error>) -> Health  // { needs_retirement, waiting_for_upload, last_error }
 maintenance::upload_objects(store, account, user_id, device_id) -> Result<UploadObjects, Error>  // { one_time_keys, fallback_keys }
-PrekeyStore::for_existing_account(account: &Account) -> Result<PrekeyStore<K>, Error>  // empty; needs retirement if the account holds a fallback key
+PrekeyStore::adopt(account: &mut Account, now: u64) -> Result<PrekeyStore<K>, Error>  // a store and a new pair; the account's fallback key is kept through the grace
+MAX_ONE_TIME_PREKEYS = 5000  // held at most; the oldest is erased to make one more
 
 // The session record.
 SessionRecord::to_json(&self) -> Value; SessionRecord::from_json(&Value) -> Result<SessionRecord, Error>
@@ -220,8 +224,11 @@ serde type: it refuses a ciphertext of the wrong length at parse
 (`BadKemCiphertextLength`, as step 9.3 does later), an `x.kem` with any
 other member, and a `ciphertext` map with other than exactly one message
 (section 8 addresses one device); it used to look its own key up among
-several. The `maintenance` module and `PrekeyStore::for_existing_account`
-are new. Wire format, labels, derivation and vectors are unchanged.
+several. The `maintenance` module, `PrekeyStore::adopt`,
+`MAX_ONE_TIME_PREKEYS` and `Error::WaitingForUpload` are new; the store
+holds at most 5,000 one-time prekeys and erases the oldest to make one more
+(a prekey erased so is refused as unknown). Wire format, labels, derivation
+and vectors are unchanged.
 
 **The WebAssembly surface** (`src/web.rs`) is a test and known-answer
 surface, not a persistent client. It is compiled only with the cargo

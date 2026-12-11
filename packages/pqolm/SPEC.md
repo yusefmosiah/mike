@@ -638,6 +638,24 @@ client that integrates it, and why:
   replay-record entries per prekey. When the reusable pair is replaced
   twice within 14 days, "at most two" wins and the oldest pair is erased
   before its grace ends (README, "Rotation").
+- **A bound on one-time prekeys** (implementation note, 2026-12-11).
+  Section 11 says how many one-time ML-KEM prekeys to keep on the home,
+  not how many a device may hold. A home that keeps reporting a low
+  count, truthfully or not, would otherwise make the device hold more
+  without limit. The store holds at most 5,000 (`MAX_ONE_TIME_PREKEYS`,
+  100 times the supply target, as vodozemac 0.12 bounds Curve25519
+  one-time keys) and, to make one more, erases the oldest first. A first
+  message naming an erased prekey is refused as one naming an unknown
+  prekey (step 9.4); its sender starts again with new keys. This costs
+  availability only: nothing erased is ever accepted.
+- **An account that lived without a prekey store** (implementation
+  note, 2026-12-11). Its Curve25519 fallback key has no last-resort
+  prekey beside it. When the store is made for it, that key is kept for
+  the grace period as the previous pair's fallback key, beside a
+  last-resort prekey made only to stand in for its partner, never
+  published and erased with it. This is not the section 11 retirement
+  after a restore: nothing suggests an older copy, and exchanges already
+  started on the old fallback key still complete.
 - **The responder's `FB` record.** It is the Olm account's own: the
   account keeps one-time keys and fallback keys apart, and the crate
   reads `FB` from that split. The prekey store keeps no second list; it
@@ -650,6 +668,13 @@ client that integrates it, and why:
   secrets, ml-kem's decapsulation key, `zeroize` for the crate's own
   buffers). HKDF's internal pseudorandom key and the stack copies the
   libraries make were not inspected.
+- **One recipient per content** (implementation note, 2026-12-11).
+  Section 8's content carries one `x.kem`, which only the device that
+  holds the named prekey can use, so a content addresses exactly one
+  device: its `ciphertext` map has exactly one entry, under the
+  recipient's identity key. A content with no entry or with several is
+  refused as malformed, by the serde type and by `parse_content` alike,
+  and so is one whose only entry is under another device's key.
 - **Answering a failed first message.** The crate's errors name the step
   for local diagnosis; a client MUST NOT send them to the sender
   (section 10).
