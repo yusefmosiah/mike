@@ -476,6 +476,9 @@ glue_tests=(
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
+# The pinned snapshot failures must not leave `.snap.new` files in the clone
+# (apply.sh refuses a clone with changes, so the next run would stop).
+export INSTA_UPDATE=no
 crypto_tests() {
 	local out=$1
 	shift
