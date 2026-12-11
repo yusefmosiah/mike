@@ -355,8 +355,9 @@ are set explicitly.
 >   any token is minted.
 > - **Step 3's rule "on `M_USER_IN_USE` … continue" is replaced.** Continuing
 >   blindly could adopt an account that token login or an admin created. The
->   bridge adopts only an account that can only be the one its own interrupted
->   attempt made, which means all of these hold:
+>   bridge adopts an account only when all of these hold (the next correction
+>   adds to this list, and explains why it is *not* proof that the account is
+>   the bridge's own):
 >   - not an admin, deactivated, erased, locked, shadow-banned, a guest, an
 >     application-service user or a typed user;
 >   - created no earlier than the row, allowing 5 s of clock difference
@@ -372,6 +373,38 @@ are set explicitly.
 >   with one row and one registration. A request that finds another one
 >   provisioning waits up to 5 s, then answers `409 chat_identity_busy`.
 >   `docs/matrix-identity.md` has the whole state machine.
+
+> **Correction, 2026-12-11 (WP2/WP3 review).** The previous correction said
+> the bridge "adopts only an account that can only be the one its own
+> interrupted attempt made". That was false. A token login at a recorded
+> localpart, made *after* the row was inserted and before (or between)
+> registration attempts, creates an account that passed every listed check:
+> new, plain, one device.
+>
+> - **What is checked now**, in order: the admin user view (not an admin,
+>   deactivated, erased, locked, **suspended**, shadow-banned, a guest, an
+>   application-service user or a typed user); created no earlier than the
+>   row, with 5 s of tolerance; at most one device; `/keys/query` with the
+>   admin service account's token shows no device keys and no cross-signing
+>   keys; the device is deleted; `/keys/query` again shows none. Keys are read
+>   before the deletion because Synapse deletes a device's keys with the
+>   device, and after it because until then a live session could still
+>   publish some. Any failure is `conflict`.
+> - **What cannot be checked: the password.** Synapse has no password check
+>   that leaves no device and no session (every user-interactive password
+>   stage needs an access token, so a sign-in or the forbidden "log in as
+>   user" token), and its admin user view does not say whether a password is
+>   set.
+> - **So an adopted account never keeps a stored re-authentication
+>   password.** The bridge cannot show the stored one is the account's; a
+>   reset that is plainly unavailable is better than one that silently fails.
+> - **Residual risk.** Someone who can read the database *and* holds the
+>   signing key can create a key-less account at a recorded localpart, and the
+>   bridge adopts it. Their device and token are deleted first, no identity of
+>   theirs survives, and the person has no identity reset from then on. That
+>   attacker already holds the signing key, which signs in as any account.
+>   The harness shows all three outcomes (keys: refused; cross-signing only:
+>   refused; no keys: adopted with the intruder revoked).
 
 ### 2.4 Devices, logout and refresh
 
@@ -952,6 +985,28 @@ review.
 | WP9 | Documents | `docs/matrix-identity.md` covering the trust boundary (§3, in the plain words of §3.3), deletion truth (§1.4), the staging blueprint additions (JWT public key, `only_for_reauth`, no application service over `@p…`, user directory limited), and the decisions. Update `docs/deletion-policy.md`'s "What deletion does today" table with chat rows. | `docsAudit.test.ts` | 2–3 h |
 
 **Order:** WP1 → WP2 → WP3 → (WP4, WP5 in parallel) → WP6 → WP7 (after S3.7) → WP8 → WP9.
+
+> **Correction, 2026-12-11 (WP2/WP3 review): WP4's entry criterion.** WP2
+> ships `matrix_accounts.owner_user_id` with `on delete cascade`. While the
+> bridge is on and WP4 has not landed, deleting an account here deletes its
+> row and leaves the Matrix account live, with its devices, keys, rooms and
+> messages, and with nothing left that records which account it was. So **the
+> bridge must not be enabled for real users until WP4's account-deletion step
+> lands**. `docs/matrix-identity.md` and `docs/deployment.md` say so, and an
+> enabled bridge logs a warning at startup. WP4 starts from this:
+>
+> - The deletion step must deactivate the Matrix account (and delete its
+>   devices) *before* the row can go. Whether that means changing the foreign
+>   key, keeping a tombstone row in `deactivating`/`deactivated`, or both, is
+>   WP4's decision.
+> - Review note: a service-role delete-then-insert can also reassign a
+>   localpart. The immutability trigger stops an update, not a delete followed
+>   by an insert of a row with the same localpart for another owner. The
+>   bridge's own path would refuse it (the account predates the new row, so
+>   `conflict`), but a row written directly in `active` is not re-checked, and
+>   its new owner would be minted tokens for the earlier person's account. A
+>   tombstone that keeps the localpart reserved closes this. That decision also
+>   belongs to WP4.
 Total about 40–60 agent-hours. WP1 to WP6 do not wait for S3. They only need the harness,
 which exists, so they can start now. WP7 and WP8 wait for the binding.
 

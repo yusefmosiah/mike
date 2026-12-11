@@ -32,7 +32,8 @@ request from an untrusted origin is refused, as everywhere else.
 - It needs MFA when the person has enrolled it, as other sensitive routes do.
 - It needs a confirmed email address.
 - It is limited to 10 requests a minute per account
-  (`RATE_LIMIT_MATRIX_SESSION_MAX`).
+  (`RATE_LIMIT_MATRIX_SESSION_MAX`). The limit is counted before the MFA
+  check, so requests that stop there count too.
 - Both routes answer `Cache-Control: no-store`.
 - Nothing in the request names the account. The body, the query and headers
   other than the session are not read. The token always names the localpart
@@ -51,6 +52,15 @@ request from an untrusted origin is refused, as everywhere else.
 
 ## Switching it on
 
+> **Do not switch the bridge on for real users until account deletion closes
+> the chat account (the next work package, WP4).** Until then, deleting a
+> person's account here deletes their `matrix_accounts` row (the foreign key
+> cascades) and does nothing on the homeserver. Their Matrix account stays
+> live, with every device it has signed in, its keys, rooms and messages, and
+> those devices keep working until they are signed out. Nothing records which
+> account it was, so nobody can later deactivate it from here. An enabled
+> bridge logs this warning once at startup.
+
 Every setting is read by the backend from the deployment secret store, like
 `AUTH_HANDOFF_ENCRYPTION_SECRET`. Only the server name and the public
 homeserver URL ever reach a browser, and only in API responses.
@@ -59,14 +69,15 @@ homeserver URL ever reach a browser, and only in API responses.
 |---|---|---|
 | `MATRIX_IDENTITY_ENABLED` | yes | `true` switches the bridge on. Anything else leaves it off. |
 | `MATRIX_SERVER_NAME` | yes | The home's server name, the part after `:` in a user id. |
-| `MATRIX_HOMESERVER_URL` | yes | How the backend reaches the homeserver's client and admin API, for example an internal address. |
+| `MATRIX_HOMESERVER_URL` | yes | How the backend reaches the homeserver's client and admin API, for example an internal address. In production it must be https or a loopback address (see "The link to the homeserver"). |
 | `MATRIX_HOMESERVER_PUBLIC_URL` | yes | How a browser reaches the homeserver's client API. Must be https in production. |
 | `MATRIX_REGISTRATION_SHARED_SECRET` | yes | The homeserver's `registration_shared_secret`, at least 32 characters. |
 | `MATRIX_ADMIN_ACCESS_TOKEN` | yes | The access token of a dedicated admin service account on the homeserver. |
 | `MATRIX_LOGIN_JWT_PRIVATE_KEY` | yes | An ES256 (P-256) private key in PKCS#8 PEM. Literal `\n` escapes are accepted. The homeserver's `jwt_config.secret` holds the public half. |
 | `MATRIX_LOGIN_JWT_ISSUER` | yes | The token's `iss`, equal to the homeserver's `jwt_config.issuer`. Use letters, digits and `._:/-`. It must not contain the product name. |
 | `MATRIX_IDENTITY_RESET` | no | `allowed` (the default) or `off`. See "The re-authentication password". |
-| `MATRIX_REAUTH_ENCRYPTION_SECRET` | while `allowed` | At least 32 characters, used only for this. Generate it with `openssl rand -hex 32`. |
+| `MATRIX_REAUTH_ENCRYPTION_SECRET` | while `allowed` | At least 32 characters, used only for this. Generate it with `openssl rand -hex 32`. Only the length is checked, so it must be random: a long guessable phrase passes the check and protects nothing. |
+| `MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL` | no | `true` allows a plain-http, non-loopback `MATRIX_HOMESERVER_URL` in production. Set it only for a private network. |
 | `MATRIX_HOMESERVER_TIMEOUT_MS` | no | The deadline for each homeserver request: 10,000 by default, clamped to 1,000–60,000. |
 | `RATE_LIMIT_MATRIX_SESSION_MAX` | no | Sessions per account per minute. The default is 10. |
 
@@ -91,6 +102,37 @@ and the `jwt_config` that `infra/matrix-local/gen-secrets.sh` writes:
 
 Run Synapse, not Tuwunel. Tuwunel accepts a login token as the step that
 authorises replacing a person's identity.
+
+### The link to the homeserver
+
+`MATRIX_HOMESERVER_URL` may be plain http. That link carries:
+
+- the admin token, on every admin call;
+- the registration MAC exchange;
+- the re-authentication password, at registration;
+- the access token that registration returns, until the bridge logs it out.
+
+So it must be TLS or a private network that nothing else can listen on. In
+production the backend refuses to start with a plain-http
+`MATRIX_HOMESERVER_URL` unless its host is a loopback address (`localhost`,
+`127.0.0.0/8` or `::1`) or `MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL=true` is
+set. Set that only when the address is on a private network, for example a
+container network that only the backend and the homeserver join. Outside
+production plain http is accepted, for the local harness.
+
+### Clocks
+
+- Crash recovery compares the homeserver's record of when the account was
+  created with the row's `created_at` from the database, allowing 5 seconds.
+  **Keep the database's and the homeserver's clocks in sync (NTP).** If the
+  homeserver's clock runs more than 5 seconds behind the database's, a genuine
+  crash recovery looks like a foreign account and the row goes to `conflict`.
+  That fails closed: the person cannot use chat until an operator resolves it.
+- The provisioning lease is set and compared with the backend process's own
+  clock. Skew between backend instances is harmless: a skewed instance may
+  take over a lease early, but every write is a compare-and-set on the attempt
+  counter, so the earlier holder's writes are refused and only one attempt's
+  result is ever recorded.
 
 ## What the bridge holds, and the deployment requirement
 
@@ -170,13 +212,27 @@ any change to a row's owner, home, kind or localpart.
 - **Crash after registering but before recording.** The row keeps its lease
   until the lease expires. One attempt is five homeserver deadlines plus five
   seconds. The next request's registration then gets `M_USER_IN_USE`. The
-  bridge adopts the account only if it can only be the one its own earlier
-  attempt made, which means all of these hold:
-  - it is not an admin, deactivated, erased, locked, shadow-banned, a guest,
-    an application-service user or a typed user;
-  - it was created no earlier than the row, allowing 5 seconds of clock
-    difference;
-  - it has at most one device. The bridge deletes that device.
+  bridge adopts the existing account only if all of these hold, checked in
+  this order:
+  1. The admin user view says it is not an admin, deactivated, erased,
+     locked, suspended, shadow-banned, a guest, an application-service user
+     or a typed user.
+  2. It was created no earlier than the row, allowing 5 seconds of clock
+     difference (see "Clocks").
+  3. It has at most one device, which is what the bridge's own registration
+     leaves.
+  4. `/keys/query`, made with the admin service account's own token, shows
+     no device keys and no cross-signing keys (master, self-signing or
+     user-signing). An account the bridge registered has never had any.
+  5. The bridge deletes the device, which also revokes its access token and
+     deletes its device keys.
+  6. `/keys/query` still shows no keys. Step 4 runs before the deletion
+     because deleting a device deletes its keys. Step 6 runs after it because
+     until then a live session could still publish some.
+
+  On adoption the stored re-authentication password is **always dropped**
+  (see below), and the backend logs `recovered an interrupted provisioning
+  attempt`.
 - **Anything else** means another account holds the localpart. That could be
   an account made by token login or by an admin. The row becomes `conflict`:
   the bridge refuses it, never adopts it, and never mints a token for it. The
@@ -192,9 +248,28 @@ To resolve a `conflict`:
 3. Deactivate the foreign account on the homeserver.
 4. Delete the row. The next session creates a new random localpart.
 
-One residual risk remains. Someone who can read this database *and* holds the
-login signing key could create the account under a reserved localpart before
-the bridge registers it. That person already has the operator's powers.
+What the bridge cannot check is that the account has the bridge's password.
+Synapse has no password check that leaves no device and no session behind:
+every password step of user-interactive auth needs an access token, which
+means a sign-in (a new device) or the admin "log in as user" token, which the
+bridge never uses. Its admin user view does not say whether a password is set
+either.
+
+That leaves this residual risk. Someone who can read this database *and*
+holds the login signing key can sign in by token at a recorded localpart
+before the bridge registers it, or after an interrupted attempt. Synapse
+creates the account (one device, no password). If that person publishes any
+key, the bridge refuses the account (`conflict`). If they publish none, the
+account looks exactly like the bridge's own and is adopted. In that case:
+
+- their device and its token are deleted before adoption;
+- no identity of theirs survives, because no keys were published;
+- the row keeps no re-authentication password, so identity reset is
+  unavailable for that person rather than silently failing (the account may
+  have no password at all).
+
+That person already holds the operator's powers: the signing key alone signs
+in as any account.
 
 ## The re-authentication password
 
@@ -220,7 +295,44 @@ replacing the person's cross-signing identity.
   used for registration and dropped. Losing every device then means a new
   account.
 
-No route ever returns the password, and nothing logs it.
+No route ever returns the password, and nothing logs it. An account adopted
+after an interrupted attempt never keeps one (see "How an account is
+created").
+
+### Changing the mode
+
+- **`allowed` to `off`.** Rows created from then on store nothing. Passwords
+  already stored on active rows **stay stored**: switching the mode does not
+  delete them. `off` no longer requires `MATRIX_REAUTH_ENCRYPTION_SECRET`, and
+  without it the stored values cannot be read. To purge them, run this as the
+  service role (the backend's database owner):
+
+  ```sql
+  update public.matrix_accounts
+     set reauth_secret_ciphertext = null,
+         reauth_secret_iv = null,
+         reauth_secret_tag = null
+   where reauth_secret_ciphertext is not null;
+  ```
+
+  There is no route for this.
+- **`off` to `allowed`.** Only accounts created from then on get a stored
+  password. Existing accounts have none.
+
+### Rotating `MATRIX_REAUTH_ENCRYPTION_SECRET`
+
+There is no re-encryption tool yet. After a rotation:
+
+- rows still in `provisioning` that hold a password sealed under the old
+  secret answer `500` on every session request. The bridge will not register
+  with a different password than the one it stored. Resolve each one by
+  checking that no account exists on the homeserver at its localpart, then
+  deleting the row;
+- active rows' stored passwords no longer decrypt, so identity reset is
+  unavailable for those people. Sign-in is unaffected.
+
+Rotate only when the old secret has leaked, and expect to purge the stored
+passwords with the SQL above.
 
 ## Tests
 
@@ -228,4 +340,4 @@ No route ever returns the password, and nothing logs it.
 |---|---|
 | `npm test --prefix backend -- src/modules/matrix-identity src/lib/__tests__/matrixIdentityConfig.test.ts src/__tests__/integration/matrixIdentity.routes.test.ts` | Localparts, tokens, secrets, the homeserver client against a stub server, the state machine (races, crash recovery, collisions), configuration, and the routes. These run in the default suite. |
 | `npm run test:stack --prefix backend` | `matrixIdentity.stack.test.ts`: the unique keys, the compare-and-set lease, the immutability trigger, the format check, the deny-all grants and the cascade, on real Postgres. Use `STACK_TEST_FRESH=1` after a schema change. |
-| `npm run test:matrix --prefix backend` | Opt-in. It brings up `infra/matrix-local` with its own scripts and runs `matrixIdentity.harness.test.ts` against real Synapse, then always takes the harness down. The tests check that: <ul><li>a session's token signs in as a device that uploads keys;</li><li>a second session reuses the account;</li><li>home B refuses home A's token;</li><li>the stored password authorises an identity replacement;</li><li>a crash is recovered;</li><li>a token-login account and an admin account at the localpart are both refused.</li></ul> |
+| `npm run test:matrix --prefix backend` | Opt-in. It brings up `infra/matrix-local` with its own scripts and runs `matrixIdentity.harness.test.ts` against real Synapse, then always takes the harness down. The tests check that: <ul><li>a session's token signs in as a device that uploads keys;</li><li>a second session reuses the account;</li><li>home B refuses home A's token;</li><li>the stored password authorises an identity replacement;</li><li>a crash is recovered, and the stored password is dropped;</li><li>a token-login account created <em>before</em> the row, and an admin account, are refused;</li><li>a token-login account created <em>after</em> the row is refused when it has uploaded device keys or a cross-signing identity;</li><li>such an account with no keys <em>is</em> adopted (the residual risk above): the intruder's device and token are revoked and no password is kept.</li></ul> |

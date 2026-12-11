@@ -251,17 +251,48 @@ once to establish the new cookie; tokens are not copied through JavaScript.
 The chat identity bridge gives each person an account on this install's
 Matrix homeserver and mints 60-second login tokens for it
 ([docs/matrix-identity.md](matrix-identity.md)). It stays off unless
-`MATRIX_IDENTITY_ENABLED=true`. When it is switched on, the backend refuses to
-start unless all of these are set:
+`MATRIX_IDENTITY_ENABLED=true`.
+
+> **Do not enable it for real users until the account-deletion step (WP4)
+> lands.** Until then, deleting a person's account here removes their
+> `matrix_accounts` row and leaves their Matrix account live on the
+> homeserver, with its signed-in devices, keys, rooms and messages. Nothing
+> records which account it was, so it cannot be closed from here afterwards.
+> An enabled bridge logs this warning once at startup.
+
+When it is switched on, the backend refuses to start unless all of these are
+set:
 
 - `MATRIX_SERVER_NAME`;
-- `MATRIX_HOMESERVER_URL`, the internal address;
+- `MATRIX_HOMESERVER_URL`, the internal address. In production it must be
+  https or a loopback address, unless
+  `MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL=true` vouches for a private
+  network: the link carries the admin token and the re-authentication
+  password;
 - `MATRIX_HOMESERVER_PUBLIC_URL`, the browser's address, over https;
 - `MATRIX_REGISTRATION_SHARED_SECRET`;
 - `MATRIX_ADMIN_ACCESS_TOKEN`;
 - `MATRIX_LOGIN_JWT_PRIVATE_KEY`, an ES256 PKCS#8 PEM;
 - `MATRIX_LOGIN_JWT_ISSUER`;
-- `MATRIX_REAUTH_ENCRYPTION_SECRET`, unless `MATRIX_IDENTITY_RESET=off`.
+- `MATRIX_REAUTH_ENCRYPTION_SECRET`, unless `MATRIX_IDENTITY_RESET=off`. It
+  must be random (`openssl rand -hex 32`); only its length is checked.
+
+Optional settings:
+
+- `MATRIX_IDENTITY_RESET`: `allowed` (the default) stores each account's
+  re-authentication password encrypted; `off` stores none. Switching to `off`
+  does not delete passwords already stored; the linked page has the SQL that
+  purges them;
+- `MATRIX_HOMESERVER_ALLOW_INSECURE_INTERNAL`: `true` allows a plain-http,
+  non-loopback `MATRIX_HOMESERVER_URL` in production;
+- `MATRIX_HOMESERVER_TIMEOUT_MS`: the deadline for each homeserver request,
+  10,000 by default;
+- `RATE_LIMIT_MATRIX_SESSION_MAX`: sessions per account per minute, 10 by
+  default.
+
+Keep the database's and the homeserver's clocks in sync: crash recovery
+compares their timestamps with 5 seconds of tolerance and refuses the account
+when they disagree by more.
 
 Apply `20261211_01_matrix_accounts.sql` first.
 
