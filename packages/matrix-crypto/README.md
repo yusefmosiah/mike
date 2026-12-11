@@ -11,40 +11,140 @@ There is no fork repository. The pins and the patches live here, and
 independent review. Nothing built from here is fit to protect real
 conversations yet.
 
+## Status: incomplete, tests only
+
 The series carries work packages S3.0 (the scaffold) and S3.2 (names and
-records) of `docs/reports/mission-21-s3-sizing-2026-12-11.md`. With the
-feature on, `matrix-sdk-crypto` knows the hybrid session and room algorithm
-names, lists only those two in its signed device keys, reads and writes the
-hybrid to-device content, keeps a hybrid session record with each Olm session,
-and encrypts rooms under the hybrid room algorithm with Megolm v1. It does not
-yet upload prekeys, create or accept hybrid sessions, or refuse classical
-ones: those are S3.3 to S3.6. With the feature off, nothing changes.
+records) of `docs/reports/mission-21-s3-sizing-2026-12-11.md`, and nothing
+after them. **A build with `x-hybrid-olm` on is not a working client and not
+a safe one. Use it in tests only.** With the feature on it can neither set up
+nor accept a hybrid session, it lists only the hybrid algorithms so no peer
+sets up a classical one with it, and it encrypts and decrypts nothing in a
+room under the hybrid room algorithm. It still holds and uses any classical
+Olm session it already has, and still sends and accepts stock room keys in
+stock rooms: nothing is refused yet. With the feature off, nothing changes.
+
+What must land before a feature-on build is a client at all:
+
+- **S3.3 prekeys:** upload and replenish ML-KEM one-time and last-resort
+  prekeys beside the Curve25519 keys; the fallback key through the prekey
+  store; rotation and retirement.
+- **S3.4 initiator:** the two key claims and their pairing; hybrid session
+  creation; sending on hybrid sessions only (with `x.kem` on every pre-key
+  message); hybrid-only session choice and missing-session detection.
+- **S3.5 responder and durable transaction:** accepting a first message;
+  account, prekeys, replay record, session, record and room keys committed
+  in one transaction with a generation check, on every store.
+- **S3.6 refusals and trust:** classical Olm in and out, backup, dehydrated
+  devices, key imports and history bundles, stock room algorithm; room keys
+  of a hybrid room only over sessions carrying a hybrid record; forced
+  identity-based sharing and the responder trust gate; negative tests for
+  `packages/pqolm/SPEC.md` sections 10 and 12.
+
+### Rules for anyone building with the feature
+
+- **Never open a store written by a feature-on build with a feature-off (or
+  older) build.** That build ignores the session record, re-saves the session
+  without it, and from then on the hybrid session is reported as classical.
+- **Turn on each binding's `x-hybrid-olm` whenever matrix-sdk-crypto's is on**
+  (matrix-sdk-crypto-ffi, matrix-sdk-crypto-wasm, and the stores forward it).
+  The bindings build `PickledSession` values behind their own feature, so a
+  binding with its feature off does not compile against a matrix-sdk-crypto
+  with it on.
 
 ## The series
 
 | Patch | Lines | What it does (feature on) |
 | --- | --- | --- |
-| sdk 0001 crypto: add the off-by-default x-hybrid-olm feature | 21 | Links `pqolm` as an optional dependency; a link-check test |
+| sdk 0001 crypto: add the off-by-default x-hybrid-olm feature | 13 | Links `pqolm` as an optional dependency |
 | sdk 0002 stores, crypto-ffi: forward the x-hybrid-olm feature | 7 | `matrix-sdk-indexeddb`, `matrix-sdk-sqlite`, `matrix-sdk-crypto-ffi` |
-| sdk 0003 crypto: list only the hybrid algorithms in the device keys | 43 | The signed `algorithms` list is exactly `x.olm-mlkem768.v3` and `x.megolm.v1.aes-sha2.olm-mlkem768`. Four upstream session-manager tests that build a classical Olm session are ignored with the feature on |
-| sdk 0004 crypto: to-device content for the hybrid Olm session algorithm | 252 | `ToDeviceEncryptedEventContent::XOlmMlkem768V3`: Olm content plus `x.kem` on pre-key messages; malformed `x.kem` is an error. Decrypting it fails as an unsupported algorithm until S3.5 |
-| sdk 0005 crypto: keep the hybrid session record with an Olm session | 258 | `Session::hybrid_record()` and `PickledSession::hybrid_record` (optional, serde-defaulted, skipped when absent); `Session::algorithm()` comes from the record; a record that does not match its session refuses to load |
-| sdk 0006 crypto: map the hybrid room algorithm to Megolm v1 | 168 | Room settings accept the hybrid room algorithm; its outbound sessions are Megolm v1; `RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768` decrypts as Megolm v1 |
+| sdk 0003 crypto: list only the hybrid algorithms in the device keys | 18 | The signed `algorithms` list is exactly `x.olm-mlkem768.v3` and `x.megolm.v1.aes-sha2.olm-mlkem768`. Four upstream session-manager tests that build a classical Olm session are ignored with the feature on |
+| sdk 0004 crypto: to-device content for the hybrid Olm session algorithm | 105 | `ToDeviceEncryptedEventContent::XOlmMlkem768V3`: Olm content plus `x.kem` on pre-key messages; malformed `x.kem` is an error. Decrypting it fails as an unsupported algorithm until S3.5 |
+| sdk 0005 crypto: keep the hybrid session record with an Olm session | 63 | `Session::hybrid_record()` and `PickledSession::hybrid_record` (optional, serde-defaulted, skipped when absent); `Session::algorithm()` comes from the record; a record that does not match its session refuses to load; sending on a session with a record is refused before the ratchet moves |
+| sdk 0006 crypto: name room events under the hybrid room algorithm, fail closed | 48 | `RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768` (Megolm v1 content under its own name). No group session is created for the hybrid room algorithm (as upstream) and room settings refuse it; its events never decrypt, their key is reported unavailable and is never requested |
 | wasm 0001 build against the sibling patched matrix-rust-sdk checkout | 8 | `[patch]` to `../matrix-rust-sdk` |
 | wasm 0002 forward the x-hybrid-olm feature | 3 | |
 | wasm 0003 libolm migration: migrated sessions carry no hybrid record | 3 | Compiles against the new `PickledSession` field |
 
-Lines are added plus removed inside upstream files, tests included. Every
-name comes from the `pqolm` constants (`ALGORITHM`, `ROOM_ALGORITHM`,
-`KEM_CONTENT_FIELD`, `KEM_CIPHERTEXT_LEN`); the crate's own
-`EventEncryptionAlgorithm` keeps no new variant, because its names must be
-string literals, so the hybrid names are matched as custom values.
+Lines are added plus removed inside upstream files. Every name comes from the
+`pqolm` constants (`ALGORITHM`, `ROOM_ALGORITHM`, `KEM_CONTENT_FIELD`,
+`KEM_CIPHERTEXT_LEN`); the crate's own `EventEncryptionAlgorithm` keeps no
+new variant, because its names must be string literals, so the hybrid names
+are matched as custom values.
 
 The session record needs no store change: every store serializes
 `PickledSession` whole as a named structure (JSON in the memory and IndexedDB
 stores, named MessagePack in SQLite), so a stored session without the member
 loads with no record, and a session without a record pickles exactly as
 upstream does.
+
+### The series' tests
+
+The series' tests live in `series-tests/`, a crate of ours, not in upstream
+files: tests inside upstream test modules count against the containment
+limit and are the part of a rebase most likely to conflict. It tests
+matrix-sdk-crypto through its public API and `testing` helpers, with the
+feature off (4 tests: upstream's device algorithms; hybrid content and room
+events are unknown; a relabelled room event does not decrypt) and on (15
+tests: the device algorithms, checked by the session set-up crate's own
+device check; to-device content byte for byte against `pqolm::event`; the
+session record through JSON, named MessagePack and the memory store, old
+pickles, mismatches and a refused send leaving the ratchet unchanged; room
+events under the hybrid room algorithm keeping their name and failing closed
+in both directions).
+
+- It is its own cargo workspace (an empty `[workspace]` table) with path
+  dependencies on the patched checkout in `.upstream/`, so it builds only
+  after `apply.sh`. It copies the upstream workspace's `[patch]` entry for
+  the one patched crate it uses.
+- Its `Cargo.lock` is committed. It was seeded from `locks/sdk.Cargo.lock`, so
+  every crate it shares with the patched workspace resolves to the same
+  version; `verify.sh` checks that every package in it appears identically
+  in `locks/sdk.Cargo.lock`, and runs it `--locked` into `target/tests/`.
+  After a lockfile change in the series, re-seed it: copy
+  `locks/sdk.Cargo.lock` to `series-tests/Cargo.lock` and run
+  `cargo metadata` there to prune it.
+- The only series lines left in upstream test code are the four attributes
+  that ignore upstream's classical-session tests with the feature on, and
+  one match arm in an upstream test helper (`load_session` in
+  `machine/tests/decryption_verification_state.rs`) that must cover the new
+  room-event variant to compile.
+
+## Open items for later packages
+
+1. **Withheld notices for a hybrid room.** `RoomKeyWithheldContent::new`
+   given the hybrid room algorithm builds a notice under the stock room
+   algorithm name (`m.megolm.v1.aes-sha2`), and withheld notices travel
+   unencrypted. Nothing produces one yet, because no group session exists for
+   a hybrid room. The label is not specified in `packages/pqolm/SPEC.md`;
+   decide it in S3.6.
+2. **A mismatched session record.** A pickle whose record does not match its
+   session fails to load with `HybridRecordMismatch`. In SQLite and IndexedDB
+   that fails loading every session for that sender key, and the memory store
+   panics. S3.5 should skip that one session with a warning instead (equally
+   fail-closed) and reject a bad record when it is saved.
+3. **Which recipient the to-device content is for.** The SDK's content parser
+   takes the first entry of the `ciphertext` map, where `pqolm` looks up its
+   own identity key, and the SDK accepts and re-serializes
+   `org.matrix.msgid`. S3.5 must check the recipient key against our own in
+   the hybrid arm, or delegate to `pqolm::event::parse_content`.
+4. **Session choice by kind.** `decrypt_with_existing_sessions` tries hybrid
+   sessions on classical messages, and `Device::encrypt` takes the most
+   recent session whatever its kind. S3.4, S3.5 and S3.6 must filter by
+   algorithm. With the feature on and `experimental-algorithms` off, an
+   Olm v2 session without a record is an anomaly S3.6 should refuse.
+5. **Encryption info.** `EncryptionInfo` would report stock Megolm for hybrid
+   room events, so applications cannot tell them apart. S3.6 or S3.7.
+6. **The initiator's KEM ciphertext.** `x.kem` goes with every pre-key message
+   until a reply arrives, so the initiator must persist the ciphertext with
+   the session; `pqolm::SessionRecord` does not hold it. S3.4.
+7. **Room keys of a hybrid room.** S3.4 to S3.6 enable the room algorithm
+   both ways: group sessions for it, its room keys carried (and accepted)
+   only over sessions with a hybrid record, and its events decrypted only
+   with keys received that way.
+8. **Content type in `pqolm`.** The to-device content type, its base64 helper
+   and the `x.kem` checks (about 70 lines in 0004) could move into `pqolm`
+   with a serde form, leaving the patch a variant and one arm. Worth doing
+   when `pqolm` is next changed; it would cut the series by about 70 lines.
 
 ## Pins
 
@@ -65,8 +165,9 @@ upstream does.
 | `locks/sdk.Cargo.lock`, `locks/wasm.Cargo.lock` | The resolved lockfile of each patched tree. Every build runs `--locked` against them. |
 | `rust-toolchain.toml` | Rust 1.99.1 with the wasm32 target, the same as `packages/pqolm` (upstream's own minimum is 1.96). rustup finds it from the clones below. |
 | `apply.sh`, `regen.sh`, `verify.sh`, `lib.sh` | The scripts described below |
+| `series-tests/` | The series' own tests, a crate of ours (see "The series' tests") |
 | `.upstream/` (gitignored) | The clones that `apply.sh` makes: `matrix-rust-sdk/` and `matrix-sdk-crypto-wasm/` |
-| `target/` (gitignored) | Build output: `target/sdk/` and `target/wasm/` |
+| `target/` (gitignored) | Build output: `target/sdk/`, `target/wasm/` and `target/tests/` |
 
 ### How the pieces connect
 
@@ -144,12 +245,20 @@ exits non-zero. Re-running is safe:
    with the feature off, and 55 of them when it was forced on.
 7. **Upstream's tests.** It runs `matrix-sdk-crypto`'s own unit tests
    (`cargo test --lib`) with the feature off and on, as the regression gate.
-   Feature off must be exactly upstream's result at the pin (474 passed, 0
-   failed, 1 ignored). Feature on must fail nothing, pass at least 474, run
-   and pass every test the series adds (`series_tests` in `verify.sh`), and
-   ignore only upstream's own ignored test plus those in
-   `ignored_with_feature`. At this revision feature on is 482 passed, 0
-   failed, 5 ignored.
+   Feature off must be exactly upstream's result at the pin: 474 passed, 0
+   failed, and upstream's own ignored test (named in `verify.sh`). Feature on
+   must report every one of those tests with the same outcome, except the four
+   in `ignored_with_feature`, which are ignored: a test that vanishes,
+   appears, fails or is ignored without being listed fails the check. At this
+   revision feature on is 470 passed, 0 failed, 5 ignored.
+7. **The series' tests.** It runs `series-tests/` with the feature off and
+   on and requires exactly the tests named in `series_tests_off` and
+   `series_tests_on` to run and pass (4 and 15 at this revision).
+
+The containment step prints the counter split into production and test
+lines: test lines are those in upstream files under `tests/` directories or
+named `*tests.rs` or `test_helpers.rs`, plus the attributes that ignore an
+upstream test with the feature on. The 2,000-line limit is on the total.
 
 ### Changing the series
 
@@ -199,9 +308,10 @@ tripwires means the series is **not contained**, and the work must escalate
 - The account, session and replay state cannot be committed in one atomic
   transaction on IndexedDB.
 
-The current series changes 749 lines inside upstream files: 735 in
-matrix-rust-sdk and 14 in matrix-sdk-crypto-wasm. About 470 of them are the
-series' own tests, inside upstream's test modules.
+The current series changes 254 lines inside upstream files: 240 in
+matrix-rust-sdk and 14 in matrix-sdk-crypto-wasm; 248 production lines and 6
+test lines. (Before the series' tests moved to `series-tests/` it was 749,
+about 480 of them tests.)
 
 ## CI
 
