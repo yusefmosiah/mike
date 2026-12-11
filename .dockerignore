@@ -16,3 +16,7 @@
 # The handshake package is not in any image; keep its Rust and wasm build
 # output out of the build context.
 packages/pqolm/target
+# The upstream crypto patch series is not in any image either: keep its
+# upstream clones and build output out of the build context.
+packages/matrix-crypto/.upstream
+packages/matrix-crypto/target

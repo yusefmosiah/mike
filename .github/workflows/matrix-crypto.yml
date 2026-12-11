@@ -1,0 +1,62 @@
+# CI: the upstream crypto patch series (packages/matrix-crypto/). Clones the
+# pinned matrix-rust-sdk and matrix-sdk-crypto-wasm commits from GitHub
+# (anonymous, read-only), applies the series, enforces the containment
+# tripwires, checks the crates natively and on wasm32 with and without the
+# x-hybrid-olm feature, and runs upstream's matrix-sdk-crypto unit tests with
+# the feature off and on, all through packages/matrix-crypto/verify.sh. The
+# series builds against packages/pqolm by path, so it also runs when that
+# crate changes. Nothing deploys this package yet, so it does not gate the
+# staging deploy. See docs/ci.md.
+name: matrix-crypto
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "packages/matrix-crypto/**"
+      - "packages/pqolm/**"
+      - ".github/workflows/matrix-crypto.yml"
+  pull_request:
+    paths:
+      - "packages/matrix-crypto/**"
+      - "packages/pqolm/**"
+      - ".github/workflows/matrix-crypto.yml"
+
+concurrency:
+  group: matrix-crypto-${{ github.event_name == 'push' && github.sha || github.ref }}
+  cancel-in-progress: ${{ github.event_name != 'push' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Upstream crypto patch series (native, wasm32, upstream tests)
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      # Incremental artefacts only bloat the cache on a one-shot runner.
+      CARGO_INCREMENTAL: "0"
+    defaults:
+      run:
+        working-directory: packages/matrix-crypto
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Toolchain (pinned by rust-toolchain.toml)
+        run: rustup toolchain install
+      # Downloaded crates and the build output. The key covers everything
+      # that decides what gets compiled: the pins, the series, the lockfiles,
+      # the toolchain and the linked crate. A miss restores the newest older
+      # cache, so only what changed is rebuilt.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            packages/matrix-crypto/target
+          key: matrix-crypto-${{ runner.os }}-${{ hashFiles('packages/matrix-crypto/UPSTREAM', 'packages/matrix-crypto/rust-toolchain.toml', 'packages/matrix-crypto/locks/*', 'packages/matrix-crypto/patches/**', 'packages/pqolm/Cargo.toml', 'packages/pqolm/src/**') }}
+          restore-keys: matrix-crypto-${{ runner.os }}-
+      - name: verify.sh
+        run: ./verify.sh
