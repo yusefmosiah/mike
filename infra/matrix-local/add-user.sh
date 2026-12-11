@@ -2,7 +2,9 @@
 # Create an account on a running harness home through the shared-secret
 # admin API (open registration is off), and print the login as JSON:
 #   ./add-user.sh home-a alice      -> {"user_id":"@alice:home-a.test","access_token":...,"device_id":...}
-# Works with either home B implementation. For later packages' tests.
+# The password can only re-authenticate (it cannot sign in); sign in again
+# with ./login-token.sh. Works with either home B implementation. For later
+# packages' tests.
 set -euo pipefail
 source "$(dirname "$0")/lib.sh"
 home="${1:-}"; localpart="${2:-}"

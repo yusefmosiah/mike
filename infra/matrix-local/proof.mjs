@@ -11,12 +11,15 @@
 // and claimed over federation (one-time and fallback keys); delivery after
 // home B restarts; a third server off the allowlist refused; the server-side
 // constraints (no open registration, no URL previews, no public directory over
-// federation, no presence); and where each home stores event content.
+// federation, no presence); where each home stores event content; and then,
+// in signin.mjs, sign-in by short-lived JWT and what the holder of the login
+// signing key or the admin API can and cannot do to a person's identity.
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import tls from "node:tls";
 import { spawnSync } from "node:child_process";
+import { signinProof } from "./signin.mjs";
 
 const env = (name) => {
     const value = process.env[name];
@@ -30,8 +33,8 @@ const STATE = env("HARNESS_STATE");
 const DIR = env("HARNESS_DIR");
 const PROJECT = env("MATRIX_LOCAL_PROJECT");
 const HOME_B_KIND = env("MATRIX_LOCAL_HOME_B");
-const A = { label: "home A", name: "home-a.test", base: `http://127.0.0.1:${env("HOME_A_CLIENT_PORT")}`, fedPort: Number(env("HOME_A_FED_PORT")), state: path.join(STATE, "home-a"), service: "home-a", db: "db-a", kind: "synapse" };
-const B = { label: "home B", name: "home-b.test", base: `http://127.0.0.1:${env("HOME_B_CLIENT_PORT")}`, fedPort: Number(env("HOME_B_FED_PORT")), state: path.join(STATE, "home-b"), service: HOME_B_KIND === "tuwunel" ? "home-b-tuwunel" : "home-b", db: "db-b", kind: HOME_B_KIND };
+const A = { label: "home A", id: "home-a", name: "home-a.test", base: `http://127.0.0.1:${env("HOME_A_CLIENT_PORT")}`, fedPort: Number(env("HOME_A_FED_PORT")), state: path.join(STATE, "home-a"), service: "home-a", db: "db-a", kind: "synapse" };
+const B = { label: "home B", id: "home-b", name: "home-b.test", base: `http://127.0.0.1:${env("HOME_B_CLIENT_PORT")}`, fedPort: Number(env("HOME_B_FED_PORT")), state: path.join(STATE, "home-b"), service: HOME_B_KIND === "tuwunel" ? "home-b-tuwunel" : "home-b", db: "db-b", kind: HOME_B_KIND };
 const THIRD = "home-c.test"; // on neither home's federation allowlist
 const TAG = crypto.randomBytes(4).toString("hex");
 const OTK_ALG = "x.mlkem768";
@@ -39,7 +42,13 @@ const DEVICE_ALGS = ["x.olm-mlkem768.v3", "x.megolm.v1.aes-sha2.olm-mlkem768"];
 
 // ---- reporting -------------------------------------------------------------
 const results = [];
+const findings = [];
 const started = Date.now();
+// Behaviour later packages must live with; repeated at the end of the run.
+function finding(text) {
+    findings.push(text);
+    console.log(`FINDING  ${text}`);
+}
 function check(name, ok, evidence) {
     results.push({ name, ok: Boolean(ok) });
     const text = typeof evidence === "string" ? evidence : JSON.stringify(evidence);
@@ -80,13 +89,15 @@ async function must(home, method, urlPath, token, body) {
 const enc = encodeURIComponent;
 
 // ---- accounts --------------------------------------------------------------
-async function register(home, localpart) {
+// The password set here can only re-authenticate (password_config
+// only_for_reauth on Synapse; password login off on Tuwunel), never sign in.
+async function register(home, localpart, { admin = false } = {}) {
     const secret = fs.readFileSync(path.join(home.state, "registration_shared_secret"), "utf8").trim();
     const { nonce } = await must(home, "GET", "/_synapse/admin/v1/register");
     const password = crypto.randomBytes(16).toString("hex");
-    const mac = crypto.createHmac("sha1", secret).update(`${nonce}\0${localpart}\0${password}\0notadmin`).digest("hex");
-    const r = await must(home, "POST", "/_synapse/admin/v1/register", undefined, { nonce, username: localpart, password, admin: false, mac });
-    return { home, userId: r.user_id, token: r.access_token, deviceId: r.device_id, since: undefined, invites: new Set(), joined: new Set(), timeline: new Map(), sync: {} };
+    const mac = crypto.createHmac("sha1", secret).update(`${nonce}\0${localpart}\0${password}\0${admin ? "admin" : "notadmin"}`).digest("hex");
+    const r = await must(home, "POST", "/_synapse/admin/v1/register", undefined, { nonce, username: localpart, password, admin, mac });
+    return { home, userId: r.user_id, token: r.access_token, deviceId: r.device_id, password, since: undefined, invites: new Set(), joined: new Set(), timeline: new Map(), sync: {} };
 }
 
 // ---- sync ------------------------------------------------------------------
@@ -380,6 +391,8 @@ async function main() {
         check(`${home.label}: the inspection query finds the plaintext test messages in ${home.db} (event_json.json)`,
             sent.every((b) => stored.includes(b)), `${stored.length} m.room.message rows; all ${sent.length} sent bodies present in plaintext: ${sent.every((b) => stored.includes(b))}`);
     }
+
+    await signinProof({ A, B, STATE, TAG, check, step, finding, api, must, short, enc, sleep, register, signedJson, unpadded, psql });
 }
 
 try {
@@ -390,4 +403,8 @@ try {
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${failed.length === 0 ? "PASS" : "FAIL"}: ${results.length - failed.length}/${results.length} assertions passed in ${((Date.now() - started) / 1000).toFixed(1)}s`);
 for (const r of failed) console.log(`  failed: ${r.name}`);
+if (findings.length > 0) {
+    console.log(`\n${findings.length} findings (behaviour recorded, not failures):`);
+    for (const text of findings) console.log(`  - ${text}`);
+}
 process.exit(failed.length === 0 ? 0 : 1);

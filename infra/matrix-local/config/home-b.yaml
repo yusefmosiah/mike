@@ -77,6 +77,27 @@ federation:
 # Mission constraints the server can enforce.
 enable_registration: false
 registration_shared_secret_path: /secrets/registration_shared_secret
+
+# Sign-in. People sign in with a short-lived JWT that the identity bridge
+# mints (org.matrix.login.jwt). jwt_config, with this home's public key, is
+# generated at every bring-up into /secrets/login-jwt.yaml (gen-secrets.sh)
+# and loaded as a second config file (compose.yml); the private key is never
+# in a container. Note: Synapse's JWT login always creates an account for an
+# unknown subject, whatever enable_registration says (see README).
+# Passwords cannot be used to sign in. A password set at registration works
+# only for re-authentication (user-interactive auth, for example to replace
+# cross-signing keys), and nobody, admins included, can change or set one.
+password_config:
+  enabled: only_for_reauth
+# Access tokens from /login last 15 minutes and are renewed with the refresh
+# token a client gets when it asks for one (refresh_token: true).
+refreshable_access_token_lifetime: 15m
+# HARNESS ONLY: the proof signs in, and fails to, many times from one address
+# within seconds; the defaults allow five sign-ins before throttling.
+rc_login:
+  address: { per_second: 50, burst_count: 500 }
+  account: { per_second: 50, burst_count: 500 }
+  failed_attempts: { per_second: 50, burst_count: 500 }
 macaroon_secret_key_path: /secrets/macaroon_secret_key
 form_secret_path: /secrets/form_secret
 url_preview_enabled: false

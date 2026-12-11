@@ -24,6 +24,9 @@ x-postgres: &postgres
 
 x-synapse: &synapse
   image: *synapse-image
+  # The committed config, then the sign-in settings gen-secrets.sh wrote
+  # (jwt_config with this home's login public key).
+  command: ["run", "--config-path", "/config/homeserver.yaml", "--config-path", "/secrets/login-jwt.yaml"]
   environment:
     SYNAPSE_CONFIG_PATH: /config/homeserver.yaml
     UID: ${HARNESS_UID:?run through up.sh}
@@ -94,13 +97,14 @@ services:
   home-b-tuwunel:
     image: *tuwunel-image
     profiles: [home-b-tuwunel]
-    command: ["--config", "/config/tuwunel.toml"]
+    # The committed config, then the login public key gen-secrets.sh wrote.
+    command: ["--config", "/config/tuwunel.toml", "--config", "/secrets/login-jwt.toml"]
     environment:
       # Outbound TLS trusts only the harness CA: it replaces the image's
       # system bundle (also mounted over it below).
       SSL_CERT_FILE: /secrets/ca.crt
     healthcheck:
-      test: ["CMD", "tuwunel", "--config", "/config/tuwunel.toml", "--health-check"]
+      test: ["CMD", "tuwunel", "--config", "/config/tuwunel.toml", "--config", "/secrets/login-jwt.toml", "--health-check"]
       interval: 1s
       timeout: 5s
       retries: 120
