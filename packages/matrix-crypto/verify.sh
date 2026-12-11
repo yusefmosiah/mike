@@ -151,6 +151,33 @@ pqolm_wasm_exports_off() {
 run "pqolm's wasm exports stay out of the binding (feature graph)" pqolm_wasm_exports_off
 
 # ---- 5. Upstream's own matrix-sdk-crypto unit tests, as the regression gate.
+# Upstream's result at the pin (`cargo test -p matrix-sdk-crypto --lib`).
+baseline_passed=474
+baseline_ignored=1
+baseline="$baseline_passed passed; 0 failed; $baseline_ignored ignored"
+# The tests the series adds; each must run and pass with the feature on.
+series_tests=(
+	test::hybrid_olm_crate_links
+	olm::account::tests::test_hybrid_device_keys_list_only_the_hybrid_algorithms
+	types::events::room::encrypted::tests::hybrid::test_hybrid_pre_key_content_round_trips_against_the_session_crate
+	types::events::room::encrypted::tests::hybrid::test_hybrid_normal_content_round_trips_against_the_session_crate
+	types::events::room::encrypted::tests::hybrid::test_hybrid_content_with_a_malformed_x_kem_is_refused
+	olm::session::tests::hybrid::test_hybrid_session_record_survives_the_pickle
+	olm::session::tests::hybrid::test_session_without_a_record_is_never_hybrid
+	olm::session::tests::hybrid::test_an_old_pickle_without_the_record_member_loads
+	olm::session::tests::hybrid::test_a_record_that_does_not_match_its_session_is_refused
+	olm::session::tests::hybrid::test_hybrid_session_record_survives_the_memory_store
+	olm::session::tests::hybrid::test_sending_on_a_hybrid_session_is_not_supported_yet
+	machine::tests::test_hybrid_room_algorithm_encrypts_and_decrypts_with_megolm_v1
+)
+# Upstream tests ignored with the feature on: they build a classical Olm
+# session with a device that lists only the hybrid algorithm.
+ignored_with_feature=(
+	session_manager::sessions::tests::test_session_creation
+	session_manager::sessions::tests::test_session_creation_waits_for_keys_query
+	session_manager::sessions::tests::test_failure_handling
+	session_manager::sessions::tests::test_failed_devices_handling
+)
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 crypto_tests() {
@@ -164,14 +191,26 @@ passed() { counts "$1" | sed -E 's/^([0-9]+) passed.*/\1/'; }
 
 run "matrix-sdk-crypto unit tests, feature off" crypto_tests "$tmp/off.log"
 run "matrix-sdk-crypto unit tests, feature on" crypto_tests "$tmp/on.log" --features x-hybrid-olm
-off=$(passed "$tmp/off.log")
-on=$(passed "$tmp/on.log")
-# The feature adds exactly one test (the link check); every upstream test
-# passes either way.
-[ -n "$off" ] && [ -n "$on" ] && [ "$on" -eq $((off + 1)) ] ||
-	die "expected the feature-on run to pass exactly one more test than feature-off (off: ${off:-?}, on: ${on:-?})"
-grep -q '^test tests::hybrid_olm_crate_links \.\.\. ok$\|^test test::hybrid_olm_crate_links \.\.\. ok$' "$tmp/on.log" ||
-	die "the link check did not run with the feature on"
+# Feature off: exactly upstream's own result at the pin.
+[ "$(counts "$tmp/off.log" | cut -d';' -f1-3)" = "$baseline" ] ||
+	die "feature off: expected upstream's baseline ($baseline), got: $(counts "$tmp/off.log")"
+# Feature on: nothing fails (the test run's exit code), at least as many pass
+# as upstream's baseline, every test the series adds ran and passed, and the
+# only upstream tests not run are upstream's own ignored one and those listed
+# in ignored_with_feature.
+on_passed=$(passed "$tmp/on.log")
+on_ignored=$(counts "$tmp/on.log" | sed -E 's/.* ([0-9]+) ignored.*/\1/')
+[ -n "$on_passed" ] && [ "$on_passed" -ge "$baseline_passed" ] ||
+	die "feature on: ${on_passed:-?} tests passed, fewer than upstream's $baseline_passed"
+[ "$on_ignored" = $((baseline_ignored + ${#ignored_with_feature[@]})) ] ||
+	die "feature on: $on_ignored tests ignored, expected $baseline_ignored + ${#ignored_with_feature[@]} (ignored_with_feature)"
+for t in "${series_tests[@]}"; do
+	grep -qxF "test $t ... ok" "$tmp/on.log" || die "feature on: the series test $t did not run and pass"
+done
+for t in "${ignored_with_feature[@]}"; do
+	grep -qE "^test ${t//./\\.} \.\.\. ignored" "$tmp/on.log" || die "feature on: $t was expected to be ignored"
+done
+echo "feature on: ${#series_tests[@]} series tests passed; ${#ignored_with_feature[@]} upstream tests ignored as listed"
 
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"

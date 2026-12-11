@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: list only the hybrid algorithms in the device keys
+
+With x-hybrid-olm, the signed `algorithms` list of the device keys is
+exactly the hybrid Olm session algorithm and the hybrid room algorithm,
+both taken from the session set-up crate's constants. The classical Olm
+and stock Megolm names are not listed, so no peer is invited to set up a
+classical session with this device. Without the feature the list is
+upstream's, unchanged.
+
+Four session-manager tests claim keys for, and build, a classical Olm
+session with a device that now lists only the hybrid algorithm; they are
+ignored with the feature on until the hybrid claim and session set-up
+replace that path.
+---
+ crates/matrix-sdk-crypto/src/olm/account.rs   | 39 ++++++++++++++++++-
+ .../src/session_manager/sessions.rs           |  4 ++
+ 2 files changed, 42 insertions(+), 1 deletion(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
+index 2254b56..b9b6140 100644
+--- a/crates/matrix-sdk-crypto/src/olm/account.rs
++++ b/crates/matrix-sdk-crypto/src/olm/account.rs
+@@ -182,6 +182,7 @@ pub struct StaticAccountData {
+ }
+ 
+ impl StaticAccountData {
++    #[cfg_attr(all(feature = "x-hybrid-olm", not(test)), allow(dead_code))]
+     const ALGORITHMS: &'static [&'static EventEncryptionAlgorithm] = &[
+         &EventEncryptionAlgorithm::OlmV1Curve25519AesSha2,
+         #[cfg(feature = "experimental-algorithms")]
+@@ -191,6 +192,17 @@ impl StaticAccountData {
+         &EventEncryptionAlgorithm::MegolmV2AesSha2,
+     ];
+ 
++    /// The algorithms listed in the signed device keys: with `x-hybrid-olm`,
++    /// exactly the hybrid session and room algorithms, and no classical one.
++    fn algorithms() -> Vec<EventEncryptionAlgorithm> {
++        #[cfg(feature = "x-hybrid-olm")]
++        return [pqolm::ALGORITHM, pqolm::ROOM_ALGORITHM]
++            .map(EventEncryptionAlgorithm::from)
++            .into();
++        #[cfg(not(feature = "x-hybrid-olm"))]
++        Self::ALGORITHMS.iter().map(|a| (**a).clone()).collect()
++    }
++
+     /// Create a group session pair.
+     ///
+     /// This session pair can be used to encrypt and decrypt messages meant for
+@@ -308,7 +320,7 @@ impl StaticAccountData {
+         let mut ret = DeviceKeys::new(
+             self.user_id.clone(),
+             self.device_id.clone(),
+-            Self::ALGORITHMS.iter().map(|a| (**a).clone()).collect(),
++            Self::algorithms(),
+             keys,
+             Default::default(),
+         );
+@@ -2223,4 +2235,29 @@ mod tests {
+             "The shared history flag should have been set when we created the new session"
+         );
+     }
++
++    #[cfg(feature = "x-hybrid-olm")]
++    #[test]
++    fn test_hybrid_device_keys_list_only_the_hybrid_algorithms() {
++        use crate::types::EventEncryptionAlgorithm as Alg;
++
++        let account = Account::with_device_id(user_id(), device_id());
++        let device_keys = account.device_keys();
++        let hybrid = [Alg::from(pqolm::ALGORITHM), Alg::from(pqolm::ROOM_ALGORITHM)];
++        assert_eq!(device_keys.algorithms, hybrid);
++
++        // The signed object offers the hybrid session algorithm to the session
++        // set-up crate's own device check.
++        let json = serde_json::to_string(&device_keys).unwrap();
++        pqolm::VerifiedDevice::from_signed_json(&json, user_id().as_str(), device_id().as_str())
++            .unwrap();
++
++        // The list used without the feature names no hybrid algorithm.
++        let classical: Vec<_> =
++            super::StaticAccountData::ALGORITHMS.iter().map(|a| a.as_str()).collect();
++        assert!(
++            !classical.contains(&pqolm::ALGORITHM) && !classical.contains(&pqolm::ROOM_ALGORITHM)
++        );
++        assert!(classical.contains(&"m.olm.v1.curve25519-aes-sha2"));
++    }
+ }
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
+index 6865568..7989550 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
+@@ -690,6 +690,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "needs a classical Olm session")]
+     async fn test_session_creation() {
+         let (manager, _identity_manager) = session_manager_test_helper().await;
+         let mut bob = bob_account();
+@@ -722,6 +723,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "needs a classical Olm session")]
+     async fn test_session_creation_waits_for_keys_query() {
+         let (manager, identity_manager) = session_manager_test_helper().await;
+ 
+@@ -888,6 +890,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "needs a classical Olm session")]
+     async fn test_failure_handling() {
+         let alice = user_id!("@alice:example.org");
+         let alice_account = Account::with_device_id(alice, "DEVICEID".into());
+@@ -915,6 +918,7 @@ mod tests {
+     }
+ 
+     #[async_test]
++    #[cfg_attr(feature = "x-hybrid-olm", ignore = "needs a classical Olm session")]
+     async fn test_failed_devices_handling() {
+         // Alice is missing altogether
+         test_invalid_claim_response(json!({
