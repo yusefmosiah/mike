@@ -458,6 +458,7 @@ glue_tests=(
 	responder::tests::released_events_go_back_where_they_arrived
 	responder::tests::the_kept_events_are_bounded_and_a_content_is_never_refused
 	responder::tests::the_sender_is_the_one_stored_device_with_its_key
+	tests::test_a_hybrid_notice_reads_as_megolm_v1_and_others_are_left
 )
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
@@ -524,6 +525,7 @@ same_but_listed() {
 		FILENAME == ARGV[2] { fail[$0] = 1; next }
 		{ if ($2 in skip) print "ignored " $2; else if ($2 in fail) print "FAILED " $2; else print }' \
 		"$tmp/listed" "$failing" - | sort)
+	expected=$( (echo "$expected"; expect ok "${added_with_feature[@]}") | sort)
 	same "$label" "$expected" "$(outcomes "$on")"
 	[ "$(echo "$expected" | grep -c '^ignored ')" = $((upstream_ignored + $#)) ] ||
 		die "$label: an entry of the ignored list is not an upstream test that passes with the feature off"
@@ -531,6 +533,11 @@ same_but_listed() {
 		die "$label: an entry of the failing list is not an upstream test that passes with the feature off"
 	echo "$label: every upstream test accounted for; $# ignored and $nfail failing as listed"
 }
+# Upstream-tree tests the series adds, compiled with the feature only; each
+# must run and pass with it on (both feature sets).
+added_with_feature=(
+	machine::tests::test_x_hybrid_olm_a_room_key_needs_a_hybrid_olm_session
+)
 # Each listed failure must show its pinned cause (see failing_with_feature).
 pinned_causes() {
 	local label=$1 log=$2
