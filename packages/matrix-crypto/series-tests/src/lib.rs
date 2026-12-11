@@ -12,11 +12,15 @@ mod dehydration;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod faulty_store;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
+mod hybrid_room;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
 mod initiator;
 #[cfg(test)]
 mod offon;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod prekeys;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
+mod refusals;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod responder;
 #[cfg(test)]
@@ -27,3 +31,5 @@ mod session_record;
 mod to_device;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod upstream_format_store;
+#[cfg(all(test, feature = "x-hybrid-olm"))]
+mod trust;

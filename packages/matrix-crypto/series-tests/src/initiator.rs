@@ -29,6 +29,7 @@ use ruma::{
     user_id,
 };
 use serde_json::{Map, Value, json};
+use crate::trust;
 use vodozemac::{
     Curve25519PublicKey,
     olm::{OlmMessage, SessionConfig},
@@ -72,8 +73,11 @@ async fn upload(machine: &OlmMachine) -> (OwnedTransactionId, Value) {
 /// them out.
 struct Peer {
     ids: (&'static UserId, &'static DeviceId),
+    machine: OlmMachine,
     store: Arc<MemoryStore>,
     device_keys: Value,
+    /// The `/keys/query` answer for its cross-signing identity and device.
+    answer: Value,
     one_time: Map<String, Value>,
     fallback: Map<String, Value>,
 }
@@ -105,10 +109,13 @@ impl Peer {
             .await
             .unwrap();
         let section = |name: &str| body[name].as_object().unwrap().clone();
+        let answer = trust::cross_sign(&machine).await;
         Peer {
             ids,
+            machine,
             store,
-            device_keys: body["device_keys"].clone(),
+            device_keys: answer["device_keys"][user.as_str()][device.as_str()].clone(),
+            answer,
             one_time: section("one_time_keys"),
             fallback: section("fallback_keys"),
         }
@@ -137,6 +144,21 @@ impl Peer {
             .nth(n)
             .unwrap();
         (id.clone(), object.clone())
+    }
+
+    /// `keys`, a device of the peer's own, signed by the peer's
+    /// self-signing key.
+    async fn sign_own(&self, keys: DeviceKeys) -> DeviceData {
+        let (user, machine) = (self.ids.0, &self.machine);
+        let data = DeviceData::try_from(&keys).unwrap();
+        let id = data.device_id().to_owned();
+        let changes = Changes {
+            devices: DeviceChanges { new: vec![data], ..Default::default() },
+            ..Default::default()
+        };
+        self.store.save_changes(changes).await.unwrap();
+        let answer = trust::sign_own(machine, &self.answer, &id).await;
+        trust::device(&answer, user.as_str(), id.as_str())
     }
 
     /// The responder's state as it stored it: its Olm account and prekeys.
@@ -207,10 +229,12 @@ struct Initiator {
 
 impl Initiator {
     async fn new(peer: &Peer) -> Initiator {
-        Self::with_devices(vec![peer.data()]).await
+        Self::with_devices(vec![peer.data()], &peer.answer).await
     }
 
-    async fn with_devices(devices: Vec<DeviceData>) -> Initiator {
+    /// A machine whose store holds `devices`, and the cross-signing identity
+    /// of `answer` without its devices.
+    async fn with_devices(devices: Vec<DeviceData>, answer: &Value) -> Initiator {
         let store = Arc::new(MemoryStore::new());
         let changes = Changes {
             devices: DeviceChanges {
@@ -221,6 +245,8 @@ impl Initiator {
         };
         store.save_changes(changes).await.unwrap();
         let machine = Self::open(&store).await;
+        trust::cross_sign(&machine).await;
+        trust::learn(&machine, &trust::identity_only(answer)).await;
         let (_, body) = upload(&machine).await;
         Initiator {
             machine,
@@ -421,23 +447,33 @@ async fn test_calling_get_missing_sessions_until_none_claims_both_before_a_share
 }
 
 #[async_test]
-async fn test_a_classical_only_device_gets_no_hybrid_claim() {
-    let (user, _) = bob();
-    // A device that lists only the stock algorithms.
-    let account = matrix_sdk_crypto::olm::Account::with_device_id(user, device_id!("STOCK"));
+async fn test_a_classical_only_device_gets_no_claim_of_either_kind() {
+    let peer = Peer::new().await;
+    // A device of the peer's that lists only the stock algorithms, signed by
+    // its owner's identity: trusted, but without the hybrid algorithm.
+    let account = matrix_sdk_crypto::olm::Account::with_device_id(peer.ids.0, device_id!("STOCK"));
     let mut keys = account.device_keys();
     keys.algorithms = vec![
         matrix_sdk_crypto::types::EventEncryptionAlgorithm::OlmV1Curve25519AesSha2,
         matrix_sdk_crypto::types::EventEncryptionAlgorithm::MegolmV1AesSha2,
     ];
-    let stock = DeviceData::try_from(&resign(&account, keys)).unwrap();
-    let alice = Initiator::with_devices(vec![stock]).await;
-    let (_, request) = alice.first_claim().await.unwrap();
-    assert_eq!(
-        request.one_time_keys[user][device_id!("STOCK")],
-        OneTimeKeyAlgorithm::SignedCurve25519
-    );
+    let stock = peer.sign_own(resign(&account, keys)).await;
+    let alice = Initiator::with_devices(vec![stock.clone()], &peer.answer).await;
+    let device = alice
+        .machine
+        .get_device(peer.ids.0, device_id!("STOCK"), None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(device.is_cross_signed_by_owner(), "trusted: the refusal is by algorithm");
+    assert!(!device.supports_olm(), "no Olm with a device that lacks the hybrid algorithm");
+    assert!(alice.first_claim().await.is_none(), "no classical claim");
     assert!(alice.second_claims().await.is_empty(), "no hybrid claim");
+    // Nothing is sent to it, whatever the caller asks.
+    let raw = device
+        .encrypt_event_raw(EVENT_TYPE, &json!({}), CollectStrategy::AllDevices)
+        .await;
+    assert!(matches!(raw, Err(OlmError::MissingSession)), "{raw:?}");
 }
 
 /// `keys` signed again by `account`, after a change.
@@ -517,7 +553,7 @@ async fn test_the_claims_wait_for_a_pending_keys_query() {
         .unwrap();
     let peer_query = query(machine.outgoing_requests().await.unwrap()).unwrap();
     let response: ruma::api::client::keys::get_keys::v3::Response =
-        ruma_response_from_json(&json!({ "device_keys": { user: { device: peer.device_keys } } }));
+        ruma_response_from_json(&peer.answer);
     machine
         .mark_request_as_sent(&peer_query, &response)
         .await
@@ -1044,8 +1080,8 @@ fn alice2() -> (&'static UserId, &'static DeviceId) {
     (user_id!("@alice:localhost"), device_id!("ALICE2"))
 }
 
-/// A classical normal message, as if from `peer`'s identity key, that no
-/// session decrypts: what a homeserver can inject to make a session look
+/// A normal message of the hybrid protocol, as if from `peer`'s identity
+/// key, that no session decrypts: what a homeserver can inject to make a session look
 /// wedged.
 async fn feed_wedging_message(alice: &Initiator, peer: &Peer) {
     let a = vodozemac::olm::Account::new();
@@ -1066,18 +1102,12 @@ async fn feed_wedging_message(alice: &Initiator, peer: &Peer) {
     let OlmMessage::Normal(n) = r.encrypt("y").unwrap() else {
         panic!()
     };
-    let own = alice.machine.identity_keys().curve25519.to_base64();
+    let own = alice.machine.identity_keys().curve25519;
+    let content =
+        pqolm::event::content(&peer.curve25519(), &own, &OlmMessage::Normal(n), None).unwrap();
     sync(
         &alice.machine,
-        json!({
-            "sender": peer.ids.0,
-            "type": "m.room.encrypted",
-            "content": {
-                "algorithm": "m.olm.v1.curve25519-aes-sha2",
-                "sender_key": peer.curve25519().to_base64(),
-                "ciphertext": { own: { "type": 1, "body": vodozemac::base64_encode(n.to_bytes()) } }
-            }
-        }),
+        json!({ "sender": peer.ids.0, "type": "m.room.encrypted", "content": content }),
     )
     .await;
 }
@@ -1199,8 +1229,10 @@ async fn test_a_wedged_hybrid_session_costs_one_pair_of_keys_and_is_replaced() {
 async fn test_a_secret_request_from_our_own_hybrid_device_gets_one_pair_and_its_secret() {
     let own = Peer::of(alice2()).await;
     let (user, device) = alice2();
-    let alice = Initiator::with_devices(vec![own.data()]).await;
-    alice.machine.bootstrap_cross_signing(false).await.unwrap();
+    let alice = Initiator::with_devices(vec![own.data()], &json!({})).await;
+    // Our own device, signed by our own verified identity.
+    let ours = trust::cross_sign(&alice.machine).await;
+    trust::sign_own(&alice.machine, &ours, device).await;
     let theirs = alice
         .machine
         .get_device(user, device, None)

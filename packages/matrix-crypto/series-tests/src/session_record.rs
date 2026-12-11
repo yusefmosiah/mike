@@ -245,23 +245,32 @@ async fn test_a_refused_send_leaves_the_session_unchanged() {
         before
     );
 
-    // A classical session's send moves its ratchet, so the comparison above
-    // can see a change.
+    // A classical session's send is refused too, before its ratchet moves
+    // (SPEC 12: no classical Olm).
     let (_, other) = accounts();
     let mut classical = session(&alice, &other, SessionConfig::version_2());
     let before = serde_json::to_string(&classical.pickle().await).unwrap();
     let other_device = DeviceData::from_account(&other);
-    classical
-        .encrypt(
-            &other_device,
-            "m.dummy",
-            ToDeviceDummyEventContent::new(),
-            None,
-        )
+    let result = classical
+        .encrypt(&other_device, "m.dummy", ToDeviceDummyEventContent::new(), None)
+        .await;
+    assert!(
+        matches!(&result, Err(OlmError::EventError(e)) if e.to_string().contains("unsupported")),
+        "{result:?}"
+    );
+    assert_eq!(serde_json::to_string(&classical.pickle().await).unwrap(), before);
+
+    // A hybrid session's send with its `x.kem` moves its ratchet, so the
+    // comparisons above can see a change.
+    let mut record = record(&bob);
+    record.kem_ciphertext = Some(vec![7; pqolm::KEM_CIPHERTEXT_LEN]);
+    let mut sending = with_record(&alice, session(&alice, &bob, SessionConfig::version_2()), record)
         .await
         .unwrap();
-    assert_ne!(
-        serde_json::to_string(&classical.pickle().await).unwrap(),
-        before
-    );
+    let before = serde_json::to_string(&sending.pickle().await).unwrap();
+    sending
+        .encrypt(&bob_device, "m.dummy", ToDeviceDummyEventContent::new(), None)
+        .await
+        .unwrap();
+    assert_ne!(serde_json::to_string(&sending.pickle().await).unwrap(), before);
 }

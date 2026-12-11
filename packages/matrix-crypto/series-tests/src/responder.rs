@@ -36,43 +36,46 @@ use ruma::{
 };
 use serde_json::{Value, json};
 
-use crate::faulty_store::{Fault, FaultyStore, Then};
+use crate::{
+    faulty_store::{Fault, FaultyStore, Then},
+    trust,
+};
 
 const KEM: &str = pqolm::KEM_KEY_ALGORITHM;
 const CURVE: &str = pqolm::SIGNED_CURVE25519;
 /// (`LR`, `FB`): the reusable ML-KEM prekey, the fallback Curve25519 key.
-const COMBINATIONS: [(bool, bool); 4] =
+pub(crate) const COMBINATIONS: [(bool, bool); 4] =
     [(false, false), (true, false), (false, true), (true, true)];
 
-type Ids = (&'static UserId, &'static DeviceId);
+pub(crate) type Ids = (&'static UserId, &'static DeviceId);
 
-fn alice_ids() -> Ids {
+pub(crate) fn alice_ids() -> Ids {
     (user_id!("@alice:localhost"), device_id!("ALICE"))
 }
 
-fn bob_ids() -> Ids {
+pub(crate) fn bob_ids() -> Ids {
     (user_id!("@bob:example.org"), device_id!("BOB"))
 }
 
-fn carol_ids() -> Ids {
+pub(crate) fn carol_ids() -> Ids {
     (user_id!("@carol:localhost"), device_id!("CAROL"))
 }
 
-fn dave_ids() -> Ids {
+pub(crate) fn dave_ids() -> Ids {
     (user_id!("@dave:localhost"), device_id!("DAVE"))
 }
 
-fn room() -> &'static RoomId {
+pub(crate) fn room() -> &'static RoomId {
     room_id!("!room:localhost")
 }
 
-fn untrusted() -> DecryptionSettings {
+pub(crate) fn untrusted() -> DecryptionSettings {
     DecryptionSettings {
         sender_device_trust_requirement: TrustRequirement::Untrusted,
     }
 }
 
-async fn open(ids: Ids, store: impl IntoCryptoStore) -> OlmMachine {
+pub(crate) async fn open(ids: Ids, store: impl IntoCryptoStore) -> OlmMachine {
     OlmMachineBuilder::new(ids.0, ids.1)
         .with_crypto_store(store)
         .build()
@@ -82,24 +85,55 @@ async fn open(ids: Ids, store: impl IntoCryptoStore) -> OlmMachine {
 
 /// A device after its first key upload, which the homeserver accepted: its
 /// machine and what it uploaded.
-struct Dev {
-    ids: Ids,
-    machine: OlmMachine,
-    upload: Value,
+pub(crate) struct Dev {
+    pub(crate) ids: Ids,
+    pub(crate) machine: OlmMachine,
+    pub(crate) upload: Value,
+    /// The `/keys/query` answer for its user's cross-signing identity and
+    /// this device, signed by it.
+    pub(crate) answer: Value,
 }
 
 impl Dev {
-    async fn new(ids: Ids) -> Dev {
+    pub(crate) async fn new(ids: Ids) -> Dev {
         Self::on(ids, MemoryStore::new()).await
     }
 
-    async fn on(ids: Ids, store: impl IntoCryptoStore) -> Dev {
+    pub(crate) async fn on(ids: Ids, store: impl IntoCryptoStore) -> Dev {
         let machine = open(ids, store).await;
         let upload = first_upload(&machine).await;
+        let answer = trust::cross_sign(&machine).await;
         Dev {
             ids,
             machine,
             upload,
+            answer,
+        }
+    }
+
+    /// Another device of this one's user, on `store`, signed by this one's
+    /// identity; it marks that identity verified, as after verifying it.
+    pub(crate) async fn own(&self, ids: Ids, store: impl IntoCryptoStore) -> Dev {
+        let dev = self.own_unverified(ids, store).await;
+        let identity = dev.machine.get_identity(ids.0, None).await.unwrap().unwrap();
+        identity.own().unwrap().verify().await.unwrap();
+        dev
+    }
+
+    /// The same, before the new device verified its user's identity.
+    pub(crate) async fn own_unverified(&self, ids: Ids, store: impl IntoCryptoStore) -> Dev {
+        assert_eq!(ids.0, self.ids.0);
+        let machine = open(ids, store).await;
+        let upload = first_upload(&machine).await;
+        let new = json!({ "device_keys": { ids.0: { ids.1: upload["device_keys"] } } });
+        trust::learn(&self.machine, &trust::merge(&[&self.answer, &new])).await;
+        let answer = trust::sign_own(&self.machine, &self.answer, ids.1).await;
+        trust::learn(&machine, &answer).await;
+        Dev {
+            ids,
+            machine,
+            upload,
+            answer,
         }
     }
 
@@ -120,12 +154,12 @@ impl Dev {
         (id.clone(), key.clone())
     }
 
-    fn curve25519(&self) -> String {
+    pub(crate) fn curve25519(&self) -> String {
         self.machine.identity_keys().curve25519.to_base64()
     }
 }
 
-async fn first_upload(machine: &OlmMachine) -> Value {
+pub(crate) async fn first_upload(machine: &OlmMachine) -> Value {
     let requests = machine.outgoing_requests().await.unwrap();
     let (id, body) = requests
         .into_iter()
@@ -155,26 +189,21 @@ async fn first_upload(machine: &OlmMachine) -> Value {
 
 /// `machine` learns the devices of `others`, all of one user (a key query
 /// answer lists every device of a user it names), as from a key query.
-async fn learn_all(machine: &OlmMachine, others: &[&Dev]) {
-    let user = others[0].ids.0;
-    let devices: serde_json::Map<String, Value> = others
-        .iter()
-        .map(|d| (d.ids.1.to_string(), d.upload["device_keys"].clone()))
-        .collect();
-    let response: get_keys::v3::Response =
-        ruma_response_from_json(&json!({ "device_keys": { user: devices } }));
+pub(crate) async fn learn_all(machine: &OlmMachine, others: &[&Dev]) {
+    let answers: Vec<&Value> = others.iter().map(|d| &d.answer).collect();
+    let response: get_keys::v3::Response = ruma_response_from_json(&trust::merge(&answers));
     machine
         .mark_request_as_sent(&TransactionId::new(), &response)
         .await
         .unwrap();
 }
 
-async fn learn(machine: &OlmMachine, other: &Dev) {
+pub(crate) async fn learn(machine: &OlmMachine, other: &Dev) {
     learn_all(machine, &[other]).await;
 }
 
 /// `a` and `b` learn each other's devices.
-async fn introduce(a: &Dev, b: &Dev) {
+pub(crate) async fn introduce(a: &Dev, b: &Dev) {
     learn(&a.machine, b).await;
     learn(&b.machine, a).await;
 }
@@ -182,7 +211,7 @@ async fn introduce(a: &Dev, b: &Dev) {
 /// `alice`'s session with `bob`, from `bob`'s uploaded keys of the
 /// combination (`n` picks the one-time keys), claimed by calling
 /// `get_missing_sessions` until it returns nothing.
-async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usize) {
+pub(crate) async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usize) {
     let (user, device) = bob.ids;
     for _ in 0..2 {
         let Some((id, request)) = alice
@@ -221,7 +250,7 @@ async fn claim(alice: &Dev, bob: &Dev, (lr, fb): (bool, bool), n: usize) {
 }
 
 /// The to-device event `from` sends `to`: `event_type` with `content`.
-async fn send(from: &Dev, to: &Dev, event_type: &str, content: Value) -> Value {
+pub(crate) async fn send(from: &Dev, to: &Dev, event_type: &str, content: Value) -> Value {
     let (user, device) = to.ids;
     let device = from
         .machine
@@ -236,13 +265,13 @@ async fn send(from: &Dev, to: &Dev, event_type: &str, content: Value) -> Value {
     event(from, raw.json().get())
 }
 
-fn event(from: &Dev, content: &str) -> Value {
+pub(crate) fn event(from: &Dev, content: &str) -> Value {
     let content: Value = serde_json::from_str(content).unwrap();
     json!({ "sender": from.ids.0, "type": "m.room.encrypted", "content": content })
 }
 
 /// `from` shares its room key for `room()` with `to`: the one event for `to`.
-async fn share(from: &Dev, to: &Dev) -> Value {
+pub(crate) async fn share(from: &Dev, to: &Dev) -> Value {
     let settings = EncryptionSettings::default();
     let requests = from
         .machine
@@ -270,7 +299,7 @@ async fn share(from: &Dev, to: &Dev) -> Value {
 }
 
 /// A room message from `from`, encrypted with its room key.
-async fn room_message(from: &Dev, body: &str) -> Raw<EncryptedEvent> {
+pub(crate) async fn room_message(from: &Dev, body: &str) -> Raw<EncryptedEvent> {
     let content =
         AnyMessageLikeEventContent::RoomMessage(RoomMessageEventContent::text_plain(body));
     let encrypted = from
@@ -288,7 +317,7 @@ async fn room_message(from: &Dev, body: &str) -> Raw<EncryptedEvent> {
     .unwrap()
 }
 
-async fn reads(machine: &OlmMachine, event: &Raw<EncryptedEvent>, body: &str) -> bool {
+pub(crate) async fn reads(machine: &OlmMachine, event: &Raw<EncryptedEvent>, body: &str) -> bool {
     match machine
         .try_decrypt_room_event(event, room(), &untrusted())
         .await
@@ -301,7 +330,7 @@ async fn reads(machine: &OlmMachine, event: &Raw<EncryptedEvent>, body: &str) ->
     }
 }
 
-fn changes(events: &[Value]) -> EncryptionSyncChanges<'static> {
+pub(crate) fn changes(events: &[Value]) -> EncryptionSyncChanges<'static> {
     EncryptionSyncChanges {
         to_device_events: events
             .iter()
@@ -315,7 +344,7 @@ fn changes(events: &[Value]) -> EncryptionSyncChanges<'static> {
 }
 
 /// One sync of `machine` carrying `events`: what each came out as.
-async fn sync(machine: &OlmMachine, events: &[Value]) -> Vec<String> {
+pub(crate) async fn sync(machine: &OlmMachine, events: &[Value]) -> Vec<String> {
     kinds(
         &machine
             .receive_sync_changes(changes(events), &untrusted())
@@ -378,7 +407,7 @@ where
 
 /// Alice and Bob (on `store`) know each other, and Alice holds a session
 /// with Bob of the combination.
-async fn pair(store: impl IntoCryptoStore, combination: (bool, bool), n: usize) -> (Dev, Dev) {
+pub(crate) async fn pair(store: impl IntoCryptoStore, combination: (bool, bool), n: usize) -> (Dev, Dev) {
     let bob = Dev::on(bob_ids(), store).await;
     let alice = Dev::new(alice_ids()).await;
     introduce(&alice, &bob).await;
@@ -669,88 +698,66 @@ async fn test_a_first_message_from_an_unknown_device_waits_for_its_keys() {
     assert!(sync(&bob.machine, &[]).await.is_empty(), "once");
 }
 
-// ---- a room key forwarded to a device without a session ---------------------------
+// ---- no room key requested or forwarded ----------------------------------------------
 
-/// README item 29, beside upstream's `test_key_share_cycle_without_session`
-/// (whose single Curve25519 claim from the gossip machine a hybrid device
-/// never gets): our own second device asks for a room key; the first has
-/// no session with it, claims both keys through `get_missing_sessions`,
-/// and forwards the key in a first message the second accepts.
+/// SPEC 12 lets history reach a new device only from our own devices over
+/// hybrid sessions, and does not require it; a forwarded key carries no
+/// record of the session it came over, so none is accepted (README item
+/// 29's decision). Our own second device, verified and with a hybrid
+/// session from our first, neither asks for a room key nor takes one
+/// forwarded, under either room algorithm's name.
 #[async_test]
-async fn test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session() {
+async fn test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices() {
     let first = Dev::new(alice_ids()).await;
-    let second = Dev::new((alice_ids().0, device_id!("ALICE2"))).await;
+    let second = first.own((alice_ids().0, device_id!("ALICE2")), MemoryStore::new()).await;
     let bob = Dev::new(bob_ids()).await;
     for alice in [&first, &second] {
         learn_all(&alice.machine, &[&first, &second]).await;
         learn(&alice.machine, &bob).await;
     }
     learn_all(&bob.machine, &[&first, &second]).await;
+    learn(&bob.machine, &first).await;
     claim(&bob, &first, (false, false), 0).await;
     assert_eq!(
         sync(&first.machine, &[share(&bob, &first).await]).await,
         ["m.room_key"]
     );
     let message = room_message(&bob, "forwarded").await;
+    assert!(reads(&first.machine, &message, "forwarded").await);
     assert!(!reads(&second.machine, &message, "forwarded").await);
 
-    let (_, request) = second
-        .machine
-        .request_room_key(&message, room())
-        .await
-        .unwrap();
-    let AnyOutgoingRequest::ToDeviceRequest(r) = request.request() else {
-        panic!("a to-device request")
-    };
-    let content = r.messages[alice_ids().0].values().next().unwrap();
-    let content: Value = serde_json::from_str(content.json().get()).unwrap();
-    let asked =
-        json!({ "sender": alice_ids().0, "type": "m.room_key_request", "content": content });
-    second
-        .machine
-        .mark_request_as_sent(request.request_id(), &ToDeviceResponse::new())
-        .await
-        .unwrap();
-    // Keys are shared with, and forwards accepted from, our own verified
-    // devices only.
-    for (machine, other) in [(&first.machine, &second), (&second.machine, &first)] {
-        let device = machine
-            .get_device(other.ids.0, other.ids.1, None)
-            .await
-            .unwrap()
-            .unwrap();
-        device
-            .set_local_trust(matrix_sdk_crypto::LocalTrust::Verified)
-            .await
-            .unwrap();
-    }
-    assert_eq!(sync(&first.machine, &[asked]).await, ["plain"]);
-    // No session yet: the hybrid pair of claims, then the forward.
+    // No request for it.
+    let asked = second.machine.request_room_key(&message, room()).await;
+    assert!(asked.is_err(), "no room key request for a hybrid room event");
+
+    // A forward over a hybrid session from our own verified device: the
+    // event is decrypted, and its key is not taken.
     claim(&first, &second, (false, false), 0).await;
-    assert!(sync(&first.machine, &[]).await.is_empty());
-    let requests = first.machine.outgoing_requests().await.unwrap();
-    let forwards: Vec<Value> = requests
-        .iter()
-        .filter_map(|r| match r.request() {
-            AnyOutgoingRequest::ToDeviceRequest(t)
-                if t.event_type.to_string() == "m.room.encrypted" =>
-            {
-                let c = t.messages.get(second.ids.0)?.values().next()?;
-                Some(event(&first, c.json().get()))
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(forwards.len(), 1);
-    assert!(
-        forwards[0]["content"].get("x.kem").is_some(),
-        "a hybrid first message"
-    );
-    assert_eq!(
-        sync(&second.machine, &forwards).await,
-        ["m.forwarded_room_key"]
-    );
-    assert!(reads(&second.machine, &message, "forwarded").await);
+    let content = message.deserialize_as_unchecked::<Value>().unwrap()["content"].clone();
+    let session_id = content["session_id"].as_str().unwrap();
+    let session = first
+        .machine
+        .store()
+        .get_inbound_group_session(room(), session_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let export = serde_json::to_value(session.export().await).unwrap();
+    for algorithm in ["m.megolm.v1.aes-sha2", pqolm::ROOM_ALGORITHM] {
+        let forward = json!({
+            "algorithm": algorithm,
+            "room_id": room(),
+            "sender_key": export["sender_key"],
+            "session_id": session_id,
+            "session_key": export["session_key"],
+            "sender_claimed_ed25519_key": export["sender_claimed_keys"]["ed25519"],
+            "forwarding_curve25519_key_chain": [],
+        });
+        let event = send(&first, &second, "m.forwarded_room_key", forward).await;
+        assert!(event["content"]["algorithm"] == pqolm::ALGORITHM);
+        assert_eq!(sync(&second.machine, &[event]).await, ["m.forwarded_room_key"]);
+        assert!(!reads(&second.machine, &message, "forwarded").await, "{algorithm}");
+    }
 }
 
 // ---- the store failing at each point of the sync's write --------------------------
@@ -949,16 +956,17 @@ async fn test_the_sqlite_store_refuses_a_write_of_a_replaced_generation() {
 
 // ---- what a first message carries, through every point of the sync ---------------
 
-/// Alice's second device asks her first for a room key and a backup key; the
-/// first has no session with it, claims the pair, and sends the forwarded key
-/// and the secret: both pre-key messages of one new hybrid session. The
-/// second device's machine runs on `store`.
+/// Alice's second device, verified, asks her first for its missing
+/// cross-signing keys; the first has no session with it, claims the pair,
+/// and sends an event of the application's and the self-signing key: both
+/// pre-key messages of one new hybrid session, each kept until handled (a
+/// room key in a first message is handled in the write that accepts it,
+/// and is not kept). The second device's machine runs on `store`.
 struct OwnDevices {
     first: Dev,
     second: Dev,
-    /// The forwarded room key, then the secret.
+    /// The application's event, then the secret.
     events: [Value; 2],
-    message: Raw<EncryptedEvent>,
 }
 
 async fn own_devices<S>(store: Arc<FaultyStore<S>>) -> OwnDevices
@@ -967,36 +975,10 @@ where
     S::Error: Into<matrix_sdk_crypto::store::CryptoStoreError> + std::fmt::Debug,
 {
     let first = Dev::new(alice_ids()).await;
-    let second = Dev::on((alice_ids().0, device_id!("ALICE2")), store).await;
-    let bob = Dev::new(bob_ids()).await;
+    let second = first.own((alice_ids().0, device_id!("ALICE2")), store).await;
     for alice in [&first, &second] {
         learn_all(&alice.machine, &[&first, &second]).await;
-        learn(&alice.machine, &bob).await;
     }
-    learn_all(&bob.machine, &[&first, &second]).await;
-    claim(&bob, &first, (false, false), 0).await;
-    assert_eq!(
-        sync(&first.machine, &[share(&bob, &first).await]).await,
-        ["m.room_key"]
-    );
-    let message = room_message(&bob, "forwarded").await;
-    for (machine, other) in [(&first.machine, &second), (&second.machine, &first)] {
-        let device = machine
-            .get_device(other.ids.0, other.ids.1, None)
-            .await
-            .unwrap()
-            .unwrap();
-        device
-            .set_local_trust(matrix_sdk_crypto::LocalTrust::Verified)
-            .await
-            .unwrap();
-    }
-    // The second device's requests: the room key, and its missing secrets.
-    second
-        .machine
-        .request_room_key(&message, room())
-        .await
-        .unwrap();
     assert!(
         second
             .machine
@@ -1004,27 +986,16 @@ where
             .await
             .unwrap()
     );
-    let mut asked = vec![];
-    let mut backup = None;
-    let requests = second.machine.outgoing_requests().await.unwrap();
-    for request in &requests {
-        let AnyOutgoingRequest::ToDeviceRequest(r) = request.request() else {
-            continue;
-        };
-        let Some(content) = r
-            .messages
-            .get(alice_ids().0)
-            .and_then(|m| m.values().next())
-        else {
-            continue;
-        };
-        let content: Value = serde_json::from_str(content.json().get()).unwrap();
-        if content["name"] == "m.megolm_backup.v1" {
-            backup = Some(content["request_id"].as_str().unwrap().to_owned());
-        }
-        if r.event_type.to_string() == "m.room_key_request" {
-            let event_type = r.event_type.to_string();
-            asked.push(json!({ "sender": alice_ids().0, "type": event_type, "content": content }));
+    let mut asked = None;
+    for request in second.machine.outgoing_requests().await.unwrap() {
+        if let AnyOutgoingRequest::ToDeviceRequest(r) = request.request() {
+            let contents = r.messages.get(alice_ids().0).into_iter().flat_map(|m| m.values());
+            for content in contents {
+                let content: Value = serde_json::from_str(content.json().get()).unwrap();
+                if content["name"] == "m.cross_signing.self_signing" {
+                    asked = Some(content["request_id"].as_str().unwrap().to_owned());
+                }
+            }
         }
         let response = ToDeviceResponse::new();
         second
@@ -1033,26 +1004,13 @@ where
             .await
             .unwrap();
     }
-    let backup = backup.expect("a request for the backup key");
-    assert_eq!(sync(&first.machine, &asked).await, ["plain"]);
+    let asked = asked.expect("a request for the self-signing key");
     claim(&first, &second, (false, false), 0).await;
-    assert!(sync(&first.machine, &[]).await.is_empty());
-    let requests = first.machine.outgoing_requests().await.unwrap();
-    let forward = requests
-        .iter()
-        .find_map(|r| match r.request() {
-            AnyOutgoingRequest::ToDeviceRequest(t)
-                if t.event_type.to_string() == "m.room.encrypted" =>
-            {
-                let c = t.messages.get(second.ids.0)?.values().next()?;
-                Some(event(&first, c.json().get()))
-            }
-            _ => None,
-        })
-        .expect("the forwarded key");
-    let secret = json!({ "request_id": backup, "secret": "the backup key" });
+    let key = send(&first, &second, "org.example.kept", json!({})).await;
+    let keys = first.machine.export_cross_signing_keys().await.unwrap().unwrap();
+    let secret = json!({ "request_id": asked, "secret": keys.self_signing_key.clone().unwrap() });
     let secret = send(&first, &second, "m.secret.send", secret).await;
-    for e in [&forward, &secret] {
+    for e in [&key, &secret] {
         assert!(
             e["content"].get("x.kem").is_some(),
             "pre-key messages of a new session"
@@ -1061,20 +1019,14 @@ where
     OwnDevices {
         first,
         second,
-        events: [forward, secret],
-        message,
+        events: [key, secret],
     }
 }
 
-/// Whether the second device has both: it reads Bob's message, and holds the
-/// backup key in its secret inbox.
-async fn has_both(machine: &OlmMachine, message: &Raw<EncryptedEvent>) -> bool {
-    let inbox = machine
-        .store()
-        .get_secrets_from_inbox(&ruma::events::secret::request::SecretName::RecoveryKey)
-        .await
-        .unwrap();
-    reads(machine, message, "forwarded").await && inbox.len() == 1
+/// Whether the second device took the secret: it holds the self-signing
+/// key.
+async fn has_secret(machine: &OlmMachine) -> bool {
+    machine.cross_signing_status().await.has_self_signing
 }
 
 /// Drives `sync` until the store stops the process, then drops it.
@@ -1085,7 +1037,7 @@ async fn until_crash<S>(store: &FaultyStore<S>, sync: impl Future) {
     }
 }
 
-const BOTH: [&str; 2] = ["m.forwarded_room_key", "m.secret.send"];
+const BOTH: [&str; 2] = ["org.example.kept", "m.secret.send"];
 
 async fn carried<S>(new: impl AsyncFn() -> S)
 where
@@ -1095,22 +1047,22 @@ where
     let restart =
         |store: &Arc<FaultyStore<S>>| open((alice_ids().0, device_id!("ALICE2")), store.clone());
 
-    // As it should go: the forward is handled once its session is stored,
+    // As it should go: the event is handled once its session is stored,
     // the secret on that session in the pass after.
     let store = Arc::new(FaultyStore::new(new().await));
     let own = own_devices(store.clone()).await;
     assert_eq!(sync(&own.second.machine, &own.events).await, BOTH);
-    assert!(has_both(&own.second.machine, &own.message).await);
+    assert!(has_secret(&own.second.machine).await);
     let _ = own.first;
 
     // Another writer stores the account between the write that accepted the
-    // session (and kept both) and the one that forgets the handled forward:
+    // session (and kept both) and the one that forgets the handled event:
     // that one is refused, and reloads; nothing is lost.
     let store = Arc::new(FaultyStore::new(new().await));
     let own = own_devices(store.clone()).await;
     store.then(Then::Interlope, 0);
     assert_eq!(sync(&own.second.machine, &own.events).await, BOTH);
-    assert!(has_both(&own.second.machine, &own.message).await);
+    assert!(has_secret(&own.second.machine).await);
     assert!(sync(&own.second.machine, &[]).await.is_empty(), "once");
 
     // The process stops right after that write: the next start handles both.
@@ -1125,10 +1077,10 @@ where
     .await;
     let second = restart(&store).await;
     assert_eq!(sync(&second, &[]).await, BOTH);
-    assert!(has_both(&second, &own.message).await);
+    assert!(has_secret(&second).await);
     assert!(sync(&second, &[]).await.is_empty(), "once");
 
-    // It stops after the forward was handled and saved (with its mark),
+    // It stops after the event was handled and saved (with its mark),
     // before it was forgotten: the next start releases it again, without
     // handling it again; nothing is lost.
     let store = Arc::new(FaultyStore::new(new().await));
@@ -1142,7 +1094,7 @@ where
     .await;
     let second = restart(&store).await;
     assert_eq!(sync(&second, &[]).await, BOTH);
-    assert!(has_both(&second, &own.message).await);
+    assert!(has_secret(&second).await);
     assert!(sync(&second, &[]).await.is_empty(), "then forgotten");
 
     // It stops before the write that accepts the session lands: nothing of
@@ -1159,16 +1111,16 @@ where
     .await;
     let second = restart(&store).await;
     assert_eq!(sync(&second, &own.events).await, BOTH);
-    assert!(has_both(&second, &own.message).await);
+    assert!(has_secret(&second).await);
 }
 
 #[async_test]
-async fn test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer() {
+async fn test_an_event_and_a_secret_in_first_messages_survive_every_crash_and_writer() {
     Box::pin(carried(async || MemoryStore::new())).await;
 }
 
 #[async_test]
-async fn test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer_on_sqlite()
+async fn test_an_event_and_a_secret_in_first_messages_survive_every_crash_and_writer_on_sqlite()
  {
     let dirs: std::sync::Mutex<Vec<tempfile::TempDir>> = Default::default();
     let new = async || {
@@ -1196,11 +1148,11 @@ async fn test_a_kept_message_is_released_once_by_a_process_while_its_forget_is_r
     // (the next one tries the forget again).
     store.refuse_forgets(usize::MAX);
     assert_eq!(sync(second, &own.events).await, BOTH);
-    assert_eq!(kept(&*store).await, 1, "the forward's content");
+    assert_eq!(kept(&*store).await, 1, "the event's content");
     for _ in 0..3 {
         assert!(sync(second, &[]).await.is_empty());
     }
-    assert!(has_both(second, &own.message).await);
+    assert!(has_secret(second).await);
     // Once a forget lands, the store keeps nothing.
     store.refuse_forgets(0);
     assert!(sync(second, &[]).await.is_empty());
@@ -1382,7 +1334,7 @@ async fn test_a_held_first_message_asks_once_and_waits_for_its_device() {
 async fn test_held_first_messages_of_one_user_ask_for_their_devices_once() {
     let bob = Dev::new(bob_ids()).await;
     let one = Dev::new(alice_ids()).await;
-    let two = Dev::new((alice_ids().0, device_id!("ALICE2"))).await;
+    let two = one.own((alice_ids().0, device_id!("ALICE2")), MemoryStore::new()).await;
     let mut keys = vec![];
     for (n, x) in [&one, &two].into_iter().enumerate() {
         learn(&x.machine, &bob).await;

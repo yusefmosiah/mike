@@ -1,0 +1,155 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: refuse classical Olm in and out
+
+With x-hybrid-olm, nothing classical is decrypted, created, claimed or
+sent, whatever a device advertises:
+
+- inbound: to-device content under any algorithm but the hybrid one is
+  an unsupported algorithm before any session is looked up or made, so
+  it never creates a session, wedges one or causes a claim;
+- outbound: a device counts as able to receive Olm only if its signed
+  keys list the hybrid algorithm (`DeviceData::supports_olm`); a session
+  without a hybrid record is never chosen, and no session is chosen for
+  a device that no longer lists the algorithm; no claim of any kind is
+  built for any other device, by the session manager or the gossip
+  machine; `create_outbound_session` refuses such a device (6.2), and
+  `Session::encrypt` refuses a session without a record.
+
+Classical sessions already in a store stay there, unused. Curve25519
+one-time keys are still uploaded: the hybrid set-up claims one of them
+with every ML-KEM prekey.
+---
+ .../src/identities/device.rs                  | 10 ++++----
+ crates/matrix-sdk-crypto/src/olm/account.rs   | 12 ++++++++++
+ crates/matrix-sdk-crypto/src/olm/session.rs   |  5 ++++
+ .../src/session_manager/hybrid.rs             | 23 +++++++++----------
+ 4 files changed, 32 insertions(+), 18 deletions(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/identities/device.rs b/crates/matrix-sdk-crypto/src/identities/device.rs
+index f3663fa..da0417d 100644
+--- a/crates/matrix-sdk-crypto/src/identities/device.rs
++++ b/crates/matrix-sdk-crypto/src/identities/device.rs
+@@ -764,19 +764,17 @@ impl DeviceData {
+ 
+     /// Does this device support any of our known Olm encryption algorithms.
+     pub fn supports_olm(&self) -> bool {
+-        // A device that lists the hybrid algorithm gets only hybrid sessions.
++        // Only a device that lists the hybrid algorithm: no classical Olm.
+         #[cfg(feature = "x-hybrid-olm")]
+-        if crate::session_manager::hybrid::advertises(self) {
+-            return true;
+-        }
++        return crate::session_manager::hybrid::advertises(self);
+ 
+-        #[cfg(feature = "experimental-algorithms")]
++        #[cfg(all(feature = "experimental-algorithms", not(feature = "x-hybrid-olm")))]
+         {
+             self.algorithms().contains(&EventEncryptionAlgorithm::OlmV1Curve25519AesSha2)
+                 || self.algorithms().contains(&EventEncryptionAlgorithm::OlmV2Curve25519AesSha2)
+         }
+ 
+-        #[cfg(not(feature = "experimental-algorithms"))]
++        #[cfg(not(any(feature = "experimental-algorithms", feature = "x-hybrid-olm")))]
+         {
+             self.algorithms().contains(&EventEncryptionAlgorithm::OlmV1Curve25519AesSha2)
+         }
+diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
+index 0613b32..356d807 100644
+--- a/crates/matrix-sdk-crypto/src/olm/account.rs
++++ b/crates/matrix-sdk-crypto/src/olm/account.rs
+@@ -1147,6 +1147,13 @@ impl Account {
+         key_map: &OneTimeKeys,
+         our_device_keys: DeviceKeys,
+     ) -> Result<Session, SessionCreationError> {
++        // No classical session, whatever the device lists (6.2: no fallback).
++        #[cfg(feature = "x-hybrid-olm")]
++        if !crate::session_manager::hybrid::advertises(device) {
++            let (user, id, e) =
++                (device.user_id(), device.device_id(), pqolm::Error::AlgorithmNotOffered);
++            return Err(SessionCreationError::Hybrid(user.into(), id.into(), e));
++        }
+         // A device that lists the hybrid algorithm gets a hybrid session only.
+         #[cfg(feature = "x-hybrid-olm")]
+         if crate::session_manager::hybrid::advertises(device) {
+@@ -1398,6 +1405,11 @@ impl Account {
+         decryption_settings: &DecryptionSettings,
+     ) -> OlmResult<OlmDecryptionInfo> {
+         trace!("Decrypting a to-device event");
++        // Classical Olm is refused before any session is looked up or made.
++        #[cfg(feature = "x-hybrid-olm")]
++        if !matches!(event.content, ToDeviceEncryptedEventContent::XOlmMlkem768V3(_)) {
++            return Err(EventError::UnsupportedAlgorithm.into());
++        }
+ 
+         match &event.content {
+             ToDeviceEncryptedEventContent::OlmV1Curve25519AesSha2(c) => {
+diff --git a/crates/matrix-sdk-crypto/src/olm/session.rs b/crates/matrix-sdk-crypto/src/olm/session.rs
+index b054ef6..109a009 100644
+--- a/crates/matrix-sdk-crypto/src/olm/session.rs
++++ b/crates/matrix-sdk-crypto/src/olm/session.rs
+@@ -288,6 +288,11 @@ impl Session {
+             self.last_use_time = SecondsSinceUnixEpoch::now();
+             return Ok(Raw::new(&ToDeviceEncryptedEventContent::XOlmMlkem768V3(content.into()))?);
+         }
++        // Never on a classical session.
++        #[cfg(feature = "x-hybrid-olm")]
++        if self.hybrid_record.is_none() {
++            return Err(EventError::UnsupportedAlgorithm.into());
++        }
+ 
+         let ciphertext = self.encrypt_helper(&plaintext).await?;
+ 
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+index 274da00..bba4384 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+@@ -19,14 +19,14 @@ pub(crate) fn advertises(device: &DeviceData) -> bool {
+ }
+ 
+ /// The most recent of `sessions` that may carry messages to `device`: a
+-/// hybrid one that can still send, and a classical one only if not advertised.
++/// hybrid one that can still send; never a classical one.
+ pub(crate) async fn most_recent(device: &DeviceData, sessions: &[Session]) -> Option<Session> {
+     for session in sessions.iter().rev() {
+         let usable = match &session.hybrid_record {
+             Some(record) => record.can_send(&*session.inner.lock().await),
+-            None => !advertises(device),
++            None => false,
+         };
+-        if usable {
++        if usable && advertises(device) {
+             return Some(session.clone());
+         }
+     }
+@@ -38,21 +38,20 @@ pub(crate) async fn missing(device: &DeviceData, sessions: &[Session]) -> bool {
+     most_recent(device, sessions).await.is_none()
+ }
+ 
+-/// Takes out of `claims` every stored device that lists the hybrid algorithm
+-/// (claimed by paired claims only). Returns the rest and those taken.
++/// Takes every device out of `claims`: those the store holds as listing the
++/// hybrid algorithm are returned (claimed by paired claims only), the rest
++/// get no claim at all (no classical Olm).
+ pub(crate) async fn take(
+     store: &Store,
+-    mut claims: ClaimMap,
++    claims: ClaimMap,
+ ) -> StoreResult<(ClaimMap, Vec<hybrid_olm_glue::claims::Device>)> {
+     let mut taken = Vec::new();
+-    for (user_id, devices) in &mut claims {
+-        for device_id in devices.keys().cloned().collect::<Vec<_>>() {
+-            if store.get_device_data(user_id, &device_id).await?.is_some_and(|d| advertises(&d)) {
+-                devices.remove(&device_id);
++    for (user_id, devices) in claims {
++        for device_id in devices.into_keys() {
++            if store.get_device_data(&user_id, &device_id).await?.is_some_and(|d| advertises(&d)) {
+                 taken.push((user_id.clone(), device_id));
+             }
+         }
+     }
+-    claims.retain(|_, devices| !devices.is_empty());
+-    Ok((claims, taken))
++    Ok((ClaimMap::new(), taken))
+ }

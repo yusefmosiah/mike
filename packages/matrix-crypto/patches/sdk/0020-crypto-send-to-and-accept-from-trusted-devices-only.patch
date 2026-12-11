@@ -1,0 +1,220 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: send to and accept from trusted devices only
+
+With x-hybrid-olm, a device is sent to and accepted from only if the
+store holds it as section 1 of the session set-up's specification asks:
+signed by its owner's cross-signing identity, and that identity verified,
+or (another user's) pinned at first sight with no change the user has not
+acknowledged (upstream's pinning; `pin_current_master_key` and
+`withdraw_verification` acknowledge). A device of our own needs our own
+identity verified.
+
+- initiator: no claim and no session for a device that fails it, and no
+  session is chosen for one, so nothing is sent to it on any path;
+- responder: a message from a stored device that fails it is refused
+  (undecryptable, nothing sent back, nothing spent, no session), taken at
+  the time of decryption; an unknown device's first message is still held
+  until its devices are known, and then checked;
+- room keys: the share strategy is always identity-based, whatever the
+  application asks for, and an unacknowledged identity change of a member
+  fails the share (`VerifiedUserChangedIdentity`) until acknowledged.
+---
+ .../src/identities/device.rs                  |  5 ++
+ crates/matrix-sdk-crypto/src/olm/account.rs   |  7 +++
+ .../group_sessions/share_strategy.rs          | 13 ++++
+ .../src/session_manager/hybrid.rs             | 63 ++++++++++++++++++-
+ .../src/session_manager/sessions.rs           | 14 +++++
+ .../src/store/crypto_store_wrapper.rs         |  2 +-
+ 6 files changed, 100 insertions(+), 4 deletions(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/identities/device.rs b/crates/matrix-sdk-crypto/src/identities/device.rs
+index da0417d..ce1b11a 100644
+--- a/crates/matrix-sdk-crypto/src/identities/device.rs
++++ b/crates/matrix-sdk-crypto/src/identities/device.rs
+@@ -786,6 +786,11 @@ impl DeviceData {
+         &self,
+         store: &CryptoStoreWrapper,
+     ) -> OlmResult<Option<Session>> {
++        // Section 1: no session is used with a device that is not trusted.
++        #[cfg(feature = "x-hybrid-olm")]
++        if !crate::session_manager::hybrid::trusted_in(self, store).await? {
++            return Ok(None);
++        }
+         if let Some(sender_key) = self.curve25519_key() {
+             if let Some(sessions) = store.get_sessions(&sender_key.to_base64()).await? {
+                 let mut sessions = sessions.lock().await;
+diff --git a/crates/matrix-sdk-crypto/src/olm/account.rs b/crates/matrix-sdk-crypto/src/olm/account.rs
+index 356d807..b5c0c61 100644
+--- a/crates/matrix-sdk-crypto/src/olm/account.rs
++++ b/crates/matrix-sdk-crypto/src/olm/account.rs
+@@ -2063,6 +2063,13 @@ impl Account {
+             return Err(EventError::MissingCiphertext.into());
+         }
+         let (sender_key, message) = (content.sender_key, &content.message);
++        // Section 1: nothing is accepted from a device that is not trusted; an
++        // unknown one's first message is held until its devices are known.
++        let device = store.get_device_from_curve_key(sender, sender_key).await?;
++        let first = matches!(message, OlmMessage::PreKey(_));
++        if !device.map_or(first, |d| crate::session_manager::hybrid::trusted_device(&d)) {
++            return Err(OlmError::UnverifiedSenderDevice);
++        }
+         let message_hash = OlmMessageHash::new(sender_key, message);
+         let (mut existing, mut wedged) = (None, false);
+         if let Some(sessions) = store.get_sessions(&sender_key.to_base64()).await? {
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs b/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs
+index 84ab071..8e6ff3d 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/group_sessions/share_strategy.rs
+@@ -234,6 +234,10 @@ pub(crate) async fn collect_recipients_for_share_strategy(
+     outbound: Option<&OutboundGroupSession>,
+ ) -> OlmResult<CollectRecipientsResult> {
+     let users: BTreeSet<&UserId> = users.collect();
++    // Room keys go only to devices their owner's identity signed (section 1).
++    let identity_based = &CollectStrategy::IdentityBasedStrategy;
++    let share_strategy =
++        if cfg!(feature = "x-hybrid-olm") { identity_based } else { share_strategy };
+     trace!(?users, ?share_strategy, "Calculating group session recipients");
+ 
+     let mut result = CollectRecipientsResult::default();
+@@ -356,6 +360,15 @@ pub(crate) async fn collect_recipients_for_share_strategy(
+                 let user_devices = store.get_device_data_for_user_filtered(user_id).await?;
+ 
+                 let device_owner_identity = store.get_user_identity(user_id).await?;
++                // A changed identity blocks the share until acknowledged.
++                #[cfg(feature = "x-hybrid-olm")]
++                if crate::session_manager::hybrid::pin_violation(
++                    own_identity.as_ref(),
++                    device_owner_identity.as_ref(),
++                ) {
++                    verified_users_with_new_identities.push(user_id.to_owned());
++                    continue;
++                }
+ 
+                 if has_identity_verification_violation(
+                     own_identity.as_ref(),
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+index bba4384..9c29d30 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+@@ -2,14 +2,71 @@
+ 
+ use std::collections::BTreeMap;
+ 
+-use ruma::{OneTimeKeyAlgorithm, OwnedDeviceId, OwnedUserId};
++use ruma::{DeviceId, OneTimeKeyAlgorithm, OwnedDeviceId, OwnedUserId, UserId};
+ 
+ use crate::{
+-    DeviceData,
++    Device, DeviceData, OwnUserIdentityData, UserIdentityData,
+     olm::Session,
+-    store::{Result as StoreResult, Store},
++    store::{CryptoStoreWrapper, Result as StoreResult, Store},
+ };
+ 
++/// Section 1 of the session set-up's specification: a device is sent to and
++/// accepted from only if its owner's identity signed it, and that identity is
++/// verified, or (another user's) pinned with no unacknowledged change.
++pub(crate) fn trusted(
++    device: &DeviceData,
++    own: Option<&OwnUserIdentityData>,
++    owner: Option<&UserIdentityData>,
++) -> bool {
++    owner.is_some_and(|owner| {
++        device.is_cross_signed_by_owner(owner)
++            && match owner {
++                UserIdentityData::Own(identity) => identity.is_verified(),
++                UserIdentityData::Other(_) => !pin_violation(own, Some(owner)),
++            }
++    })
++}
++
++/// [`trusted`] for a device with its identities.
++pub(crate) fn trusted_device(device: &Device) -> bool {
++    trusted(&device.inner, device.own_identity.as_ref(), device.device_owner_identity.as_ref())
++}
++
++/// [`trusted`] for the device `store` holds under these ids.
++pub(crate) async fn trusted_at(
++    store: &Store,
++    user: &UserId,
++    device: &DeviceId,
++) -> StoreResult<bool> {
++    Ok(store.get_device(user, device).await?.is_some_and(|d| trusted_device(&d)))
++}
++
++/// [`trusted`], with the identities from `store`.
++pub(crate) async fn trusted_in(
++    device: &DeviceData,
++    store: &CryptoStoreWrapper,
++) -> StoreResult<bool> {
++    let own = store.get_user_identity(&store.user_id).await?.and_then(|i| i.into_own());
++    let owner = store.get_user_identity(device.user_id()).await?;
++    Ok(trusted(device, own.as_ref(), owner.as_ref()))
++}
++
++/// Another user's identity changed since it was pinned or verified, and the
++/// user has not acknowledged it (or verified the new one).
++pub(crate) fn pin_violation(
++    own: Option<&OwnUserIdentityData>,
++    owner: Option<&UserIdentityData>,
++) -> bool {
++    owner.and_then(UserIdentityData::other).is_some_and(|identity| {
++        let verified = identity.is_verified(
++            own,
++            #[cfg(feature = "experimental-x509-identity-verification")]
++            None,
++        );
++        !verified && (identity.has_pin_violation() || identity.was_previously_verified())
++    })
++}
++
+ /// Devices to claim keys for, with the one algorithm a claim names for each.
+ pub(crate) type ClaimMap = BTreeMap<OwnedUserId, BTreeMap<OwnedDeviceId, OneTimeKeyAlgorithm>>;
+ 
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
+index 0e1d86e..81ac51e 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/sessions.rs
+@@ -360,6 +360,14 @@ impl SessionManager {
+         devices.retain(|(u, d)| {
+             !self.failures.contains(u.server_name()) && !self.is_user_timed_out(u, d)
+         });
++        // Section 1: no claim for a device that is not trusted.
++        let mut trusted = Vec::new();
++        for (u, d) in devices {
++            if super::hybrid::trusted_at(&self.store, &u, &d).await? {
++                trusted.push((u, d));
++            }
++        }
++        let devices = trusted;
+         for (user_id, device_id) in &devices {
+             let algorithm = OneTimeKeyAlgorithm::SignedCurve25519;
+             claims.entry(user_id.clone()).or_default().insert(device_id.clone(), algorithm);
+@@ -604,6 +612,12 @@ impl SessionManager {
+                     }
+                 };
+ 
++                // Section 1: no session with a device that is not trusted.
++                #[cfg(feature = "x-hybrid-olm")]
++                if !super::hybrid::trusted_at(&self.store, user_id, device_id).await? {
++                    warn!(?user_id, ?device_id, "Refused an Olm session with an untrusted device");
++                    continue;
++                }
+                 let account = store_transaction.account().await?;
+                 let device_keys = self.store.get_own_device().await?.as_device_keys().clone();
+                 let session = match account.create_outbound_session(&device, key_map, device_keys) {
+diff --git a/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs b/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs
+index 11e0062..cc0e3bc 100644
+--- a/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs
++++ b/crates/matrix-sdk-crypto/src/store/crypto_store_wrapper.rs
+@@ -28,7 +28,7 @@ use crate::{
+ /// [`crate::verification::VerificationStore`].
+ #[derive(Debug)]
+ pub(crate) struct CryptoStoreWrapper {
+-    user_id: OwnedUserId,
++    pub(crate) user_id: OwnedUserId,
+     device_id: OwnedDeviceId,
+ 
+     store: Arc<DynCryptoStore>,

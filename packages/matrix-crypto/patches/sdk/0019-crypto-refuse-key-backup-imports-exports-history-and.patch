@@ -1,0 +1,191 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: refuse key backup, imports, exports, history and
+ forwarded keys
+
+With x-hybrid-olm, no room key and no secret moves outside a hybrid Olm
+session:
+
+- key backup: `enable_backup_v1` activates nothing (as for a key without
+  a version), so nothing is backed up; `save_decryption_key` stores no
+  decryption key; a gossiped one is dropped instead of going to the
+  secret inbox, none is asked for, and none is ever exported as a secret;
+- imports (`import_room_keys`, so file exports and backups) import
+  nothing and report the keys as not imported; exports
+  (`export_room_keys`, `export_room_keys_stream`) export nothing;
+- history (MSC4268): a built bundle carries no key, only "history not
+  shared" notices; a received bundle is not imported;
+- forwarded room keys are refused: a forwarded key cannot show that its
+  key travelled only on hybrid Olm sessions;
+- secrets bundles (`export_secrets_bundle`, `import_secrets_bundle`) are
+  refused with a store error.
+
+Each refusal is the outcome upstream gives when the facility has nothing
+to work with, or a typed error.
+---
+ crates/matrix-sdk-crypto/src/backups/mod.rs   |  8 ++++-
+ .../src/gossiping/machine.rs                  |  8 +++++
+ crates/matrix-sdk-crypto/src/machine/mod.rs   |  5 ++-
+ crates/matrix-sdk-crypto/src/store/mod.rs     | 31 ++++++++++++++++++-
+ 4 files changed, 49 insertions(+), 3 deletions(-)
+
+diff --git a/crates/matrix-sdk-crypto/src/backups/mod.rs b/crates/matrix-sdk-crypto/src/backups/mod.rs
+index d3b602e..9232fc0 100644
+--- a/crates/matrix-sdk-crypto/src/backups/mod.rs
++++ b/crates/matrix-sdk-crypto/src/backups/mod.rs
+@@ -382,7 +382,10 @@ impl BackupMachine {
+     /// [`m.megolm_backup.v1.curve25519-aes-sha2`]:
+     /// https://spec.matrix.org/unstable/client-server-api/#backup-algorithm-mmegolm_backupv1curve25519-aes-sha2
+     pub async fn enable_backup_v1(&self, key: MegolmV1BackupKey) -> Result<(), CryptoStoreError> {
+-        if key.backup_version().is_some() {
++        // No server-side key backup with the hybrid set-up.
++        if cfg!(feature = "x-hybrid-olm") {
++            warn!("Refused to activate a key backup: none with the hybrid Olm set-up");
++        } else if key.backup_version().is_some() {
+             *self.backup_key.write().await = Some(key.clone());
+             info!(backup_key = ?key, "Activated a backup");
+         } else {
+@@ -431,6 +434,9 @@ impl BackupMachine {
+         backup_decryption_key: Option<BackupDecryptionKey>,
+         version: Option<String>,
+     ) -> Result<(), CryptoStoreError> {
++        // Nothing to gossip with the hybrid set-up: the key is not stored.
++        #[cfg(feature = "x-hybrid-olm")]
++        let backup_decryption_key = backup_decryption_key.filter(|_| false);
+         let changes =
+             Changes { backup_decryption_key, backup_version: version, ..Default::default() };
+         self.store.save_changes(changes).await
+diff --git a/crates/matrix-sdk-crypto/src/gossiping/machine.rs b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
+index 940e0da..a219cf1 100644
+--- a/crates/matrix-sdk-crypto/src/gossiping/machine.rs
++++ b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
+@@ -1010,6 +1010,8 @@ impl GossipMachine {
+                     );
+                 }
+             }
++        } else if cfg!(feature = "x-hybrid-olm") {
++            warn!("Refused a backup decryption key: no key backup with the hybrid Olm set-up");
+         } else {
+             // We would need to fire out a request to figure out if this backup
+             // decryption key is the one that is used for the current backup and
+@@ -1190,6 +1192,12 @@ impl GossipMachine {
+         sender_key: Curve25519PublicKey,
+         event: &DecryptedForwardedRoomKeyEvent,
+     ) -> Result<Option<InboundGroupSession>, CryptoStoreError> {
++        // Refused with the hybrid set-up: it cannot show where its key
++        // travelled.
++        if cfg!(feature = "x-hybrid-olm") {
++            warn!(sender = event.sender.as_str(), "Refused a forwarded room key");
++            return Ok(None);
++        }
+         match event.content {
+             ForwardedRoomKeyContent::MegolmV1AesSha2(_) => {
+                 self.receive_supported_keys(sender_key, event).await
+diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
+index 9af270a..32bd957 100644
+--- a/crates/matrix-sdk-crypto/src/machine/mod.rs
++++ b/crates/matrix-sdk-crypto/src/machine/mod.rs
+@@ -2309,7 +2309,10 @@ impl OlmMachine {
+         let identity = self.inner.user_identity.lock().await;
+         let mut secrets = identity.get_missing_secrets().await;
+ 
+-        if self.store().load_backup_keys().await?.decryption_key.is_none() {
++        // No backup decryption key is asked for with the hybrid set-up.
++        if !cfg!(feature = "x-hybrid-olm")
++            && self.store().load_backup_keys().await?.decryption_key.is_none()
++        {
+             secrets.push(SecretName::RecoveryKey);
+         }
+ 
+diff --git a/crates/matrix-sdk-crypto/src/store/mod.rs b/crates/matrix-sdk-crypto/src/store/mod.rs
+index 6d2df70..92da1b2 100644
+--- a/crates/matrix-sdk-crypto/src/store/mod.rs
++++ b/crates/matrix-sdk-crypto/src/store/mod.rs
+@@ -1037,6 +1037,8 @@ impl Store {
+             | SecretName::CrossSigningSelfSigningKey => {
+                 self.inner.identity.lock().await.export_secret(secret_name).await
+             }
++            // Never gossiped with the hybrid set-up (none is kept).
++            SecretName::RecoveryKey if cfg!(feature = "x-hybrid-olm") => None,
+             SecretName::RecoveryKey => {
+                 if let Some(key) = self.load_backup_keys().await?.decryption_key {
+                     let exported = key.to_base64();
+@@ -1136,6 +1138,11 @@ impl Store {
+     /// **Warning**: Only export this and share it with a trusted recipient,
+     /// i.e. if an existing device is sharing this with a new device.
+     pub async fn export_secrets_bundle(&self) -> Result<SecretsBundle, SecretsBundleExportError> {
++        // Secrets travel only over hybrid Olm sessions: no bundle.
++        if cfg!(feature = "x-hybrid-olm") {
++            let refused = std::io::Error::other("no secrets bundle with the hybrid Olm set-up");
++            return Err(CryptoStoreError::backend(refused).into());
++        }
+         let Some(cross_signing) = self.export_cross_signing_keys().await? else {
+             return Err(SecretsBundleExportError::MissingCrossSigningKeys);
+         };
+@@ -1188,6 +1195,11 @@ impl Store {
+         &self,
+         bundle: &SecretsBundle,
+     ) -> Result<(), SecretImportError> {
++        // Secrets travel only over hybrid Olm sessions: no bundle.
++        if cfg!(feature = "x-hybrid-olm") {
++            let refused = std::io::Error::other("no secrets bundle with the hybrid Olm set-up");
++            return Err(CryptoStoreError::backend(refused).into());
++        }
+         let mut changes = Changes::default();
+ 
+         if let Some(backup_bundle) = &bundle.backup {
+@@ -1666,6 +1678,12 @@ impl Store {
+ 
+         let total_count = sessions.len();
+         let mut keys = BTreeMap::new();
++        // Room keys enter only over hybrid Olm sessions: nothing is imported.
++        #[cfg(feature = "x-hybrid-olm")]
++        let sessions = {
++            warn!(total_count, "Refused importing room keys");
++            Vec::new()
++        };
+ 
+         for (i, session) in sessions.into_iter().enumerate() {
+             // Only import the session if we didn't have this session or if it's
+@@ -1733,6 +1751,9 @@ impl Store {
+ 
+         let mut sessions = self.get_inbound_group_sessions().await?;
+         sessions.retain(predicate);
++        // An export would carry room keys outside hybrid Olm sessions.
++        #[cfg(feature = "x-hybrid-olm")]
++        sessions.clear();
+ 
+         for session in sessions {
+             let export = session.export().await;
+@@ -1783,6 +1804,7 @@ impl Store {
+         // TODO: if/when there is a get_inbound_group_sessions_stream, use that
+         // here.
+         let sessions = self.get_inbound_group_sessions().await?;
++        let sessions = if cfg!(feature = "x-hybrid-olm") { Vec::new() } else { sessions };
+         Ok(futures_util::stream::iter(sessions.into_iter().filter(predicate))
+             .then(|session| async move { session.export().await }))
+     }
+@@ -1799,7 +1821,8 @@ impl Store {
+ 
+         let mut bundle = RoomKeyBundle::default();
+         for session in sessions {
+-            if session.shared_history() {
++            // No history with the hybrid set-up: every session is withheld.
++            if session.shared_history() && !cfg!(feature = "x-hybrid-olm") {
+                 bundle.room_keys.push(session.export().await.into());
+             } else {
+                 bundle.withheld.push(RoomKeyWithheldContent::new(
+@@ -1841,6 +1864,12 @@ impl Store {
+         bundle: RoomKeyBundle,
+         progress_listener: impl Fn(usize, usize),
+     ) -> Result<(), CryptoStoreError> {
++        // No history with the hybrid set-up: a bundle's keys are not imported.
++        #[cfg(feature = "x-hybrid-olm")]
++        if !bundle.room_keys.is_empty() || !bundle.withheld.is_empty() {
++            warn!("Refused a room key bundle: no history with the hybrid Olm set-up");
++            return Ok(());
++        }
+         let sender_data = if bundle_info.sender_data.should_recalculate() {
+             let device = self
+                 .get_device_from_curve_key(&bundle_info.sender_user, bundle_info.sender_key)

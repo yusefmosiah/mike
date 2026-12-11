@@ -94,6 +94,9 @@ struct Dev {
     ids: Ids,
     machine: OlmMachine,
     upload: Value,
+    /// The `/keys/query` answer for its user's cross-signing identity and
+    /// this device, signed by it.
+    answer: Value,
 }
 
 impl Dev {
@@ -104,10 +107,12 @@ impl Dev {
     async fn on(ids: Ids, store: impl IntoCryptoStore) -> Dev {
         let machine = open(ids, store).await;
         let upload = first_upload(&machine).await;
+        let answer = cross_sign(&machine).await;
         Dev {
             ids,
             machine,
             upload,
+            answer,
         }
     }
 
@@ -161,17 +166,43 @@ async fn first_upload(machine: &OlmMachine) -> Value {
     body
 }
 
-async fn learn(machine: &OlmMachine, other: &Dev) {
-    let devices: serde_json::Map<String, Value> =
-        [(other.ids.1.to_string(), other.upload["device_keys"].clone())]
-            .into_iter()
-            .collect();
-    let response: get_keys::v3::Response =
-        ruma_response_from_json(&json!({ "device_keys": { other.ids.0: devices } }));
+/// `machine` learns `answer` as the answer to a `/keys/query` of its own.
+async fn learn_answer(machine: &OlmMachine, answer: &Value) {
+    let response: get_keys::v3::Response = ruma_response_from_json(answer);
     machine
         .mark_request_as_sent(&TransactionId::new(), &response)
         .await
         .unwrap();
+}
+
+/// `machine` learns `other`'s device and its owner's identity, which signs
+/// it: with the feature on, nothing is sent to or taken from a device its
+/// owner's identity does not sign (`packages/pqolm/SPEC.md`, section 1).
+async fn learn(machine: &OlmMachine, other: &Dev) {
+    learn_answer(machine, &other.answer).await;
+}
+
+/// Makes a cross-signing identity for `machine`'s user, shows it to the
+/// machine (its own identity is then verified), and returns the
+/// `/keys/query` answer showing it and the machine's device, signed by it.
+async fn cross_sign(machine: &OlmMachine) -> Value {
+    let requests = machine.bootstrap_cross_signing(true).await.unwrap();
+    let keys = requests.upload_signing_keys_req;
+    let (user, device) = (machine.user_id(), machine.device_id());
+    let upload = serde_json::to_value(&requests.upload_signatures_req.signed_keys).unwrap();
+    let own = machine.get_device(user, device, None).await.unwrap().unwrap();
+    let mut signed = serde_json::to_value(own.as_device_keys()).unwrap();
+    let added = upload[user.as_str()][device.as_str()]["signatures"][user.as_str()].clone();
+    let signatures = signed["signatures"][user.as_str()].as_object_mut().unwrap();
+    signatures.extend(added.as_object().unwrap().clone());
+    let answer = json!({
+        "device_keys": { user: { device: signed } },
+        "master_keys": { user: keys.master_key },
+        "self_signing_keys": { user: keys.self_signing_key },
+        "user_signing_keys": { user: keys.user_signing_key },
+    });
+    learn_answer(machine, &answer).await;
+    answer
 }
 
 async fn introduce(a: &Dev, b: &Dev) {
