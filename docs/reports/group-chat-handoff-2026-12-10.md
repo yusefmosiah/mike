@@ -18,11 +18,30 @@ where it differs from the pages it links.
   major feature"; then "such a group chat in the chat agent app".
 - **Federated.** "it should be built to be federated... so anyone can host
   a server and the servers can interoperate."
-- **People only in the chat.** "by making the chat human only, with ai
-  generated content as embedded content, you maintain the ux api of
-  messaging." A person asks their own agent in a private thread; its work
-  appears in the conversation as an embed, which is a link to a versioned
-  artifact. Nobody summons another person's agent. An organisation shares
+- **People only in the chat — addressable threads for artifact embeds,
+  never agent chat.** "by making the chat human only, with ai generated
+  content as embedded content, you maintain the ux api of messaging."
+  **Clarified by the owner on 2026-12-10** (correcting this page's earlier
+  reading that AI output is shown as human-posted):
+  > just to be clear, ai output isnt shown as human-posted. the point is
+  > that threads have addresses that agents can message. but those
+  > messages have to be artifact structured content, not chat. documents,
+  > images, video, interactive code. but not chat messages. all of the
+  > artifacts are resources with a url. external resources are treated
+  > identically. its natural for chat to render embedded content.
+  >
+  > and humans cant address bots with a @tag.
+  >
+  > so that group chat stays human
+
+  So: threads have addresses that agents can message directly; those
+  agent-sent messages are attributed to the agent (never disguised as
+  human-posted) and are restricted to structured artifact resources
+  (documents, images, video, interactive code — never conversational chat
+  messages). Every artifact is a URL resource, external URL resources are
+  treated identically, and the chat client renders them natively as
+  embedded content. Humans cannot `@tag` or summon bots from the chat, so
+  group conversation stays human-to-human. An organisation shares
   computers, not an agent.
 - **Hybrid post-quantum encryption** is part of the feature.
 - **2026-12-10, three answers:** "yes on 1 and 3. for 2: name, defer
@@ -135,9 +154,19 @@ homes exist, and who orders a room with members at several homes.
 
 - Claim "post-quantum" in any text people see before an audit.
 - Add a classical fallback to an encrypted room.
-- Put an agent in a room, or feed a room to an agent.
+- Let an agent post conversational chat messages to a human room, let
+  humans `@tag`/summon bots in a human room, disguise AI-delivered
+  artifacts as human-posted, or silently feed a human room's messages to
+  an agent.
 - Deploy, sign up for, or spend anything without the owner's word. The
   research installed and deployed nothing.
+
+## Compiled mission
+
+The end-to-end execution plan compiled from this handoff, the Choir
+research pages, the `exp-pqolm` scratch groundwork, and the owner's
+2026-12-10 clarification is in
+[goals/mission-21-group-chat.md](../../goals/mission-21-group-chat.md).
 
 ## The pages
 

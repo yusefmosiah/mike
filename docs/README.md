@@ -23,6 +23,7 @@
 - [Group chat between people: handoff](reports/group-chat-handoff-2026-12-10.md) —
   the research and design for encrypted direct messages and group chat, the
   owner's rulings, what was run, and where to start in this repository
+  ([compiled end-to-end mission](../goals/mission-21-group-chat.md))
 - [Troubleshooting](troubleshooting.md) — common local and production problems
 - [Safe local testing](safe-local-testing.md) — disposable resources, synthetic
   documents, and secret handling

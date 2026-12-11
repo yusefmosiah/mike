@@ -1,0 +1,440 @@
+---
+definition_version: 7
+readiness: executable
+authority: >-
+  Owner direction (2026-12-09, go-choir docs/design/owner-direction-chat-protocol-2026-12-09.md):
+  "enable mike to support dms between users. this is a major feature";
+  "such a group chat in the chat agent app";
+  "it should be built to be federated... so anyone can host a server and the servers can interoperate";
+  "by making the chat human only, with ai generated content as embedded content, you maintain the ux api of messaging";
+  hybrid post-quantum encryption.
+  Owner rulings (2026-12-10): "yes on 1 and 3. for 2: name, defer rename"
+  (leave to change this repository; stock Matrix homeservers + our own hybrid handshake stands; rename deferred).
+  Owner clarification (2026-12-10): "just to be clear, ai output isnt shown as human-posted. the point is that
+  threads have addresses that agents can message. but those messages have to be artifact structured content, not chat.
+  documents, images, video, interactive code. but not chat messages. all of the artifacts are resources with a url.
+  external resources are treated identically. its natural for chat to render embedded content. and humans cant address
+  bots with a @tag. so that group chat stays human".
+  Owner request (2026-12-10): compile the plans into a single throughline mission to execute end-to-end.
+review:
+  reviewer: none
+  frozen_ref: none
+  verdict: none
+  evidence_ref: none
+
+start:
+  captured_at: "2026-12-10T23:59:26-05:00"
+  source:
+    canonical_ref: "main 4f1316b08797f86b7e263263de36ddd328b2ebc4"
+    deploy_identity: unknown
+  what_is_true_now:
+    - "docs/reports/group-chat-handoff-2026-12-10.md is on main (4f1316b0) and updated with the owner's 2026-12-10 clarification on addressable threads, artifact-only structured content, uniform URL resources, and no @tag to bots."
+    - "Shared-thread personal-tool leak confirmed in code (backend/src/modules/chat/engine/streaming.ts:640-700): buildUserMcpTools, buildGoogleDriveTools, and buildGoogleWorkspaceTools are loaded unconditionally for the sender even when memorySharedAudience or isGuest is true; computerToolsFor(computers) gates only on !isGuest and still loads the creator's personal computer tools in shared-audience turns."
+    - "Separate-origin URL artifact hosting already exists in backend/src/modules/publications/ (docs/publishing.md): publishes HTML/interactive code (generate_html + relative assets), Markdown, images, audio/video with byte-range streaming, and PDF/Office renditions with living (follows-document) or pinned (frozen) URLs, password/signed-in gating, expiry, and revocation."
+    - "Hybrid handshake groundwork (spec rev 2.1, x.olm-mlkem768.v2 / x.mlkem768) exists only in scratch on the build Mac at ~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/ (Rust crate on vodozemac =0.12.0 + ml-kem =0.3.7, browser WASM build, Go cross-check agreeing on 16 vectors, NIST ACVP & Wycheproof vectors); nothing is in this repository and matrix-sdk-crypto has not been patched."
+    - "Mobile app (mobile/capacitor.config.ts) is a Capacitor shell loading hosted server.url (default https://choir-ip.com) with appId com.firm.mike and appName Mike; it has no bundled E2EE crypto, no push plugin/APNs/FCM, no ITSAppUsesNonExemptEncryption, and mobile/README.md + goals/station-10-mobile-client-and-ocr.md currently exclude public store distribution."
+    - "No Matrix homeserver config, Matrix client SDK integration, device identity/cross-signing, human DM/group rooms, in-app report/block/moderation, terms/privacy pages, or web account-deletion page exist in backend/src or frontend/src. Google sign-in is hidden on login/signup (commit 2ee09258)."
+    - "packages/brand/brand.json centralizes the product name for web, API, and Word add-in; mobile/desktop/infra identifiers remain unchanged while the rename is deferred."
+    - "Unknown: staging deploy identity (not read); exact patch surface and maintenance cost inside matrix-sdk-crypto (~72k lines) for durable hybrid sessions, replay records, and write-only agent Megolm isolation; App Store export/AI-disclosure counsel advice; final product name."
+  worktrees:
+    - path: /Users/wiz/Dev/mike
+      status: dirty
+      class: user_wip
+      owner: the owner
+      touch: goal_owned
+      recovery: "leave the four untracked owner research paths in place (docs/reports/wireguard-vpn-research-2026-10-30.md, docs/vpn-wireguard-research-2026-10-30.md, reports/, research_notes/); commit only tracked mission changes on dedicated branches"
+    - path: /Users/wiz/Dev/lanes/mike-nix-parse
+      status: clean
+      class: other_agent_wip
+      owner: another lane (fix/node-a-nix-parse at dac05fbf)
+      touch: forbidden
+      recovery: leave in place
+
+finish:
+  deliver: >-
+    People hold 1:1 direct messages and group chats in this app (web and signed bundled mobile app) across
+    federated stock Matrix homeservers, end-to-end encrypted via our hybrid ML-KEM-768 + X25519 session
+    handshake with no classical fallback and server key backup disabled. Every thread has an address that
+    authorized agents (and Choir computers) can message with structured URL-addressed artifact embeds only
+    (documents, images, video, interactive code — attributed to the agent, never disguised as human-posted,
+    never conversational chat prose), rendered identically to external URL resources. Humans cannot @tag
+    or summon bots in group chat, keeping rooms human-only while preserving the full power of private agents.
+    The safety minimum (consent before contact, report, block, policy/deletion truth) and organisation
+    onboarding/offboarding are shipped, federation is proved across two independent homeservers, and the
+    crypto audit + store submission packet is ready without creating any irreversible name-bound store
+    record or making any user-facing "post-quantum" claim before the audit completes.
+  artifact: >-
+    (1) Shared-thread personal-tool fence in backend/src/modules/chat/engine/streaming.ts;
+    (2) packages/pqolm/ hybrid handshake crate (Rust + WASM + Go cross-check + NIST/Wycheproof/negative vectors);
+    (3) Patched matrix-sdk-crypto build (WASM + native Swift/Kotlin FFI) implementing spec rev 2.1 with durable
+    replay store and no classical fallback;
+    (4) Reproducible stock Matrix homeserver stack (local two-home Docker federation harness + staging config)
+    and Mike-to-Matrix identity/device bridge;
+    (5) Web E2EE DM/group UI and bundled signed mobile chat client with content-free push + iOS NSE decryption;
+    (6) Addressable-thread artifact delivery protocol (write-only agent principal + x.artifact.embed schema)
+    and uniform URL embed renderer over backend/src/modules/publications/ and external URLs;
+    (7) Safety/moderation/policy flows and org onboarding/offboarding;
+    (8) Audit package and App Store / Google Play submission readiness dossier.
+  acceptance:
+    - action: "Run backend unit and route integration tests for shared-audience turns (direct grant, org chat, shared project, guest turn) with MCP, Google Drive, Google Workspace, and online computer devices configured for the sender"
+      proves: "Sender's personal connectors and personal computer tools are neither advertised nor callable in any shared-audience turn"
+      evidence_class: "automated unit and route integration test suite (CI green)"
+    - action: "Run packages/pqolm native, WASM, and Go cross-check suites against NIST ACVP, Wycheproof, positive/negative handshake vectors, and matrix-sdk-crypto durability/crash/two-tab replay tests"
+      proves: "x.olm-mlkem768.v2 matches the specification byte-for-byte, fails closed on every invalid/replayed/downgraded input, commits seed erasure and replay state atomically, and refuses classical Olm sessions and server key backup"
+      evidence_class: "reproducible automated crypto test suite and vector transcripts"
+    - action: "Exchange 1:1 DM and group messages between two accounts on two independent federated Matrix homeservers (web and signed bundled mobile build) while inspecting both homeservers' databases/events and placing an unmodified stock Matrix client in the same room"
+      proves: "Homeservers store only ciphertext, federation delivery/ordering/reconnect work across two homes, the stock Matrix client receives no keys and cannot decrypt or send, and unverified/unpinned devices or unaccepted invites are refused"
+      evidence_class: "rerunnable two-homeserver federation proof script (local Docker harness, then staging drill accounts)"
+    - action: "Send structured artifact embeds (document, image, video, interactive HTML/code via modules/publications/ plus an external HTTPS URL) from an authorized agent to a room's thread address; attempt to send chat prose from the agent; type @agent/@bot in the room composer; inspect the agent's key store for human Megolm keys"
+      proves: "Agent deliveries appear attributed to the agent (never human-posted) as structured embedded resources rendered identically to external URLs; agent chat prose is rejected at protocol and client layers; humans cannot @tag bots in group rooms; agent devices cryptographically hold zero human Megolm room keys and cannot decrypt human chat"
+      evidence_class: "automated protocol/UI tests plus two-home end-to-end integration proof"
+    - action: "Exercise invite consent, in-app report on a human message, a user, and an embed, user/home block, terms/privacy/AI-disclosure consent, and in-app + web account deletion"
+      proves: "No stranger reaches a user before accept, reports reach a named human review queue, block stops DMs and hides messages, and deletion wording matches actual backend erasure behavior"
+      evidence_class: "integration tests and deployed staging drill"
+    - action: "Build signed mobile app without server.url crypto delivery; send a message while the app is backgrounded/terminated and trigger an event_id_only push"
+      proves: "E2EE code and keys live inside the signed app binary rather than server-loaded JS, push payloads contain zero message content/names, and on-device NSE decrypts locally or falls back to harmless 'New message'"
+      evidence_class: "signed mobile build verification and push/NSE test run"
+    - action: "Onboard a new user via org invite link into a default org room + private agent thread, then offboard them in one admin action"
+      proves: "Org onboarding requires explicit acceptance, provisions no shared org agent, and single-act offboarding revokes org room access and active agent thread-address grants"
+      evidence_class: "end-to-end staging drill"
+    - action: "Audit grep and submission readiness check over code, UI copy, mobile config, and protocol labels"
+      proves: "Zero user-facing 'post-quantum' claims exist before independent audit sign-off, zero product-name strings appear in protocol labels or key contexts, and zero irreversible store records/bundle IDs/domains were created prior to owner rename ruling"
+      evidence_class: "automated CI guard and readiness checklist"
+  rollback: >-
+    Each station lands independently on its own branch and is cleanly reversible via git revert.
+    S1 reverts by restoring prior tool filtering (not desired once fixed). S2-S6 are isolated in
+    packages/pqolm/, new backend/frontend Matrix modules, and separate homeserver containers without
+    migrating or altering existing private/shared chats. S7 mobile changes remain off public store tracks
+    until S10 owner sign-off.
+  landing:
+    required: true
+    environment: "staging (two-home Matrix federation + web + signed test mobile builds; public App Store / Google Play gated on S10 owner rename and audit)"
+    required_receipts: [pushed_commit, ci, deploy, environment_identity, deployed_acceptance]
+
+value:
+  better_means: >-
+    Closing the split between human team messaging (Slack/Signal) and private AI agent work in one
+    federated, end-to-end encrypted app where rooms stay human-only and readable because agents message
+    thread addresses exclusively with structured URL-addressed artifact embeds (rendered identically to
+    external resources) and never post chat prose or read human conversation without consent.
+  goodharting_would_be: >-
+    Shipping server-delivered web JS crypto inside the Capacitor shell and calling the mobile app E2EE;
+    allowing a classical Olm fallback or classical server key backup; putting "post-quantum" in user-facing
+    copy before an independent audit; disguising agent deliveries as human-posted text or allowing agent chat
+    prose in rooms; allowing @tag bot summons in human rooms; sharing human Megolm keys with agent devices;
+    proving messaging only between two browser tabs on one server; creating permanent bundle IDs, domains, or
+    store listings before the owner sets the product name.
+
+homotopy:
+  realism_axis: >-
+    In-memory scratch handshake (exp-pqolm) -> versioned packages/pqolm crate with NIST/Wycheproof/Go/negative
+    vectors -> patched matrix-sdk-crypto with durable store & replay protection -> local two-homeserver
+    federated harness -> web E2EE DM/group UI + write-only addressable artifact embeds -> signed bundled
+    mobile client with content-free push & NSE -> staging two-home federation & org onboarding ->
+    independent audit, final rename, store submission, and later MLS (RFC 9420) exit.
+
+boundaries:
+  mutation_class: >-
+    green for docs, specs, and readiness dossiers; yellow for packages/pqolm crate, vectors, and local
+    federation harnesses; orange for S1 connector fence, S6 artifact embeds, S8 safety/moderation, and S9
+    org onboarding; red for S3 matrix-sdk-crypto integration, S4 homeserver/identity bridge, S5 web E2EE
+    client, S7 bundled mobile crypto/push, and S9 two-home federation deployment. No black.
+  authority_sources:
+    - "Owner direction (2026-12-09): go-choir docs/design/owner-direction-chat-protocol-2026-12-09.md"
+    - "Owner three answers (2026-12-10): 'yes on 1 and 3. for 2: name, defer rename' (docs/reports/group-chat-handoff-2026-12-10.md)"
+    - "Owner clarification (2026-12-10): addressable threads, artifact-only structured content, uniform URL resources, no @tag to bots (docs/reports/group-chat-handoff-2026-12-10.md)"
+    - "Owner instruction (2026-12-10): compile plans into a single throughline mission to execute end-to-end"
+    - "Handshake specification rev 2.1 (2026-12-09): go-choir docs/design/hybrid-olm-handshake-spec-2026-12-09.md"
+    - "Repository rules: AGENTS.md, docs/backend-architecture.md, docs/design-system.md, docs/ci.md"
+  must_preserve:
+    - "No user-facing 'post-quantum' claims anywhere until an independent cryptographic audit completes."
+    - "No classical Olm fallback (m.olm.v1.curve25519-aes-sha2) and no classical server-side key backup or dehydrated devices in encrypted rooms."
+    - "Human chat stays strictly human: no @tag or bot summoning in human rooms; agents cannot send conversational chat messages to rooms."
+    - "AI output sent to a thread address is attributed to the agent (never disguised as human-posted) and is strictly structured URL-addressed artifact content (documents, images, video, interactive code), rendered identically to external URL resources."
+    - "Write-only agent cryptographic isolation: human devices never share Megolm room keys with agent devices; no silent feed of human room messages to any agent or model provider; an agent never holds its owner's identity keys."
+    - "A person's private agent thread stays private; an artifact embed URL never opens the private agent thread behind it without an explicit owner grant."
+    - "Protocol labels, event types, algorithm names, and stored key contexts remain permanently free of the product name (no 'mike' or future brand name in wire/key labels)."
+    - "No permanent store record, bundle identifier, Android applicationId, associated domain, push topic, paid account, or production/staging deploy without explicit owner authorization."
+    - "Protocol and identity design must not assume today's Mike workstation VM (must stay compatible with future Choir computer convergence)."
+    - "Leave existing private/shared chat transcripts unmigrated and preserve the four untracked owner research paths in /Users/wiz/Dev/mike."
+  excluded:
+    - "Proposing or executing the product rename before the owner chooses a name"
+    - "Work inside the go-choir repository right now (owner 2026-12-10: 'i dont want to do work on choir proper right now... but on mike'); Choir shared computers (Choir draft R12) and Choir-side second home live in a follow-on convergence mission"
+    - "Building a custom federated MLS room hub (Choir draft R3/R4 custom-server path), kept strictly as the documented fallback if S3 matrix-sdk-crypto integration cannot be contained"
+    - "Agents as conversational room participants, shared organisation agents, public room/user directories, voice/video calls, or silent compliance escrow keys"
+    - "Any unapproved infrastructure deployment, third-party sign-up, or spend"
+  protected_surfaces:
+    - "backend/src/modules/chat/engine/streaming.ts (tool advertisement and runtime audience gates)"
+    - "packages/pqolm/ and matrix-sdk-crypto session/prekey/replay persistence and device-trust checks"
+    - "backend/src/modules/auth/ and Matrix identity/cross-signing/device key bridge"
+    - "backend/src/modules/publications/ (separate-origin content server isolation for interactive code/HTML)"
+    - "mobile/ signing, bundle/application identifiers, WebView origin boundaries, and APNs/FCM push pipeline"
+    - "infra/ staging hosts and homeserver federation listeners"
+
+stations:
+  - id: S0
+    name: reconcile handoff and compile mission
+    scope: "Fast-forward main to origin/main (4f1316b0), record the owner's 2026-12-10 clarification in docs/reports/group-chat-handoff-2026-12-10.md, author and validate goals/mission-21-group-chat.md with check-goal-files."
+    class: green
+    review: none
+    depends_on: []
+    carrier: "main (S0 commit)"
+    status: proved
+  - id: S1
+    name: close shared-thread personal tool leaks (Choir R2)
+    scope: "In backend/src/modules/chat/engine/streaming.ts (and runtime runTools gate): withhold buildUserMcpTools, buildGoogleDriveTools, buildGoogleWorkspaceTools, and personal computerToolsFor whenever memorySharedAudience || isGuest. Add unit and route integration regression tests proving neither schema advertisement nor tool execution leaks personal connectors/computers in shared threads, org chats, or shared projects. Leave existing shared threads otherwise unchanged."
+    class: orange
+    review: one seat
+    depends_on: []
+    carrier: none yet
+    status: pending
+  - id: S2
+    name: port and harden hybrid handshake crate (packages/pqolm)
+    scope: "Import scratch exp-pqolm (Rust handshake on vodozemac =0.12.0 + ml-kem =0.3.7 behind a swappable KEM trait, WASM bindings, Go cross-check, NIST ACVP & Wycheproof vectors) into packages/pqolm/. Add negative vector suite covering every section 10 failure mode, settle D-HANDSHAKE-V21 (Curve25519 fallback-flag binding), keep all wire/key labels name-neutral, and wire reproducible verification commands."
+    class: yellow
+    review: one seat
+    depends_on: [S0]
+    carrier: none yet
+    status: pending
+  - id: S3
+    name: matrix-sdk-crypto hybrid handshake integration (Choir R2a)
+    scope: "Patch/extend matrix-sdk-crypto (upgrading vodozemac to 0.12.0 + packages/pqolm) to implement spec rev 2.1 end-to-end: upload/replenish 50/25 x.mlkem768 one-time keys + last-resort ML-KEM prekey with Curve25519 fallback; durable cross-tab/process lock and atomic transaction for step 9.4-9.11 (seed erasure, replay set SHA256(EK_A||CT) max 10,000, 1h/7d rotation & 14d grace, immediate post-restore retirement); explicit session algorithm records; device-store cross-signing/TOFU pin enforcement (Section 1); strict refusal of classical Olm, key backup, dehydrated devices, and stock room algorithm (rooms use x.megolm.v1.aes-sha2.olm-mlkem768); produce both WASM and native Swift/Kotlin FFI artifacts. Containment gate: if patch cannot stay bounded and maintainable, escalate to custom MLS hub fallback."
+    class: red
+    review: two seats
+    depends_on: [S2]
+    carrier: none yet
+    status: pending
+  - id: S4
+    name: federated Matrix homeserver harness and identity bridge
+    scope: "Build reproducible local two-homeserver federation harness (Docker Compose, two stock homeservers federating over TLS) plus staging deployment blueprint (unapplied until owner approves). Implement Mike-to-Matrix account/identity bridge (name@home over immutable IDs, cross-signing bootstrap, multi-device verification, key-change warning blocking sends until acknowledged) decoupled from today's workstation VM and free of product-name protocol labels."
+    class: red
+    review: two seats
+    depends_on: [S3]
+    carrier: none yet
+    status: pending
+  - id: S5
+    name: web E2EE DM and group chat client
+    scope: "Build human-only 1:1 DM and group chat UI in frontend/ using the S3 WASM crypto build (following docs/design-system.md): create/invite/accept encrypted rooms (x.megolm.v1.aes-sha2.olm-mlkem768), real-time sync, unread counts, device trust & key-change blocking UI, truthful no-prior-history notice for new members/devices, and explicit absence of @tag bot summoning in human rooms."
+    class: red
+    review: two seats
+    depends_on: [S4]
+    carrier: none yet
+    status: pending
+  - id: S6
+    name: addressable threads, artifact-only agent delivery, and uniform URL embeds
+    scope: "Give every room a routable thread address and scoped write-only capability for authorized agents (Mike private agents and future Choir computers). Implement write-only agent principals that encrypt outbound x.artifact.embed events (kind: document|image|video|audio|interactive_code|external, url, title, version, mime_type, agent_attribution — zero chat prose) via x.olm-mlkem768.v2 while human devices strictly exclude agent devices from human Megolm key sharing (cryptographically preventing agents from reading human chat). Reject any non-artifact chat message from an agent principal at protocol and client layers. Build a single client-side URL embed renderer treating Mike publications (backend/src/modules/publications/ separate-origin docs, media, interactive HTML), Choir artifacts, and external HTTPS URLs identically (living version sign without notification spam, version-pinned replies, no homeserver preview_url leaks, private agent thread never opened without explicit grant)."
+    class: orange
+    review: one seat
+    depends_on: [S5]
+    carrier: none yet
+    status: pending
+  - id: S7
+    name: bundled signed mobile chat client and content-free push
+    scope: "Bundle the chat client UI and S3 Rust crypto (native FFI plugin / local signed bundle) inside mobile/ so E2EE code and keys never arrive from server.url at launch; wire event_id_only push gateway + APNs/FCM + iOS Notification Service Extension (local decryption with harmless 'New message' fallback); update mobile/README.md and goals/station-10-mobile-client-and-ocr.md to remove the obsolete no-store exclusion while keeping placeholder bundle/app IDs untouched until rename."
+    class: red
+    review: two seats
+    depends_on: [S3, S5, S6]
+    carrier: none yet
+    status: pending
+  - id: S8
+    name: safety minimum, moderation, and store policy compliance
+    scope: "Implement consent-before-contact (invite acceptance required), in-app report on human messages, users, and agent/external embeds (with optional decrypted franked payload to a named human review queue), user and home block (m.ignored_user_list + homeserver ACLs), mute/leave/remove, in-app Terms of Use acceptance, Privacy Policy & published support contact, explicit consent + room notice whenever a human manually copies/shares room context into their private agent, truthful account deletion wording (reconciling docs/deletion-policy.md) + public web deletion request page, and auth parity verification for App Store 4.8."
+    class: orange
+    review: one seat
+    depends_on: [S5, S6]
+    carrier: none yet
+    status: pending
+  - id: S9
+    name: two-home staging federation proof and organisation onboarding flow
+    scope: "After owner deploy authorization: run two independent staging Matrix homeservers and prove cross-home E2EE DM/group chat, addressable artifact embeds, report forwarding, block, and hub/home failover drill on drill accounts. Ship org onboarding (invite by link + explicit accept, default org room + private agent thread, no org agent) and single-act offboarding revoking org room membership and active agent thread-address grants."
+    class: red
+    review: two seats
+    depends_on: [S7, S8]
+    carrier: none yet
+    status: pending
+  - id: S10
+    name: independent crypto audit, rename cutover, and store submission gate
+    scope: "Assemble external crypto audit dossier for packages/pqolm + matrix-sdk-crypto patch (user-facing 'post-quantum' wording remains forbidden until audit sign-off) and App Store / Google Play submission dossier (export compliance / BIS self-classification counsel inputs, privacy nutrition label, age rating, two org demo accounts). Execute permanent rename (bundle ID, Android applicationId, URL scheme, domains, APNs topic) and submit only after owner sets the final name and approves accounts/spend."
+    class: green (records; red cutover gated on owner acts)
+    review: two seats
+    depends_on: [S9]
+    carrier: none yet
+    status: pending
+
+decisions_for_the_owner:
+  - id: D-AGENT-WIRE
+    question: "How should an authorized agent deliver a structured x.artifact.embed message to an E2EE room's thread address?"
+    why: "Determines how E2EE and agent attribution hold simultaneously without letting agents read human messages or faking AI output as human-posted."
+    options: "(a) Write-only outbound agent device: agent holds its own delegated device key, shares its outbound Megolm key to human room members over x.olm-mlkem768.v2, posts only x.artifact.embed events, and human devices never share human Megolm keys with it; (b) Client-relayed inbox: agent posts artifact payload to a thread-address endpoint and the authorizing human's online client encrypts and relays it with explicit agent-attribution metadata."
+    default: "(a) Write-only outbound agent device (works when the human's phone is asleep, cryptographically guarantees agents cannot decrypt human chat, and cleanly attributes embeds to the agent; clients reject any non-artifact chat message from agent devices)."
+  - id: D-HOMESERVER
+    question: "Which stock Matrix homeserver do we run for our staging homes (S4/S9)?"
+    why: "Synapse has maximum federation maturity and matched experiments R/S, but needs Python + PostgreSQL + MAS; Tuwunel (v2.1.0, Apache-2.0) is a single Rust binary with built-in OIDC and RocksDB."
+    options: "Synapse (+ PostgreSQL + MAS); Tuwunel (single Rust binary); run one Synapse + one Tuwunel in S4/S9 to prove cross-implementation federation"
+    default: "Synapse in S4 local harness first (matching experiments R/S), with an optional Tuwunel second home in S4/S9 to prove multi-implementation federation without custom server code."
+  - id: D-HANDSHAKE-V21
+    question: "Should S2 adopt the two rev 2.1 open items (Curve25519 fallback-flag binding and signed prekey freshness timestamp) before S3 persists sessions?"
+    why: "Both change the derivation/signed bytes and therefore require a clean version bump before any client stores sessions."
+    options: "Bind Curve25519 fallback flag alongside ML-KEM LR (skip clock-dependent freshness); adopt both; keep rev 2.1 wire format unchanged"
+    default: "Bind Curve25519 fallback flag in S2 before S3 ships (eliminates the asymmetry flagged by PQ review Appendix P with zero clock-skew risk); defer prekey freshness timestamps."
+  - id: D-NAME
+    question: "What is the permanent product name, bundle identifier, Android applicationId, URL scheme, and domain (Choir D5)?"
+    why: "Permanent once a store record, associated domain, or push topic exists; currently deferred by owner 2026-12-10 ruling."
+    options: "Set name before S10 store/domain creation; defer until S9 staging proof is complete"
+    default: "Defer until S10; create zero store records, final bundle/app IDs, associated domains, or push topics beforehand, and keep all protocol/key labels name-neutral."
+  - id: D-DEPLOY
+    question: "Authorization to provision/deploy staging Matrix homeservers, push gateway, or Apple/Google store accounts"
+    why: "Standing rule forbids deploying, signing up, or spending without explicit owner word."
+    options: "Local Docker federation harness only through S8, ask before S9 staging deploy; authorize staging homeserver deploy in S4"
+    default: "Local Docker two-home federation harness through S8; pause for explicit owner word before any staging infra deploy, push account, or spend."
+  - id: D-ORG-POLICY
+    question: "Admin visibility, history for new members/devices, federation openness, billing, and room-to-agent manual sharing (condensed Choir D7, D8, D12, D13, D19, D21, D22)"
+    why: "Sets product defaults for S5, S8, and S9 without blocking execution."
+    options: "Keep conservative research defaults or override specific items"
+    default: "Admin sees membership only (never hidden escrow); no prior history for new members/devices (stated in UI); two-home allowlisted federation first, third-party open federation later with abuse bounds and no public directory; org billing on web only (no IAP/call-to-purchase in app); manual human copy/quote to private agent allowed with visible room notice unless room policy forbids; reporter's home handles reports and forwards to sender's home."
+
+owner_rulings:
+  - on: "2026-12-09"
+    decision: "D-FEATURE, D-FEDERATION, D-PQ"
+    said: "enable mike to support dms between users. this is a major feature ... such a group chat in the chat agent app ... it should be built to be federated... so anyone can host a server and the servers can interoperate ... by making the chat human only, with ai generated content as embedded content, you maintain the ux api of messaging"
+    read_as: "Federated 1:1 DMs and group chat between humans in Mike with hybrid post-quantum encryption and embedded AI artifacts."
+  - on: "2026-12-09"
+    decision: "D-GROUNDWORK"
+    said: "Cheap groundwork only"
+    read_as: "Handshake spec rev 2.1, fail-closed checks, identifier binding, NIST/Wycheproof vectors, and Go cross-test completed in scratch (exp-pqolm)."
+  - on: "2026-12-10"
+    decision: "D-REPO, D-NAME, D-DIRECTION"
+    said: "basically, i dont want to do work on choir proper right now... but on mike ... yes on 1 and 3. for 2: name, defer rename"
+    read_as: "Work happens in the Mike repository; stock Matrix homeservers with our own hybrid ML-KEM-768/X25519 handshake stands (under PQ program conditions); product rename is deferred."
+  - on: "2026-12-10"
+    decision: "D-AGENT-EMBED"
+    said: "just to be clear, ai output isnt shown as human-posted. the point is that threads have addresses that agents can message. but those messages have to be artifact structured content, not chat. documents, images, video, interactive code. but not chat messages. all of the artifacts are resources with a url. external resources are treated identically. its natural for chat to render embedded content. and humans cant address bots with a @tag. so that group chat stays human"
+    read_as: "Supersedes the earlier Choir research reading that AI embeds are shown as human-posted. Threads have routable addresses that agents message directly with structured URL-addressed artifact payloads (documents, images, video, interactive code — never chat prose), attributed to the agent and rendered identically to external URL resources; humans cannot @tag bots in group chat."
+  - on: "2026-12-10"
+    decision: "D-MISSION"
+    said: "1. yes / 2. i want to compile the plans into a single mission to execute end-to-end. see throughline skill"
+    read_as: "Fast-forward main, record the 2026-12-10 clarification in docs/reports/group-chat-handoff-2026-12-10.md, and compile all plans into one v7 throughline mission file in this repository."
+  - on: "2026-12-11"
+    decision: "D-EXECUTE"
+    said: "Commit and run the mission goal file, Execute missions with a Claude code fable orchestrator agent for both, with opus worker agents"
+    read_as: "Promotes this goal file to readiness: executable; commits S0 on main and launches a Claude Code Fable 5.2 orchestrator delegating station execution (starting with S1 and S2 in parallel, then S3-S10) to Claude Opus 5.5 worker agents."
+
+now:
+  status: working
+  slice: "S1 + S2 (parallel: S1 shared-thread personal tool fence; S2 port & harden packages/pqolm)"
+  source_ref: "main 4f1316b08797f86b7e263263de36ddd328b2ebc4 (+ S0 commit)"
+  deploy_identity: unknown
+  candidate:
+    id: none
+    state: none
+    ref: none
+    base: none
+    digest: none
+    scope: []
+  conjecture:
+    id: GC-1
+    calibration_claim: "none (this repository has no docs/calibration/claude-ledger.md)"
+    claim: "Integrating our hybrid ML-KEM-768 + X25519 handshake (x.olm-mlkem768.v2) into matrix-sdk-crypto with fail-closed refusal of classical Olm, paired with write-only addressable thread artifact delivery (x.artifact.embed over URL resources), delivers federated end-to-end encrypted human group chat across web and signed mobile builds without writing a custom messaging server or turning rooms into agent chat."
+    test: "S3 builds matrix-sdk-crypto (WASM + native FFI) and passes NIST/Wycheproof/Go vectors, crash-safe replay tests, two-homeserver federation, and stock-client shut-out; S6 proves write-only agent artifact embeds cannot decrypt human chat and clients reject agent chat prose."
+    edge: resource
+    delta_o: "S3 patch of matrix-sdk-crypto (~72k-line crate) establishing whether the hybrid handshake remains contained and cleanly rebaseable, or forces fallback to a custom MLS hub."
+    scope_if_supported: "Technical viability and containment of Matrix + hybrid handshake + write-only artifact embeds across web and mobile; does not replace independent crypto audit or App Review verdict."
+    status: active
+    evidence_refs:
+      - docs/reports/group-chat-handoff-2026-12-10.md
+      - "~/Documents/choir-design-notes-2026-12-09/chat-research/exp-pqolm/browser-result.txt"
+  decision:
+    what: "Stock Matrix homeservers + x.olm-mlkem768.v2 hybrid handshake (no classical fallback, key backup off, MLS exit) + human-only rooms with addressable thread endpoints accepting structured URL artifact embeds only (no @tag, no agent chat prose, write-only agent isolation)"
+    kind: architecture
+    status: settled
+    evidence_ref: docs/reports/group-chat-handoff-2026-12-10.md
+    owner_ratification_ref: "owner_rulings 2026-12-09 and 2026-12-10"
+  belief:
+    believed_state: "Main is fast-forwarded to 4f1316b0, the 2026-12-10 addressable-thread / artifact-only clarification is recorded in docs/reports/group-chat-handoff-2026-12-10.md, S1's connector and personal-computer leak is directly confirmed in backend/src/modules/chat/engine/streaming.ts:640-700, exp-pqolm scratch code is intact on disk, and backend/src/modules/publications/ already provides separate-origin URL hosting for documents, media, and interactive HTML."
+    main_uncertainty: "Containment and maintenance surface of patching matrix-sdk-crypto in S3 for durable hybrid sessions, atomic replay storage, and write-only agent Megolm exclusion across WASM and native mobile FFI."
+    next_observation: "S1 branch passing unit/integration tests and CI, followed by S2 packages/pqolm vector pass and S3 matrix-sdk-crypto patch sizing."
+  blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
+  next_action: "Claude Fable 5.2 orchestrator spawns isolated Claude Opus 5.5 workers in parallel for S1 (shared-thread personal tool fence in streaming.ts) and S2 (port & harden exp-pqolm into packages/pqolm), then drives S3 through S10 end-to-end under the mission's acceptance and owner-gate boundaries."
+
+receipts: []
+---
+
+# Mission 21: Federated Encrypted Human Group Chat & Addressable Artifact Threads
+
+This goal file compiles the Choir group-chat research program
+([group-chat-handoff-2026-12-10.md](../docs/reports/group-chat-handoff-2026-12-10.md)),
+the hybrid Olm handshake specification (rev 2.1) and `exp-pqolm` groundwork,
+and the owner's 2026-12-10 rulings into one end-to-end executable throughline
+mission for this repository.
+
+## Architectural Model (Settled)
+
+1. **Human-only federated rooms on stock Matrix homeservers.** Direct messages
+   (2 people) and group chats (3+ people) run on stock Matrix homeservers so
+   federation, sync, moderation, and reporting are not re-invented.
+2. **Hybrid ML-KEM-768 + X25519 session setup (`x.olm-mlkem768.v2`), fail-closed.**
+   Room keys (`x.megolm.v1.aes-sha2.olm-mlkem768`) travel only over our hybrid
+   handshake built on `vodozemac 0.12.0` + `ml-kem 0.3.7`. Classical Olm
+   sessions, server-side key backup, and dehydrated devices are refused. This
+   is an interim under the post-quantum program's rules (no user-facing
+   "post-quantum" claim before an independent audit; MLS / RFC 9420 is the
+   named exit).
+3. **Addressable threads, structured artifact embeds only, no `@tag`.**
+   - Every room exposes a routable thread address that authorized agents (a
+     person's private agent or a Choir computer) can message directly.
+   - Agent deliveries are attributed to the agent — never disguised as
+     human-posted — and MUST carry structured URL-addressed artifact content
+     only (`document`, `image`, `video`, `audio`, `interactive_code`, or
+     `external`), never conversational chat prose.
+   - All artifacts are URL resources (served by Mike's separate-origin
+     `backend/src/modules/publications/` content server, a Choir artifact host,
+     or any external HTTPS URL) and render uniformly as embedded content in the
+     chat UI.
+   - Humans cannot `@tag` or summon bots inside a group chat, and human devices
+     never share their Megolm room keys with agent devices, keeping human
+     conversation strictly human and cryptographically unreadable to agents.
+4. **Signed bundled mobile client & deferred rename.** E2EE code and keys ship
+   inside the signed iOS/Android app rather than arriving over `server.url` at
+   launch. All protocol labels and key contexts are name-neutral from day one;
+   permanent store records, bundle IDs, domains, and push topics wait for the
+   owner's rename ruling in `S10`.
+
+## Station Execution Map
+
+```
+S0 (handoff + mission) ──► S2 (packages/pqolm) ──► S3 (matrix-sdk-crypto WASM/FFI)
+                                                       │
+S1 (shared-thread leak fence, parallel)                ▼
+                                                   S4 (homeserver harness + identity bridge)
+                                                       │
+                                                       ▼
+                                                   S5 (web E2EE DM & group client)
+                                                       │
+                                                       ▼
+                                                   S6 (addressable threads + URL artifact embeds)
+                                                     /   \
+                                                    ▼     ▼
+                                      S7 (bundled mobile   S8 (safety minimum &
+                                          + silent push)       store compliance)
+                                                     \   /
+                                                       ▼
+                                                   S9 (two-home staging proof + org onboarding)
+                                                       │
+                                                       ▼
+                                                   S10 (audit, rename & store gate)
+```
+
+## Mapping to the Choir Draft Goal File
+
+| Choir draft station | Here | Notes |
+| --- | --- | --- |
+| R0, R1 | S0 + `owner_rulings` | Research complete; key rulings recorded on 2026-12-10 |
+| R2 | S1 | Confirmed in `streaming.ts:640-700` (MCP, Drive, Workspace, computers) |
+| R2a | S2 + S3 | Split into crate/vector hardening (`S2`) and `matrix-sdk-crypto` integration (`S3`) |
+| R3, R4 | Fallback only | Custom MLS hub only if `S3` containment gate fails |
+| R5, R6 | S4 + S5 + S7 | Split cleanly across homeserver/identity, web UI, and bundled mobile/push |
+| R7 | S8 | Safety minimum, reporting, blocking, truthful deletion, policy pages |
+| R8, R10 | S9 | Two-home staging federation proof + org onboarding/offboarding |
+| R9 | S6 | Revised per owner's 2026-12-10 addressable-thread & artifact-only model |
+| R11 | S10 | Audit + rename + store submission gate (owner acts) |
+| R12, R13 | Out of scope here | Choir shared computers & open third-party federation / service VM follow once Choir work resumes |
