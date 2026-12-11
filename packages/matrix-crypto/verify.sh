@@ -309,16 +309,22 @@ series_tests_on=(
 	responder::test_a_first_message_failing_its_tag_spends_nothing_and_does_not_poison_the_write
 	responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys
 	responder::test_a_first_message_is_accepted_in_all_four_flag_combinations_and_the_session_works
+	responder::test_a_first_message_past_the_kept_bound_is_not_accepted_until_the_next_sync
 	responder::test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer
 	responder::test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash_and_writer_on_sqlite
 	responder::test_a_held_first_message_asks_once_and_waits_for_its_device
 	responder::test_a_held_first_message_retried_by_a_refused_write_is_retried_again
+	responder::test_a_kept_message_handled_before_a_crash_is_released_again_but_not_handled_again
+	responder::test_a_kept_message_is_released_once_by_a_process_while_its_forget_is_refused
+	responder::test_a_kept_message_whose_save_always_fails_is_given_up_and_the_syncs_go_on
 	responder::test_a_new_session_is_not_in_the_cache_before_its_write_lands
 	responder::test_a_repeated_first_message_is_refused_later_after_a_restart_and_in_the_same_sync
 	responder::test_a_room_key_is_forwarded_to_an_own_hybrid_device_without_a_session
+	responder::test_a_senders_events_come_out_in_the_order_they_arrived
 	responder::test_every_refused_first_message_is_undecryptable_answers_nothing_and_spends_nothing
 	responder::test_first_messages_of_one_sync_share_one_write_and_later_ones_wait_for_it
-	responder::test_prekeys_dropped_by_a_build_without_the_feature_are_treated_as_a_restore
+	responder::test_held_first_messages_of_one_user_ask_for_their_devices_once
+	responder::test_prekeys_dropped_by_a_build_without_the_feature_are_replaced_at_once
 	responder::test_the_memory_store_refuses_a_write_of_a_replaced_generation
 	responder::test_the_sqlite_store_refuses_a_write_of_a_replaced_generation
 	responder::test_the_stored_prekeys_refuse_a_repeat_where_the_session_is_gone
@@ -354,11 +360,16 @@ glue_tests=(
 	claims::tests::nothing_is_begun_without_a_first_claim_or_devices
 	claims::tests::repeated_and_replayed_answers_change_nothing
 	responder::tests::a_held_message_is_retried_once_its_device_is_known_until_its_time_runs_out
+	responder::tests::a_kept_content_restores_with_its_handled_mark
+	responder::tests::a_kept_message_is_released_once_per_process_and_given_up_after_its_tries
+	responder::tests::a_senders_later_events_are_deferred_once_one_was_kept
+	responder::tests::a_user_holds_a_new_devices_burst_and_past_the_bounds_loses_its_newest
 	responder::tests::a_write_must_follow_the_stored_state
 	responder::tests::nothing_changes_until_the_pass_that_saw_it_committed
+	responder::tests::past_a_shared_bound_the_user_holding_the_most_loses_its_newest
 	responder::tests::pending_contents_and_events_are_kept_apart_and_forgotten_by_event
 	responder::tests::released_events_go_back_where_they_arrived
-	responder::tests::the_bounds_drop_the_oldest_and_report_it
+	responder::tests::the_kept_events_are_bounded_and_a_content_is_never_refused
 	responder::tests::the_sender_is_the_one_stored_device_with_its_key
 )
 tmp=$(mktemp -d)
@@ -465,8 +476,26 @@ pinned_causes "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-on.log
 
 run "series tests, feature off" series_tests "$tmp/series-off.log"
 run "series tests, feature on" series_tests "$tmp/series-on.log" --features x-hybrid-olm
-same "series tests, feature off" "$(expect ok "${series_tests_off[@]}" | sort)" "$(outcomes "$tmp/series-off.log")"
-same "series tests, feature on" "$(expect ok "${series_tests_on[@]}" | sort)" "$(outcomes "$tmp/series-on.log")"
+# The steps of the real off-and-on sequence are ignored there, and run below.
+offon_off=offon::step_2_without_the_feature
+offon_on=(offon::step_1_with_the_feature offon::step_3_with_the_feature_again)
+same "series tests, feature off" "$( (expect ok "${series_tests_off[@]}"; expect ignored "$offon_off") | sort)" \
+	"$(outcomes "$tmp/series-off.log")"
+same "series tests, feature on" "$( (expect ok "${series_tests_on[@]}"; expect ignored "${offon_on[@]}") | sort)" \
+	"$(outcomes "$tmp/series-on.log")"
+# A real build without the feature between two with it, on one SQLite store
+# (series-tests/src/offon.rs): each step one test of its own build, in order.
+offon() {
+	local out=$1 step
+	export MATRIX_CRYPTO_OFFON_DIR="$tmp/offon"
+	mkdir -p "$MATRIX_CRYPTO_OFFON_DIR"
+	for step in "${offon_on[0]} --features x-hybrid-olm" "$offon_off" "${offon_on[1]} --features x-hybrid-olm"; do
+		# shellcheck disable=SC2086 # the step's name and its features
+		series_tests "$out" $step -- --ignored --exact || return 1
+		[ "$(outcomes "$out")" = "ok ${step%% *}" ] || die "off and on: ${step%% *} did not run and pass alone"
+	done
+}
+run "a build without the feature between two with it (real builds, one store)" offon "$tmp/offon.log"
 run "the series' glue crate's unit tests" glue_unit_tests "$tmp/glue.log"
 same "glue crate tests" "$(expect ok "${glue_tests[@]}" | sort)" "$(outcomes "$tmp/glue.log")"
 
@@ -483,6 +512,8 @@ idb_tests=(
 	a_request_that_fails_after_the_check_stores_nothing_of_the_write
 	two_tabs_accept_two_first_messages_at_once
 	two_tabs_given_the_same_first_message_at_once_accept_it_once
+	a_kept_content_whose_forget_is_refused_is_released_once_and_forgotten_later
+	a_kept_content_survives_a_second_tab_writing_between_the_write_and_the_forget
 )
 # wasm-bindgen-test's default of 20 s per test is too short for a debug build.
 export WASM_BINDGEN_TEST_TIMEOUT=${WASM_BINDGEN_TEST_TIMEOUT:-900}
@@ -531,6 +562,7 @@ echo "                                  feature off: $(counts "$tmp/b-off.log")"
 echo "                                  feature on:  $(counts "$tmp/b-on.log")"
 echo "series tests:                     feature off: $(counts "$tmp/series-off.log")"
 echo "series tests:                     feature on:  $(counts "$tmp/series-on.log")"
+echo "series tests, off and on (3 builds, one store): each step passed"
 echo "glue crate unit tests:                         $(counts "$tmp/glue.log")"
 if [ "$browser" = chrome ]; then
 	echo "IndexedDB series tests (headless Chrome):       $(totals "$tmp/idb.log")"

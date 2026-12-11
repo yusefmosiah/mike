@@ -13,6 +13,8 @@ mod dehydration;
 mod faulty_store;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod initiator;
+#[cfg(test)]
+mod offon;
 #[cfg(all(test, feature = "x-hybrid-olm"))]
 mod prekeys;
 #[cfg(all(test, feature = "x-hybrid-olm"))]

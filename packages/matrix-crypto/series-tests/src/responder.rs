@@ -1128,9 +1128,9 @@ where
     assert!(has_both(&second, &own.message).await);
     assert!(sync(&second, &[]).await.is_empty(), "once");
 
-    // It stops after the forward was handled and saved, before it was
-    // forgotten: the next start handles it again (at least once); nothing is
-    // lost.
+    // It stops after the forward was handled and saved (with its mark),
+    // before it was forgotten: the next start releases it again, without
+    // handling it again; nothing is lost.
     let store = Arc::new(FaultyStore::new(new().await));
     let own = own_devices(store.clone()).await;
     store.then(Then::CrashBefore, 1);
@@ -1179,6 +1179,161 @@ async fn test_a_forwarded_key_and_a_secret_in_first_messages_survive_every_crash
     Box::pin(carried(new)).await;
 }
 
+/// How many events the stored account keeps.
+async fn kept<S: CryptoStore>(store: &S) -> usize
+where
+    S::Error: std::fmt::Debug,
+{
+    stored(store).await.pickle().hybrid_kept.pending.len()
+}
+
+#[async_test]
+async fn test_a_kept_message_is_released_once_by_a_process_while_its_forget_is_refused() {
+    let store = Arc::new(FaultyStore::new(MemoryStore::new()));
+    let own = own_devices(store.clone()).await;
+    let second = &own.second.machine;
+    // Every forget refused: each released once, and every sync succeeds
+    // (the next one tries the forget again).
+    store.refuse_forgets(usize::MAX);
+    assert_eq!(sync(second, &own.events).await, BOTH);
+    assert_eq!(kept(&*store).await, 1, "the forward's content");
+    for _ in 0..3 {
+        assert!(sync(second, &[]).await.is_empty());
+    }
+    assert!(has_both(second, &own.message).await);
+    // Once a forget lands, the store keeps nothing.
+    store.refuse_forgets(0);
+    assert!(sync(second, &[]).await.is_empty());
+    assert_eq!(kept(&*store).await, 0);
+}
+
+#[async_test]
+async fn test_a_kept_message_handled_before_a_crash_is_released_again_but_not_handled_again() {
+    let store = Arc::new(FaultyStore::new(MemoryStore::new()));
+    let (alice, bob) = pair(store.clone(), (false, false), 0).await;
+    let request = json!({
+        "from_device": alice.ids.1,
+        "methods": ["m.sas.v1"],
+        "transaction_id": "the-flow",
+        "timestamp": MilliSecondsSinceUnixEpoch::now(),
+    });
+    let request = send(&alice, &bob, "m.key.verification.request", request).await;
+    // It stops after the content was handled and saved with its mark,
+    // before it was forgotten.
+    store.then(Then::CrashBefore, 1);
+    let sync_changes = changes(std::slice::from_ref(&request));
+    until_crash(
+        &store,
+        bob.machine.receive_sync_changes(sync_changes, &untrusted()),
+    )
+    .await;
+    let requests = bob.machine.get_verification_requests(alice.ids.0);
+    assert_eq!(requests.len(), 1, "handled");
+    // The next start releases it to the application again, without the
+    // verification machine seeing it again; then it is forgotten.
+    let bob = open(bob_ids(), store.clone()).await;
+    assert_eq!(sync(&bob, &[]).await, ["m.key.verification.request"]);
+    assert!(bob.get_verification_requests(alice.ids.0).is_empty());
+    assert!(sync(&bob, &[]).await.is_empty());
+    assert_eq!(kept(&*store).await, 0);
+}
+
+#[async_test]
+async fn test_a_kept_message_whose_save_always_fails_is_given_up_and_the_syncs_go_on() {
+    let store = Arc::new(FaultyStore::new(MemoryStore::new()));
+    let (alice, bob) = pair(store.clone(), (false, false), 0).await;
+    let carol = Dev::new(carol_ids()).await;
+    introduce(&carol, &bob).await;
+    claim(&carol, &bob, (false, false), 1).await;
+    store
+        .poison
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let first = send(&alice, &bob, "org.example.first", json!({})).await;
+    // Kept; its handling's save fails at that sync's end and the next one's
+    // start, which goes on; at the third failure it is given up.
+    assert!(sync(&bob.machine, &[first]).await.is_empty());
+    let key = share(&carol, &bob).await;
+    assert_eq!(sync(&bob.machine, &[key]).await, ["utd", "m.room_key"]);
+    assert!(sync(&bob.machine, &[]).await.is_empty());
+    assert_eq!(kept(&*store).await, 0);
+    assert_eq!(sessions(&*store, &alice).await, 1, "its session stays");
+}
+
+#[async_test]
+async fn test_a_first_message_past_the_kept_bound_is_not_accepted_until_the_next_sync() {
+    let store = Arc::new(MemoryStore::new());
+    let bob = Dev::on(bob_ids(), store.clone()).await;
+    let senders = [
+        Dev::new(alice_ids()).await,
+        Dev::new(carol_ids()).await,
+        Dev::new(dave_ids()).await,
+    ];
+    let mut events = vec![];
+    // Each kept as its event (ciphertext in base64) and its plaintext:
+    // about 0.7 of the bound, so the second takes the kept events past it.
+    let pad = "x".repeat(hybrid_olm_glue::responder::KEPT_MAX.1 * 3 / 10);
+    for (n, x) in senders.iter().enumerate() {
+        introduce(x, &bob).await;
+        claim(x, &bob, (false, false), n).await;
+        let content = json!({ "pad": pad });
+        events.push(send(x, &bob, "org.example.big", content).await);
+    }
+    let big = "org.example.big";
+    assert_eq!(sync(&bob.machine, &events).await, [big, big]);
+    // The third was held, nothing of it spent; accepted by the next sync.
+    assert_eq!(sessions(&*store, &senders[2]).await, 0);
+    assert_eq!(sync(&bob.machine, &[]).await, [big]);
+    assert_eq!(sessions(&*store, &senders[2]).await, 1);
+    assert_eq!(kept(&*store).await, 0);
+}
+
+#[async_test]
+async fn test_a_senders_events_come_out_in_the_order_they_arrived() {
+    let (alice, bob) = pair(MemoryStore::new(), (false, false), 0).await;
+    let plain = |from: &UserId, n: u8| json!({ "sender": from, "type": "org.example.plain", "content": { "n": n } });
+    let carol = carol_ids().0;
+    let mut sent = vec![];
+    for name in ["a", "b", "c"] {
+        sent.push(send(&alice, &bob, &format!("org.example.{name}"), json!({})).await);
+    }
+    let [a, b, c] = <[Value; 3]>::try_from(sent).unwrap();
+    let arrived = [
+        plain(carol, 0),
+        a,
+        plain(carol, 1),
+        b,
+        plain(alice.ids.0, 2),
+        c,
+        plain(carol, 3),
+    ];
+    let (out, _) = bob
+        .machine
+        .receive_sync_changes(changes(&arrived), &untrusted())
+        .await
+        .unwrap();
+    let name = |e: &ProcessedToDeviceEvent| match e {
+        ProcessedToDeviceEvent::PlainText(raw) => {
+            let n: Value = raw.get_field("content").unwrap().unwrap();
+            format!("plain{}", n["n"])
+        }
+        other => kinds(std::slice::from_ref(other)).remove(0),
+    };
+    // Alice's after her first message, which waited for the write: in the
+    // order they arrived among hers; Carol's, unaffected, in theirs.
+    assert_eq!(
+        out.iter().map(name).collect::<Vec<_>>(),
+        [
+            "plain0",
+            "org.example.a",
+            "plain1",
+            "plain3",
+            "org.example.b",
+            "plain2",
+            "org.example.c"
+        ]
+    );
+}
+
 // ---- the hold of section 9.1 ------------------------------------------------------
 
 /// The keys queries `machine` would send for `user`, answered with no device
@@ -1221,6 +1376,27 @@ async fn test_a_held_first_message_asks_once_and_waits_for_its_device() {
     learn(&bob.machine, &alice).await;
     assert_eq!(sync(&bob.machine, &[]).await, ["m.room_key"]);
     assert!(sync(&bob.machine, &[]).await.is_empty());
+}
+
+#[async_test]
+async fn test_held_first_messages_of_one_user_ask_for_their_devices_once() {
+    let bob = Dev::new(bob_ids()).await;
+    let one = Dev::new(alice_ids()).await;
+    let two = Dev::new((alice_ids().0, device_id!("ALICE2"))).await;
+    let mut keys = vec![];
+    for (n, x) in [&one, &two].into_iter().enumerate() {
+        learn(&x.machine, &bob).await;
+        claim(x, &bob, (false, false), n).await;
+        keys.push(share(x, &bob).await);
+    }
+    assert!(sync(&bob.machine, &keys[..1]).await.is_empty());
+    assert_eq!(queries_for(&bob.machine, alice_ids().0).await, 1);
+    // Another key of the same user (any key the sender names) while one of
+    // theirs is held: not asked again.
+    assert!(sync(&bob.machine, &keys[1..]).await.is_empty());
+    assert_eq!(queries_for(&bob.machine, alice_ids().0).await, 0);
+    learn_all(&bob.machine, &[&one, &two]).await;
+    assert_eq!(sync(&bob.machine, &[]).await, ["m.room_key", "m.room_key"]);
 }
 
 #[async_test]
@@ -1382,69 +1558,61 @@ async fn written_without_the_feature(dir: &std::path::Path) {
     assert_eq!(n, 1);
 }
 
+/// The one-time and reusable KEM keys of an upload.
+fn kem_keys(upload: &Value) -> (Vec<String>, Vec<String>) {
+    let ids = |section: &str| {
+        let keys = upload[section].as_object().into_iter().flatten();
+        let kem = keys.filter(|(id, _)| id.starts_with(&format!("{KEM}:")));
+        kem.map(|(_, key)| key["key"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    (ids("one_time_keys"), ids("fallback_keys"))
+}
+
 #[async_test]
-async fn test_prekeys_dropped_by_a_build_without_the_feature_are_treated_as_a_restore() {
+async fn test_prekeys_dropped_by_a_build_without_the_feature_are_replaced_at_once() {
     let (dir, store) = sqlite().await;
     let bob = Dev::on(bob_ids(), store).await;
-    let before = bob.machine.hybrid_prekey_health().await.unwrap();
-    assert!(!before.needs_retirement);
+    let (old_one_time, old_reusable) = kem_keys(&bob.upload);
+    assert_eq!((old_one_time.len(), old_reusable.len()), (50, 1));
     drop(bob);
     written_without_the_feature(dir.path()).await;
 
-    // Started with the feature again: new prekeys, and the restore state
-    // until the reusable keys are retired.
+    // Started with the feature again: the loss is certain (the store's mark
+    // is set and the account has no prekeys), so new one-time prekeys and a
+    // new reusable one are made at the load, and uploaded first.
     let machine = open(
         bob_ids(),
         SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
     )
     .await;
     let health = machine.hybrid_prekey_health().await.unwrap();
-    assert!(health.needs_retirement);
-    assert!(matches!(
-        health.last_error,
-        Some(pqolm::Error::NeedsRetirement)
-    ));
+    assert!(!health.needs_retirement && health.last_error.is_none());
+    let (one_time, reusable) = kem_keys(&first_upload(&machine).await);
+    assert_eq!((one_time.len(), reusable.len()), (50, 1));
+    assert!(
+        one_time
+            .iter()
+            .chain(&reusable)
+            .all(|k| !old_one_time.contains(k))
+    );
+    assert_ne!(reusable, old_reusable);
     drop(machine);
-    // It stays so across restarts, until retired.
+    // Kept across a restart: nothing more is made.
     let machine = open(
         bob_ids(),
         SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
     )
     .await;
+    let upload = machine.outgoing_requests().await.unwrap();
     assert!(
-        machine
-            .hybrid_prekey_health()
-            .await
-            .unwrap()
-            .needs_retirement
-    );
-    // (The new keys made at the load are uploaded first.)
-    first_upload(&machine).await;
-    machine.hybrid_retire_after_restore().await.unwrap();
-    assert!(
-        !machine
-            .hybrid_prekey_health()
-            .await
-            .unwrap()
-            .needs_retirement
-    );
-    drop(machine);
-    let machine = open(
-        bob_ids(),
-        SqliteCryptoStore::open(dir.path(), None).await.unwrap(),
-    )
-    .await;
-    assert!(
-        !machine
-            .hybrid_prekey_health()
-            .await
-            .unwrap()
-            .needs_retirement,
-        "and stays so"
+        !upload
+            .iter()
+            .any(|r| matches!(r.request(), AnyOutgoingRequest::KeysUpload(_)))
     );
 
     // A store that never held prekeys (an upstream build's, before the
-    // switch) gets them without that.
+    // switch) gets them the same way, only not reported as a loss.
     let (dir, store) = sqlite().await;
     drop(open(bob_ids(), store).await);
     written_without_the_feature(dir.path()).await;

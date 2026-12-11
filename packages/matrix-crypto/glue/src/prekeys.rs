@@ -36,17 +36,12 @@ pub struct Kept {
     /// Events whose handling waits for a write ([`crate::responder::Pending`]).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending: Vec<crate::responder::Pending>,
-    /// The stored prekeys went back ([`Prekeys::require_retirement`]), until
-    /// retired: the prekey store does not keep that state itself (it derives
-    /// it from the account at load).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub restored: bool,
 }
 
 impl Kept {
     /// Nothing kept: the member is left out of the pickle.
     pub fn is_empty(&self) -> bool {
-        self.pending.is_empty() && !self.restored
+        self.pending.is_empty()
     }
 }
 
@@ -109,7 +104,7 @@ impl Prekeys {
         };
         let store = PrekeyStore::from_pickle(pickle, account)?;
         let last_error = store.needs_retirement().then_some(Error::NeedsRetirement);
-        let mut prekeys = Self {
+        Ok(Self {
             store,
             write: None,
             upkeep: Upkeep {
@@ -117,11 +112,7 @@ impl Prekeys {
                 ..Default::default()
             },
             kept,
-        };
-        if prekeys.kept.restored {
-            prekeys.require_retirement();
-        }
-        Ok(prekeys)
+        })
     }
 
     /// The prekey store.
@@ -146,14 +137,6 @@ impl Prekeys {
             upkeep: self.upkeep.clone(),
             kept: self.kept.clone(),
         })
-    }
-
-    /// Puts the prekeys into the needs-retirement state: the stored account
-    /// went back (see [`crate::responder::PREKEYS_MARK`]).
-    pub fn require_retirement(&mut self) {
-        self.store.require_retirement();
-        self.upkeep.last_error = Some(Error::NeedsRetirement);
-        self.kept.restored = true;
     }
 
     /// Takes over what `other`'s upkeep could not do: for a copy of an
@@ -226,7 +209,6 @@ impl Prekeys {
     ) -> Result<(), Error> {
         maintenance::retire(&mut self.store, account, secs(now))?;
         self.upkeep.last_error = None;
-        self.kept.restored = false;
         Ok(())
     }
 

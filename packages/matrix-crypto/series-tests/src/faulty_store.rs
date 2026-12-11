@@ -71,6 +71,11 @@ pub struct FaultyStore<S> {
     fault: Mutex<Option<(Fault, usize)>>,
     /// What happens at a later save of the account: after how many others.
     then: Mutex<Option<(Then, usize)>>,
+    /// How many saves of the account outside a sync's write (a forget of
+    /// kept first messages) to refuse.
+    refuse_forgets: Mutex<usize>,
+    /// Refuses every save marking a kept first message handled.
+    pub poison: std::sync::atomic::AtomicBool,
     /// Told when the process stopped.
     pub crashed: tokio::sync::Notify,
 }
@@ -81,6 +86,8 @@ impl<S> FaultyStore<S> {
             inner,
             fault: Mutex::new(None),
             then: Mutex::new(None),
+            refuse_forgets: Mutex::new(0),
+            poison: Default::default(),
             crashed: tokio::sync::Notify::new(),
         }
     }
@@ -132,6 +139,18 @@ impl<S> FaultyStore<S> {
         std::future::pending().await
     }
 
+    /// Refuses the next `times` saves of the account outside a sync's write.
+    pub fn refuse_forgets(&self, times: usize) {
+        *self.refuse_forgets.lock().unwrap() = times;
+    }
+
+    fn refused(&self) -> bool {
+        let mut refuse = self.refuse_forgets.lock().unwrap();
+        let refused = *refuse > 0;
+        *refuse = refuse.saturating_sub(1);
+        refused
+    }
+
     /// Fails the next `times` saves of the account at `fault`.
     pub fn fail(&self, fault: Fault, times: usize) {
         *self.fault.lock().unwrap() = Some((fault, times));
@@ -163,6 +182,9 @@ where
 
     async fn save_pending_changes(&self, changes: PendingChanges) -> Result<()> {
         let has_account = changes.account.is_some();
+        if has_account && self.refused() {
+            return Err(CryptoStoreError::backend(Injected));
+        }
         let save = async {
             self.inner
                 .save_pending_changes(changes)
@@ -177,6 +199,13 @@ where
     }
 
     async fn save_changes(&self, changes: Changes) -> Result<()> {
+        let marks = changes.message_hashes.iter();
+        let marked = marks
+            .into_iter()
+            .any(|h| h.sender_key.starts_with("x-hybrid-olm.handled:"));
+        if marked && self.poison.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(CryptoStoreError::backend(Injected));
+        }
         let fault = self.take(&changes);
         if fault == Some(Fault::Before) {
             return Err(CryptoStoreError::backend(Injected));

@@ -13,10 +13,15 @@ use pqolm::{
     Error, PickleHead, PrekeyStorePickle, PreparedBatch, SessionRecord, VerifiedDevice,
     event::KemFields,
 };
-use ruma::{DeviceId, OwnedUserId, UserId};
+use std::collections::BTreeMap;
+
+use ruma::{DeviceId, MilliSecondsSinceUnixEpoch, OwnedUserId, ServerName, UserId};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::value::RawValue;
-use vodozemac::olm::{Account, PreKeyMessage, Session};
+use vodozemac::{
+    Curve25519PublicKey,
+    olm::{Account, PreKeyMessage, Session},
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::Prekeys;
@@ -196,20 +201,36 @@ pub fn check_generation(
 }
 
 /// The custom value a store keeps once an account with prekeys was saved in
-/// it. A build without the feature rewrites the account without them but
-/// never touches this value: an account loaded without prekeys where it is
-/// set was rewritten so, and is treated as restored (its prekeys need
-/// retiring). A restore of the whole store restores this value too, so it
-/// tells nothing about that case.
+/// it. A build without the feature rewrites the account without them (and
+/// without what it kept, [`crate::prekeys::Kept`]) but never touches this
+/// value: an account loaded without prekeys where it is set lost them for
+/// certain, and gets new ones at once, as an account new to the prekeys
+/// does. A restore of the whole store restores this value too, so it tells
+/// nothing about that case.
 pub const PREKEYS_MARK: &str = "x-hybrid-olm.prekeys";
+
+/// The most events kept in the account's pickle ([`Pending`]), and their
+/// most bytes (each event as received, plus a first message's plaintext).
+/// Every write of the account rewrites them, so they stay small: a first
+/// message found while they are full is not accepted (it is held, as for an
+/// unknown device, and retried at the next sync, once they were handled),
+/// and a later event of the same write is reported undecryptable. One
+/// first message can take them past the byte bound by its own size.
+pub const KEPT_MAX: (usize, usize) = (32, 512 * 1024);
+/// A kept first message older than this is given up (released
+/// undecryptable and forgotten) at the first handling attempt that fails,
+/// across restarts; a younger one after 3 failed attempts in one process.
+pub const KEPT_GIVE_UP_SECS: u64 = 24 * 3600;
+/// Handling attempts of a kept first message in one process before it is
+/// given up.
+pub const KEPT_TRIES: u8 = 3;
 
 /// A to-device event whose handling waits for the write of the sync it
 /// arrived in, kept in the account's pickle (`PickledAccount::hybrid_kept`)
 /// so that it is stored by that same write: a first message's content
-/// (decrypted, its session already stored with it) or a later message of a
-/// session that write accepts (not decrypted yet). Removed by the write
-/// after the one that handled it; a crash or a refused write in between
-/// handles it again (at least once, never lost).
+/// (decrypted, its session already stored with it), or a later event of the
+/// same sender in that sync (not decrypted yet). Removed by a write of the
+/// account after it was handled.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Pending {
     /// How many events of its sync came out before it.
@@ -220,13 +241,86 @@ pub struct Pending {
     /// What it decrypted to, for a first message.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decrypted: Option<Decrypted>,
+    /// When it was kept, in seconds since the epoch.
+    #[serde(default)]
+    pub since: u64,
 }
 
 impl Pending {
+    /// An event kept at position `at` of its sync, now.
+    pub fn new(at: usize, event: &str, decrypted: Option<Decrypted>) -> Self {
+        let since = MilliSecondsSinceUnixEpoch::now().as_secs().into();
+        Self {
+            at,
+            event: event.to_owned(),
+            decrypted,
+            since,
+        }
+    }
+
     /// The event as it arrived.
     pub fn event(&self) -> Option<Box<RawValue>> {
         RawValue::from_string(self.event.clone()).ok()
     }
+
+    /// The mark that a first message's content was handled: the caller's
+    /// message hash type (`OlmMessageHash`), saved with what handling it
+    /// changed, in the same store save, so that a later attempt (after a
+    /// restart, or by another process on the store) releases it without
+    /// handling it again. Its own message hash under another sender name.
+    pub fn handled_mark<H: DeserializeOwned>(&self) -> Option<H> {
+        let mut hash: serde_json::Value =
+            serde_json::from_str(&self.decrypted.as_ref()?.message_hash).ok()?;
+        let sender = hash.get("sender_key")?.as_str()?;
+        hash["sender_key"] = format!("x-hybrid-olm.handled:{sender}").into();
+        serde_json::from_value(hash).ok()
+    }
+
+    /// A first message's content back, as the caller's types: the
+    /// decrypted event, it as raw JSON, the message hash, the encryption
+    /// info, the handled mark ([`Pending::handled_mark`]), the sender's key
+    /// and the session's id.
+    pub fn restore<E, H, I>(&self) -> Option<Restored<E, H, I>>
+    where
+        E: DeserializeOwned,
+        H: DeserializeOwned,
+        I: DeserializeOwned,
+    {
+        let d = self.decrypted.as_ref()?;
+        let (event, raw, message_hash, encryption_info) = d.parts()?;
+        Some(Restored {
+            event,
+            raw,
+            message_hash,
+            encryption_info,
+            handled: self.handled_mark()?,
+            sender_key: Curve25519PublicKey::from_base64(&d.sender_key).ok()?,
+            session_id: d.session_id.clone(),
+        })
+    }
+
+    fn bytes(&self) -> usize {
+        self.event.len() + self.decrypted.as_ref().map_or(0, |d| d.plaintext.len())
+    }
+}
+
+/// A kept first message's content ([`Pending::restore`]).
+#[allow(missing_debug_implementations)]
+pub struct Restored<E, H, I> {
+    /// The decrypted event.
+    pub event: E,
+    /// It as raw JSON.
+    pub raw: Box<RawValue>,
+    /// Its message hash.
+    pub message_hash: H,
+    /// Its encryption info.
+    pub encryption_info: I,
+    /// The mark that it was handled.
+    pub handled: H,
+    /// The sender's key.
+    pub sender_key: Curve25519PublicKey,
+    /// The session it opened.
+    pub session_id: String,
 }
 
 impl std::fmt::Debug for Pending {
@@ -295,13 +389,27 @@ impl Decrypted {
 }
 
 impl Prekeys {
-    /// Keeps `pending` in the account until it is handled.
-    pub fn hold_pending(&mut self, pending: Pending) {
-        self.kept.pending.push(pending);
+    /// Whether the kept events reached [`KEPT_MAX`]: no first message is
+    /// accepted until they were handled.
+    pub fn kept_full(&self) -> bool {
+        let pending = &self.kept.pending;
+        let bytes: usize = pending.iter().map(Pending::bytes).sum();
+        pending.len() >= KEPT_MAX.0 || bytes >= KEPT_MAX.1
     }
 
-    /// The events waiting to be decrypted, taken out (a sync processes them
-    /// first, and its write removes them).
+    /// Keeps `pending` in the account until it is handled. A first message's
+    /// content is always kept (its session is in the same write); another
+    /// event only below [`KEPT_MAX`] (`false`: not kept).
+    pub fn keep(&mut self, pending: Pending) -> bool {
+        let kept = pending.decrypted.is_some() || !self.kept_full();
+        if kept {
+            self.kept.pending.push(pending);
+        }
+        kept
+    }
+
+    /// The events waiting to be decrypted, in the order they arrived, taken
+    /// out (a sync processes them first, and its write removes them).
     pub fn take_pending_events(&mut self) -> Vec<Box<RawValue>> {
         let (events, rest) = std::mem::take(&mut self.kept.pending)
             .into_iter()
@@ -329,12 +437,90 @@ impl Prekeys {
     }
 }
 
-/// How long a first message waits for its sender's device (step 9.1).
+/// What a pass over a sync carries until its write committed: the first
+/// messages it found to hold, the held ones it processes again, how many
+/// events came out before the one being processed, and the senders one of
+/// whose events it kept (their later events in the sync are kept too, so
+/// that each sender's events are handled and returned in the order they
+/// arrived). And the caller's `F`: what the pass's start released.
+#[derive(Debug)]
+pub struct Pass<T, F = ()> {
+    /// The first messages to hold ([`Held::settle`]).
+    pub holds: Vec<NewHold<T>>,
+    /// The held first messages it processes again ([`Held::due`]).
+    pub due: Due<T>,
+    /// Whether it processes events an earlier write kept undecrypted.
+    pub took: bool,
+    /// How many events came out before the one being processed.
+    pub at: usize,
+    /// What its start released.
+    pub first: F,
+    deferred: Vec<String>,
+}
+
+impl<T, F: Default> Default for Pass<T, F> {
+    fn default() -> Self {
+        Self {
+            holds: Vec::new(),
+            due: Due::default(),
+            took: false,
+            at: 0,
+            first: F::default(),
+            deferred: Vec::new(),
+        }
+    }
+}
+
+fn sender_of(event: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Sender {
+        sender: String,
+    }
+    serde_json::from_str::<Sender>(event).ok().map(|s| s.sender)
+}
+
+impl<T, F> Pass<T, F> {
+    /// The sender of `event` (JSON) had an event kept in this pass.
+    pub fn defer(&mut self, event: &str) {
+        if let Some(sender) = sender_of(event)
+            && !self.deferred.contains(&sender)
+        {
+            self.deferred.push(sender);
+        }
+    }
+
+    /// Whether `event` (JSON) comes after a kept event of its sender, and so
+    /// is to be kept too.
+    pub fn defers(&self, event: &str) -> bool {
+        sender_of(event).is_some_and(|s| self.deferred.contains(&s))
+    }
+
+    /// Whether this pass holds a first message from `user`.
+    pub fn holds_for(&self, user: &UserId) -> bool {
+        self.holds.iter().any(|h| h.user == user)
+    }
+}
+
+/// How long a first message waits for its sender's device (step 9.1), by
+/// the wall clock: a clock set back lengthens the wait (within the bounds),
+/// one set forward ends it at once.
 pub const HOLD_SECS: u64 = 60;
-/// The most first messages held for one sender, and their most bytes.
-pub const HOLD_PER_SENDER: (usize, usize) = (8, 256 * 1024);
-/// The most first messages held in all, and their most bytes.
-pub const HOLD_IN_ALL: (usize, usize) = (64, 2 * 1024 * 1024);
+/// The most first messages held for one user, and their most bytes. The
+/// unit is the user, not the device: the device's key is the sender's to
+/// choose before the device is known. A new device's first burst is a room
+/// key for each of its rooms, each a pre-key message of about 3 KB (Olm
+/// plus `x.kem`): 256 covers a user in that many encrypted rooms within
+/// 1 MiB, which is the real bound. Past either, that user's newest held
+/// message goes.
+pub const HOLD_PER_USER: (usize, usize) = (256, 1024 * 1024);
+/// The most first messages held for the users of one server, and their most
+/// bytes: past either, the newest message of that server's user holding
+/// the most goes.
+pub const HOLD_PER_SERVER: (usize, usize) = (512, 4 * 1024 * 1024);
+/// The most first messages held in all, and their most bytes: past either,
+/// the newest message of the user holding the most goes, so that no user
+/// evicts another's messages while holding more than them.
+pub const HOLD_IN_ALL: (usize, usize) = (1024, 8 * 1024 * 1024);
 
 /// A first message to hold, found during a sync's pass: held once that
 /// pass's write committed ([`Held::settle`]).
@@ -357,18 +543,22 @@ struct Entry<T> {
     hold: NewHold<T>,
 }
 
-/// First messages whose sender's device the store does not hold yet (step
-/// 9.1), until a device of the sender with the message's key is stored or
-/// [`HOLD_SECS`] passed. Bounded: [`HOLD_PER_SENDER`] and [`HOLD_IN_ALL`];
-/// past either, the oldest goes (reported undecryptable). In memory only: a
-/// restart drops them. Changes only when a sync's write committed
-/// ([`Held::settle`]), so a pass that is processed again sees the same.
-/// Also whether this process has seen its writes refused (`contended`):
-/// then each sync first checks for a newer stored account.
+/// A machine's hybrid state in memory. First messages whose sender's
+/// device the store does not hold yet (step 9.1), until a device of the
+/// sender with the message's key is stored or [`HOLD_SECS`] passed: bounded
+/// by [`HOLD_PER_USER`], [`HOLD_PER_SERVER`] and [`HOLD_IN_ALL`], past which
+/// a message goes (reported undecryptable); changed only when a sync's
+/// write committed ([`Held::settle`]), so a pass that is processed again
+/// sees the same; dropped by a restart. The kept first messages this
+/// process released (never released again by it) and its failed attempts
+/// at them. And whether this process has seen its writes refused
+/// (`contended`): then each sync first checks for a newer stored account.
 #[derive(Debug)]
 pub struct Held<T> {
     entries: Vec<Entry<T>>,
     next: u64,
+    released: Vec<String>,
+    tries: Vec<(String, u8)>,
     /// A write of this process was refused by the generation check.
     pub contended: bool,
 }
@@ -378,6 +568,8 @@ impl<T> Default for Held<T> {
         Self {
             entries: Vec::new(),
             next: 0,
+            released: Vec::new(),
+            tries: Vec::new(),
             contended: false,
         }
     }
@@ -416,11 +608,10 @@ impl<T: Clone> Held<T> {
         waiting
     }
 
-    /// Whether a first message from `user`'s device with `sender_key` is
-    /// held: that user's devices were asked for already.
-    pub fn holds_for(&self, user: &UserId, sender_key: &str) -> bool {
-        let mut holds = self.entries.iter().map(|e| &e.hold);
-        holds.any(|h| h.user == user && h.sender_key == sender_key)
+    /// Whether a first message from `user` is held: that user's devices
+    /// were asked for already, and are not asked for again while it is.
+    pub fn holds_for(&self, user: &UserId) -> bool {
+        self.entries.iter().any(|e| e.hold.user == user)
     }
 
     /// At the start of a sync: the events whose sender and key are now in
@@ -445,8 +636,8 @@ impl<T: Clone> Held<T> {
 
     /// Once the sync's write committed: what it processed again (`due`)
     /// goes, and what it found to hold (`holds`) is held, from when it was
-    /// first held if it was held before. Returns what the bounds drop, the
-    /// oldest first: report it undecryptable.
+    /// first held if it was held before. Returns what the bounds drop:
+    /// report it undecryptable.
     pub fn settle(&mut self, due: &Due<T>, holds: Vec<NewHold<T>>, now: u64) -> Vec<T> {
         let mut gone = Vec::new();
         self.entries.retain(|e| {
@@ -476,23 +667,94 @@ impl<T: Clone> Held<T> {
         self.trim()
     }
 
+    /// Drops messages until every bound holds: each time the newest message
+    /// of the user holding the most (by count, or by bytes when a byte
+    /// bound is exceeded) among those the exceeded bound covers.
     fn trim(&mut self) -> Vec<T> {
-        let bytes = |e: &Entry<T>| e.hold.key.len();
         let mut dropped = Vec::new();
-        loop {
-            let over_sender = self.entries.iter().position(|e| {
-                let same = self.entries.iter().filter(|o| o.hold.user == e.hold.user);
-                let (n, b) = same.fold((0, 0), |(n, b), o| (n + 1, b + bytes(o)));
-                n > HOLD_PER_SENDER.0 || b > HOLD_PER_SENDER.1
-            });
-            let total: usize = self.entries.iter().map(bytes).sum();
-            let over_all = self.entries.len() > HOLD_IN_ALL.0 || total > HOLD_IN_ALL.1;
-            match (over_sender, over_all) {
-                (Some(i), _) => dropped.push(self.entries.remove(i).hold.event),
-                (None, true) => dropped.push(self.entries.remove(0).hold.event),
-                (None, false) => return dropped,
-            }
+        while let Some(i) = self.victim() {
+            dropped.push(self.entries.remove(i).hold.event);
         }
+        dropped
+    }
+
+    fn victim(&self) -> Option<usize> {
+        type Totals<K> = BTreeMap<K, (usize, usize)>;
+        let (mut users, mut servers) = (Totals::<&UserId>::new(), Totals::<&ServerName>::new());
+        let mut all = (0, 0);
+        for e in &self.entries {
+            let add = |t: &mut (usize, usize)| *t = (t.0 + 1, t.1 + e.hold.key.len());
+            add(users.entry(&e.hold.user).or_default());
+            add(servers.entry(e.hold.user.server_name()).or_default());
+            add(&mut all);
+        }
+        // Over a bound: by bytes (`true`) only when not by count.
+        let over = |(n, b): (usize, usize), (max_n, max_b): (usize, usize)| {
+            (n > max_n || b > max_b).then_some(n <= max_n)
+        };
+        let user = users
+            .iter()
+            .find_map(|(u, t)| Some((*u, over(*t, HOLD_PER_USER)?)));
+        let server = servers
+            .iter()
+            .find_map(|(s, t)| Some((*s, over(*t, HOLD_PER_SERVER)?)));
+        let (scope, by_bytes): (Box<dyn Fn(&Entry<T>) -> bool>, bool) = match (user, server) {
+            (Some((user, by)), _) => (Box::new(move |e| e.hold.user == user), by),
+            (None, Some((server, by))) => {
+                (Box::new(move |e| e.hold.user.server_name() == server), by)
+            }
+            (None, None) => (Box::new(|_| true), over(all, HOLD_IN_ALL)?),
+        };
+        let weight = |e: &Entry<T>| {
+            let (n, b) = users[&*e.hold.user];
+            if by_bytes { b } else { n }
+        };
+        let candidates = self.entries.iter().enumerate().filter(|(_, e)| scope(e));
+        candidates
+            .max_by_key(|(_, e)| (weight(e), e.since, e.id))
+            .map(|(i, _)| i)
+    }
+}
+
+impl<T> Held<T> {
+    /// Of the kept first messages `all` (the stored account's), those this
+    /// process has not released yet; forgets what it noted of any no longer
+    /// kept.
+    pub fn to_release(&mut self, all: &[Pending]) -> Vec<Pending> {
+        let kept = |event: &String| all.iter().any(|p| p.event == *event);
+        self.released.retain(kept);
+        self.tries.retain(|(event, _)| kept(event));
+        let fresh = all.iter().filter(|p| !self.released.contains(&p.event));
+        fresh.cloned().collect()
+    }
+
+    /// Of `all`, those this process released and that are still kept: to
+    /// forget.
+    pub fn unforgotten(&self, all: &[Pending]) -> Vec<Pending> {
+        let done = all.iter().filter(|p| self.released.contains(&p.event));
+        done.cloned().collect()
+    }
+
+    /// An attempt at handling `pending` ended at `now`, successfully or not
+    /// (`ok`): whether to release it, as handled or else as undecryptable.
+    /// A failed one is given up (released) after [`KEPT_TRIES`] failed
+    /// attempts in this process, or at once once older than
+    /// [`KEPT_GIVE_UP_SECS`]. A released one is never released again by this
+    /// process.
+    pub fn attempted(&mut self, pending: &Pending, ok: bool, now: u64) -> bool {
+        let at = self.tries.iter().position(|(e, _)| *e == pending.event);
+        let tries = at.map_or(0, |at| self.tries[at].1) + 1;
+        let old = now.saturating_sub(pending.since) > KEPT_GIVE_UP_SECS;
+        if ok || tries >= KEPT_TRIES || old {
+            self.tries.retain(|(event, _)| *event != pending.event);
+            self.released.push(pending.event.clone());
+            return true;
+        }
+        match at {
+            Some(at) => self.tries[at].1 = tries,
+            None => self.tries.push((pending.event.clone(), tries)),
+        }
+        false
     }
 }
 
@@ -622,10 +884,7 @@ mod tests {
     fn a_held_message_is_retried_once_its_device_is_known_until_its_time_runs_out() {
         let mut held = Held::default();
         held.settle(&Due::default(), vec![hold("@a:x", "a", 1)], 100);
-        assert!(held.holds_for(user_id!("@a:x"), "key of @a:x"));
-        assert!(
-            !held.holds_for(user_id!("@a:x"), "other") && !held.holds_for(user_id!("@b:x"), "")
-        );
+        assert!(held.holds_for(user_id!("@a:x")) && !held.holds_for(user_id!("@b:x")));
         assert_eq!(held.waiting(), ready("@a:x"));
         // Not retried while no device with its key is stored.
         let due = held.due(130, &[]);
@@ -655,39 +914,91 @@ mod tests {
         assert!(held.due(HOLD_SECS + 1, &[]).expired.is_empty());
     }
 
+    fn holds(user: &str, n: usize, bytes: usize) -> Vec<NewHold<String>> {
+        let name = user.trim_start_matches('@');
+        (0..n)
+            .map(|i| hold(user, &format!("{name}/{i:04}"), bytes))
+            .collect()
+    }
+
+    fn held_by(dropped: &[String], user: &str) -> usize {
+        let name = format!("{}/", user.trim_start_matches('@'));
+        dropped.iter().filter(|d| d.starts_with(&name)).count()
+    }
+
     #[test]
-    fn the_bounds_drop_the_oldest_and_report_it() {
+    fn a_user_holds_a_new_devices_burst_and_past_the_bounds_loses_its_newest() {
+        // A burst of room keys from a new device: all held.
         let mut held = Held::default();
-        let (n, bytes) = HOLD_PER_SENDER;
-        let one: Vec<_> = (0..n + 2)
-            .map(|i| hold("@a:x", &format!("a{i:02}"), 1))
-            .collect();
-        let dropped = held.settle(&Due::default(), one, 0);
-        assert_eq!(dropped, ["a00", "a01"], "per sender, by count");
-        let others = (0..HOLD_IN_ALL.0).map(|i| hold(&format!("@u{i}:x"), &format!("u{i}"), 1));
-        let dropped = held.settle(&Due::default(), others.collect(), 2);
-        assert_eq!(dropped.len(), n, "in all, by count: the oldest go first");
-        assert!(dropped.iter().all(|d| d.starts_with('a')));
+        let burst = holds("@a:x", HOLD_PER_USER.0, 3 * 1024);
+        assert!(held.settle(&Due::default(), burst, 0).is_empty());
+        // Past the count: that user's newest go, not its oldest.
+        let dropped = held.settle(&Due::default(), holds("@a:y", 1, 1), 1);
+        assert!(dropped.is_empty(), "another user, another server");
+        let more = vec![hold("@a:x", "a:x/late", 1)];
+        assert_eq!(held.settle(&Due::default(), more, 2), ["a:x/late"]);
+        // Past the bytes: the user's newest too.
         let mut held = Held::default();
-        let half = bytes / 2 + 1;
-        held.settle(&Due::default(), vec![hold("@a:x", "a", half)], 0);
-        let dropped = held.settle(&Due::default(), vec![hold("@a:x", "b", half)], 1);
-        assert_eq!(dropped, ["a"], "per sender, by bytes: the oldest goes");
-        let mut held = Held::default();
-        let big = (0..9).map(|i| hold(&format!("@v{i}:x"), &format!("v{i}"), HOLD_PER_SENDER.1));
-        assert_eq!(
-            held.settle(&Due::default(), big.collect(), 0).len(),
-            1,
-            "in all, by bytes"
-        );
+        let half = HOLD_PER_USER.1 / 2 + 1;
+        held.settle(&Due::default(), vec![hold("@a:x", "first", half)], 0);
+        let dropped = held.settle(&Due::default(), vec![hold("@a:x", "second", half)], 1);
+        assert_eq!(dropped, ["second"]);
         // The same event held twice is one entry.
         let mut held = Held::default();
-        held.settle(
-            &Due::default(),
-            vec![hold("@a:x", "a", 1), hold("@a:x", "a", 1)],
-            0,
-        );
+        let twice = vec![hold("@a:x", "a", 1), hold("@a:x", "a", 1)];
+        held.settle(&Due::default(), twice, 0);
         assert_eq!(held.due(1, &ready("@a:x")).retry.len(), 1);
+    }
+
+    #[test]
+    fn past_a_shared_bound_the_user_holding_the_most_loses_its_newest() {
+        // One server: its users share its bound, and the one holding the
+        // most pays, whoever came last.
+        let mut held = Held::default();
+        let (n, _) = HOLD_PER_SERVER;
+        held.settle(&Due::default(), holds("@big:s", 200, 1), 0);
+        held.settle(&Due::default(), holds("@mid:s", 150, 1), 1);
+        let dropped = held.settle(&Due::default(), holds("@new:s", n - 350 + 10, 1), 2);
+        assert_eq!(dropped.len(), 10);
+        assert_eq!(held_by(&dropped, "@big:s"), 10, "{dropped:?}");
+        assert!(
+            dropped.contains(&"big:s/0199".to_owned()),
+            "its newest first"
+        );
+        // In all: many servers; a flooding user cannot push the others out
+        // while it holds more than they do, and then all share the loss.
+        let mut held = Held::default();
+        let (n, _) = HOLD_IN_ALL;
+        for s in 0..9 {
+            held.settle(&Due::default(), holds(&format!("@u:s{s}"), 100, 1), 0);
+        }
+        let flood = holds("@flood:f", HOLD_PER_USER.0, 1);
+        let dropped = held.settle(&Due::default(), flood, 1);
+        let over = 900 + HOLD_PER_USER.0 - n;
+        assert_eq!(dropped.len(), over);
+        assert_eq!(held_by(&dropped, "@flood:f"), over);
+        // Then the loss is shared: every user keeps as many, give or take one.
+        let more = (0..9).flat_map(|s| holds(&format!("@v:s{s}"), 100, 1));
+        assert_eq!(held.settle(&Due::default(), more.collect(), 2).len(), 900);
+        let mut kept = BTreeMap::<&UserId, usize>::new();
+        for e in &held.entries {
+            *kept.entry(&e.hold.user).or_default() += 1;
+        }
+        let (min, max) = (kept.values().min(), kept.values().max());
+        assert_eq!((kept.len(), min, max), (19, Some(&53), Some(&54)));
+        // By bytes: the user holding the most bytes, not the most messages.
+        let mut held = Held::default();
+        let big = HOLD_PER_USER.1 - 2048;
+        for u in 0..4 {
+            held.settle(&Due::default(), holds(&format!("@few{u}:b"), 1, big), 0);
+        }
+        let dropped = held.settle(&Due::default(), holds("@many:b", 100, 1024), 1);
+        assert_eq!(dropped, ["few3:b/0000"]);
+    }
+
+    fn content(plaintext: &str) -> Decrypted {
+        let hash = json!({"sender_key": "k", "hash": "h"});
+        Decrypted::new(plaintext, ("k".into(), "s".into()), &hash, &7)
     }
 
     #[test]
@@ -695,31 +1006,17 @@ mod tests {
         let account = Account::new();
         let mut prekeys = Prekeys::new(&mut Account::from_pickle(account.pickle()), now());
         let raw = |s: &str| format!(r#"{{"e":"{s}"}}"#);
-        let content = Decrypted {
-            plaintext: r#"{"type":"m.dummy"}"#.into(),
-            sender_key: String::new(),
-            session_id: String::new(),
-            message_hash: r#"{"h": 1}"#.into(),
-            encryption_info: "7".into(),
-        };
-        prekeys.hold_pending(Pending {
-            at: 0,
-            event: raw("a"),
-            decrypted: Some(content),
-        });
-        prekeys.hold_pending(Pending {
-            at: 1,
-            event: raw("b"),
-            decrypted: None,
-        });
+        let c = Some(content(r#"{"type":"m.dummy"}"#));
+        assert!(prekeys.keep(Pending::new(0, &raw("a"), c)));
+        assert!(prekeys.keep(Pending::new(1, &raw("b"), None)));
         assert!(prekeys.has_pending_events());
         let contents = prekeys.pending_contents();
         assert_eq!(contents.len(), 1);
         let d = contents[0].decrypted.as_ref().unwrap();
         let (e, r, h, i): (serde_json::Value, _, serde_json::Value, u8) = d.parts().unwrap();
         assert_eq!(
-            (e["type"].as_str(), h["h"].as_u64(), i),
-            (Some("m.dummy"), Some(1), 7)
+            (e["type"].as_str(), h["hash"].as_str(), i),
+            (Some("m.dummy"), Some("h"), 7)
         );
         assert_eq!(r.get(), d.plaintext);
         assert_eq!(prekeys.take_pending_events().len(), 1);
@@ -727,6 +1024,94 @@ mod tests {
         assert_eq!(prekeys.pending_contents().len(), 1);
         prekeys.forget_pending(&contents);
         assert!(prekeys.pending_contents().is_empty());
+    }
+
+    #[test]
+    fn a_kept_content_restores_with_its_handled_mark() {
+        type R = Restored<serde_json::Value, serde_json::Value, u8>;
+        let key = Account::new().curve25519_key().to_base64();
+        let mut d = content(r#"{"type":"m.dummy"}"#);
+        d.sender_key = key.clone();
+        let p = Pending::new(3, "{}", Some(d));
+        let r: R = p.restore().unwrap();
+        assert_eq!(r.message_hash, json!({"sender_key": "k", "hash": "h"}));
+        assert_eq!(
+            r.handled,
+            json!({"sender_key": "x-hybrid-olm.handled:k", "hash": "h"})
+        );
+        assert!(p.since > 0 && r.session_id == "s" && r.encryption_info == 7);
+        assert_eq!(
+            (r.sender_key.to_base64(), r.event["type"].as_str()),
+            (key, Some("m.dummy"))
+        );
+        // Not restored: no content, or a sender key that is not one.
+        assert!(
+            Pending::new(0, "{}", None)
+                .restore::<(), (), ()>()
+                .is_none()
+        );
+        let p = Pending::new(0, "{}", Some(content("{}")));
+        assert!(
+            p.restore::<serde_json::Value, serde_json::Value, u8>()
+                .is_none()
+        );
+        assert!(p.handled_mark::<serde_json::Value>().is_some());
+    }
+
+    #[test]
+    fn the_kept_events_are_bounded_and_a_content_is_never_refused() {
+        let account = Account::new();
+        let mut prekeys = Prekeys::new(&mut Account::from_pickle(account.pickle()), now());
+        for i in 0..KEPT_MAX.0 - 1 {
+            assert!(prekeys.keep(Pending::new(i, &format!("{i}"), None)));
+        }
+        assert!(!prekeys.kept_full());
+        assert!(prekeys.keep(Pending::new(0, "last", None)));
+        assert!(prekeys.kept_full());
+        assert!(!prekeys.keep(Pending::new(0, "refused", None)));
+        assert!(prekeys.keep(Pending::new(0, "content", Some(content("{}")))));
+        // By bytes too.
+        let mut prekeys = Prekeys::new(&mut Account::from_pickle(account.pickle()), now());
+        let big = "x".repeat(KEPT_MAX.1);
+        assert!(prekeys.keep(Pending::new(0, &big, None)));
+        assert!(prekeys.kept_full() && !prekeys.keep(Pending::new(0, "1", None)));
+    }
+
+    #[test]
+    fn a_senders_later_events_are_deferred_once_one_was_kept() {
+        let mut pass: Pass<String> = Pass::default();
+        let from = |s: &str| json!({"sender": s, "type": "m.room.encrypted"}).to_string();
+        assert!(!pass.defers(&from("@a:x")));
+        pass.defer(&from("@a:x"));
+        pass.defer(&from("@a:x"));
+        assert!(pass.defers(&from("@a:x")) && !pass.defers(&from("@b:x")));
+        assert!(!pass.defers("not json"));
+        assert!(!pass.holds_for(user_id!("@a:x")));
+        pass.holds.push(hold("@a:x", "a", 1));
+        assert!(pass.holds_for(user_id!("@a:x")));
+    }
+
+    #[test]
+    fn a_kept_message_is_released_once_per_process_and_given_up_after_its_tries() {
+        let mut held: Held<String> = Held::default();
+        let (a, b) = (Pending::new(0, "a", None), Pending::new(1, "b", None));
+        let all = [a.clone(), b.clone()];
+        let ids = |p: Vec<Pending>| p.into_iter().map(|p| p.event).collect::<Vec<_>>();
+        assert_eq!(ids(held.to_release(&all)), ["a", "b"]);
+        assert!(held.attempted(&a, true, a.since));
+        // Released, its forget refused: never released again, forgotten.
+        assert_eq!(ids(held.to_release(&all)), ["b"]);
+        assert_eq!(ids(held.unforgotten(&all)), ["a"]);
+        for _ in 1..KEPT_TRIES {
+            assert!(!held.attempted(&b, false, b.since));
+        }
+        assert!(held.attempted(&b, false, b.since), "given up");
+        assert!(held.to_release(&all).is_empty());
+        // Once forgotten, nothing remains noted.
+        assert!(held.to_release(&[]).is_empty() && held.unforgotten(&all).is_empty());
+        // An old one is given up at its first failure, across restarts.
+        let mut held: Held<String> = Held::default();
+        assert!(held.attempted(&a, false, a.since + KEPT_GIVE_UP_SECS + 1));
     }
 
     fn now() -> ruma::MilliSecondsSinceUnixEpoch {

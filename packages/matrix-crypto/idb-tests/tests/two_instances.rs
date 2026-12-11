@@ -433,23 +433,24 @@ async fn a_write_from_a_second_instance_holding_a_replaced_state_stores_nothing_
 
 // ---- a failure after the check ---------------------------------------------------------
 
-/// Makes the next `put` of this page's IndexedDB fail, once: `sync` throws
+/// Makes a later `put` of this page's IndexedDB fail, once: `sync` throws
 /// when the request into object store `store` is made; `async` turns the put
-/// of the account into an `add`, which fails when the request runs (the key
-/// exists), after the check.
-fn fail_next_put(mode: &str, store: &str) {
+/// of the account after the next `skip` into an `add`, which fails when the
+/// request runs (the key exists), after the check.
+fn fail_next_put(mode: &str, store: &str, skip: usize) {
     let js = format!(
         r#"(function() {{
   const P = IDBObjectStore.prototype;
   if (!P.__put) P.__put = P.put;
   globalThis.__failMode = "{mode}";
   globalThis.__failStore = "{store}";
+  globalThis.__failSkip = {skip};
   P.put = function(value, key) {{
     if (globalThis.__failMode === "sync" && this.name === globalThis.__failStore) {{
       globalThis.__failMode = null;
       throw new DOMException("injected", "DataError");
     }}
-    if (globalThis.__failMode === "async" && key === "account") {{
+    if (globalThis.__failMode === "async" && key === "account" && globalThis.__failSkip-- === 0) {{
       globalThis.__failMode = null;
       return this.add(value, key);
     }}
@@ -467,7 +468,7 @@ async fn failing_write(name: &str, mode: &str, store_name: &str) {
     let account = store.load_account().await.unwrap().unwrap();
     let before = generation(&store).await;
     let (changes, key, room_key, request) = change_set(account, "failed").await;
-    fail_next_put(mode, store_name);
+    fail_next_put(mode, store_name, 0);
     assert!(
         store.save_changes(changes).await.is_err(),
         "the write failed"
@@ -550,5 +551,60 @@ async fn two_tabs_given_the_same_first_message_at_once_accept_it_once() {
     let mut all: Vec<String> = one.into_iter().chain(two).collect();
     all.sort();
     assert_eq!(all, ["m.room_key", "utd"], "accepted exactly once");
+    assert_eq!(sessions(&store, &alice.curve25519()).await, 1);
+}
+
+// ---- a first message's content kept until its write committed -------------------------
+
+/// How many events the stored account keeps.
+async fn kept(store: &IndexeddbCryptoStore) -> usize {
+    let account = store.load_account().await.unwrap().unwrap();
+    account.pickle().hybrid_kept.pending.len()
+}
+
+/// Alice's first message to Bob of a type a sync keeps until its write
+/// committed (anything but a room key).
+async fn kept_first_message(alice: &Dev, bob: &Dev) -> Value {
+    let (user, device) = bob.ids;
+    let device = alice.machine.get_device(user, device, None);
+    let device = device.await.unwrap().unwrap();
+    let content = json!({ "n": 1 });
+    let strategy = matrix_sdk_crypto::CollectStrategy::AllDevices;
+    let raw = device.encrypt_event_raw("org.example.first", &content, strategy);
+    event(alice, raw.await.unwrap().json().get())
+}
+
+#[wasm_bindgen_test]
+async fn a_kept_content_whose_forget_is_refused_is_released_once_and_forgotten_later() {
+    let (store, bob, _, alice, _) = two_tabs("hybrid_refused_forget").await;
+    let first = kept_first_message(&alice, &bob).await;
+    // The sync's write lands; the forget after the release is refused.
+    fail_next_put("async", "", 1);
+    assert_eq!(sync(&bob.machine, &[first]).await, ["org.example.first"]);
+    assert_eq!(kept(&store).await, 1);
+    // The next sync forgets it, and does not release it again.
+    assert!(sync(&bob.machine, &[]).await.is_empty());
+    assert_eq!(kept(&store).await, 0);
+    assert_eq!(sessions(&store, &alice.curve25519()).await, 1);
+}
+
+#[wasm_bindgen_test]
+async fn a_kept_content_survives_a_second_tab_writing_between_the_write_and_the_forget() {
+    let (store, bob, other, alice, _) = two_tabs("hybrid_kept_second_tab").await;
+    let first = kept_first_message(&alice, &bob).await;
+    // The first tab's forget is refused; the other tab writes the account
+    // before the first tab tries again.
+    fail_next_put("async", "", 1);
+    assert_eq!(sync(&bob.machine, &[first]).await, ["org.example.first"]);
+    assert_eq!(kept(&store).await, 1);
+    // The other tab, another process, releases it too (README), and
+    // forgets it; the first tab neither releases it again nor fails.
+    assert_eq!(sync(&other, &[]).await, ["org.example.first"]);
+    assert_eq!(kept(&store).await, 0);
+    let settings = untrusted();
+    let again = bob.machine.receive_sync_changes(changes(&[]), &settings);
+    assert!(kinds(&again.await.unwrap().0).is_empty());
+    assert!(sync(&other, &[]).await.is_empty());
+    assert_eq!(kept(&store).await, 0);
     assert_eq!(sessions(&store, &alice.curve25519()).await, 1);
 }
