@@ -572,6 +572,26 @@ impl<K: Kem> PrekeyStore<K> {
         Ok(())
     }
 
+    /// Known-answer builds only: holds `seed` under the chosen `key_id`, as
+    /// a one-time or a (current) last-resort prekey, so that a handshake
+    /// vector's prekey can be put through [`crate::create_inbound`]'s steps.
+    #[cfg(feature = "kat")]
+    pub(crate) fn kat_insert(
+        &mut self,
+        key_id: &str,
+        seed: &[u8; crate::kem::SEED_LEN],
+        last_resort: bool,
+        fallback_key: Curve25519PublicKey,
+    ) {
+        let reusable = last_resort.then(|| Reusable {
+            fallback_key,
+            used: false,
+            retired_at: None,
+            seen: HashSet::new(),
+        });
+        self.insert(key_id.to_owned(), seed_box_from(seed), 0, reusable);
+    }
+
     /// A copy of this store (seeds copied heap to heap).
     pub(crate) fn duplicate(&self) -> Self {
         Self {

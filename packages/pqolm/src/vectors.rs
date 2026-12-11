@@ -9,10 +9,14 @@
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
+use vodozemac::olm::{Account, OlmMessage, PreKeyMessage, Session};
+use vodozemac::{Curve25519PublicKey, Curve25519SecretKey};
+use zeroize::Zeroizing;
 
 use crate::kat;
-use crate::kem::{DefaultKem, CIPHERTEXT_LEN, PUBLIC_LEN};
+use crate::kem::{DefaultKem, Kem, CIPHERTEXT_LEN, PUBLIC_LEN};
 use crate::schedule::{schedule, Party, Transcript};
+use crate::{inbound_core, outbound_core, Claimed, Error, Local, PrekeyStore, Randomness};
 
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
@@ -486,4 +490,182 @@ pub fn negative_vectors() -> Option<Vec<Value>> {
         out.push(Value::Object(v));
     }
     Some(out)
+}
+
+// ---- a positive vector through the handshake functions themselves -----------------
+
+/// The message the end-to-end check sends.
+pub const END_TO_END_MESSAGE: &str = "end to end";
+
+/// What [`end_to_end`] produced: both sessions as the handshake functions
+/// made them, and what the responder read for itself.
+pub struct EndToEnd {
+    /// The initiator's session, after encrypting [`END_TO_END_MESSAGE`].
+    pub outbound: Session,
+    /// The responder's session, after decrypting it.
+    pub inbound: Session,
+    /// The first message.
+    pub pre_key: PreKeyMessage,
+    /// `CT` as the initiator made it.
+    pub kem_ciphertext: Vec<u8>,
+    /// The responder's plaintext.
+    pub plaintext: Vec<u8>,
+    /// `LR` as the responder read it from its own prekey store.
+    pub kem_last_resort: bool,
+    /// `FB` as the responder derived it from its own account.
+    pub one_time_fallback: bool,
+    /// The initiator's ratchet seed (not part of a vector; fixed here).
+    pub ratchet: [u8; 32],
+}
+
+struct Fixed {
+    base: Zeroizing<[u8; 32]>,
+    m: Zeroizing<[u8; 32]>,
+    ratchet: Zeroizing<[u8; 32]>,
+}
+
+impl Randomness for Fixed {
+    fn base_key(&mut self) -> Result<Curve25519SecretKey, Error> {
+        Ok(Curve25519SecretKey::from_slice(&self.base))
+    }
+    fn kem_m(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
+        Ok(self.m.clone())
+    }
+    fn ratchet(&mut self) -> Result<Zeroizing<[u8; 32]>, Error> {
+        Ok(self.ratchet.clone())
+    }
+}
+
+/// An account whose identity key is `identity`, holding `one_time` as a
+/// one-time key or as its current fallback key. Built through vodozemac's
+/// own pickle format (pinned at 0.12.0), since an account cannot otherwise
+/// be given chosen keys.
+fn account_with(identity: &[u8; 32], one_time: Option<(&[u8; 32], bool)>) -> Option<Account> {
+    let signing: [u8; 32] = Sha256::digest(b"pqolm end-to-end signing key").into();
+    let (fallback, private) = match one_time {
+        Some((k, true)) => (
+            json!({ "key": k, "key_id": 0, "published": true }),
+            json!({}),
+        ),
+        Some((k, false)) => (Value::Null, json!({ "0": k })),
+        None => (Value::Null, json!({})),
+    };
+    let pickle = json!({
+        "diffie_hellman_key": identity,
+        "fallback_keys": { "fallback_key": fallback, "key_id": 1, "previous_fallback_key": null },
+        "one_time_keys": { "next_key_id": 1, "private_keys": private, "public_keys": {} },
+        "signing_key": { "Normal": signing },
+    });
+    Some(Account::from_pickle(serde_json::from_value(pickle).ok()?))
+}
+
+/// Runs a positive vector's input through the crate's own initiator and
+/// responder steps (the code behind [`crate::create_outbound`] and
+/// [`crate::create_inbound`]), with the vector's base key, `m`, identity
+/// keys, one-time key and prekey seed injected, and returns what they made.
+///
+/// Two things are substituted, because a vector cannot provide them: the
+/// randomness (the base key and `m` from the vector, the ratchet seed fixed
+/// here), and the two Ed25519 signing keys, which the vectors give as
+/// arbitrary 32-byte values with no secret behind them, so no account or
+/// signed device object can carry them; they enter the derivation exactly
+/// where the account's and the verified device's keys do. Everything else
+/// (which secret meets which public key, the transcript's fields, `LR` from
+/// the prekey store, `FB` from the account, the session set-up and the first
+/// message) is the shipped code.
+pub fn end_to_end(input: &Value) -> Option<EndToEnd> {
+    let s = |name: &str| input.get(name).and_then(Value::as_str);
+    let b = |name: &str| input.get(name).and_then(Value::as_bool);
+    let (ika, ikb, otk): ([u8; 32], [u8; 32], [u8; 32]) = (
+        unhex(input, "initiator_identity_secret")?,
+        unhex(input, "responder_identity_secret")?,
+        unhex(input, "one_time_secret")?,
+    );
+    let (eda, edb): ([u8; 32], [u8; 32]) = (
+        unhex(input, "initiator_ed25519_public")?,
+        unhex(input, "responder_ed25519_public")?,
+    );
+    let seed: [u8; 64] = unhex(input, "kem_seed")?;
+    let (kid, lr, fb) = (
+        s("kem_key_id")?,
+        b("kem_last_resort")?,
+        b("one_time_fallback")?,
+    );
+    let (ua, da, ub, db) = (
+        s("initiator_user_id")?,
+        s("initiator_device_id")?,
+        s("responder_user_id")?,
+        s("responder_device_id")?,
+    );
+    let ratchet: [u8; 32] = Sha256::digest(b"pqolm end-to-end ratchet").into();
+    let mut rng = Fixed {
+        base: Zeroizing::new(unhex(input, "base_secret")?),
+        m: Zeroizing::new(unhex(input, "kem_m")?),
+        ratchet: Zeroizing::new(ratchet),
+    };
+
+    let alice = account_with(&ika, None)?;
+    let bob = account_with(&ikb, Some((&otk, fb)))?;
+    let otk_public = Curve25519PublicKey::from(&Curve25519SecretKey::from_slice(&otk));
+    let mut store: PrekeyStore = PrekeyStore::default();
+    store.kat_insert(kid, &seed, lr, otk_public);
+    let kem_public = DefaultKem::public_from_seed(&seed);
+
+    // The initiator.
+    let (bob_ik, alice_ik) = (bob.curve25519_key(), alice.curve25519_key());
+    let local = Local {
+        user_id: ua,
+        device_id: da,
+        identity: alice.curve25519_secret_key(),
+        identity_public: alice_ik,
+        ed25519: eda,
+    };
+    let responder = Party {
+        user_id: ub,
+        device_id: db,
+        curve25519: bob_ik.as_bytes(),
+        ed25519: &edb,
+    };
+    let claimed = Claimed {
+        one_time_key: otk_public,
+        one_time_fallback: fb,
+        kem_key_id: kid,
+        kem_last_resort: lr,
+        kem_public: kem_public.as_slice(),
+    };
+    let (mut outbound, ct) =
+        outbound_core::<DefaultKem>(&local, responder, &claimed, &mut rng).ok()?;
+    let OlmMessage::PreKey(pre_key) = outbound.encrypt(END_TO_END_MESSAGE).ok()? else {
+        return None;
+    };
+
+    // The responder.
+    let initiator = Party {
+        user_id: ua,
+        device_id: da,
+        curve25519: alice_ik.as_bytes(),
+        ed25519: &eda,
+    };
+    let core = inbound_core(
+        &bob,
+        edb,
+        ub,
+        db,
+        &store,
+        initiator,
+        &pre_key,
+        kid,
+        ct.as_slice(),
+    )
+    .ok()?;
+    Some(EndToEnd {
+        outbound,
+        inbound: core.session,
+        pre_key,
+        kem_ciphertext: ct.to_vec(),
+        plaintext: core.plaintext.to_vec(),
+        kem_last_resort: core.kem_last_resort,
+        one_time_fallback: core.one_time_fallback,
+        ratchet,
+    })
 }
