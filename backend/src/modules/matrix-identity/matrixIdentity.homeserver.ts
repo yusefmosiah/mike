@@ -38,12 +38,21 @@ export interface HomeserverUser {
   deactivated: boolean;
   erased: boolean;
   locked: boolean;
+  suspended: boolean;
   shadowBanned: boolean;
   isGuest: boolean;
   appserviceId: string | null;
   userType: string | null;
   /** Creation time in milliseconds since the epoch, or null when not reported. */
   creationTimeMs: number | null;
+}
+
+/** What the homeserver publishes of an account's end-to-end keys. */
+export interface PublishedKeys {
+  /** Devices with uploaded device keys. */
+  deviceKeyCount: number;
+  /** Whether any cross-signing key (master, self-signing, user-signing) is published. */
+  crossSigning: boolean;
 }
 
 export interface HomeserverAdmin {
@@ -54,6 +63,8 @@ export interface HomeserverAdmin {
   getUser(userId: string): Promise<HomeserverResult<HomeserverUser>>;
   listDevices(userId: string): Promise<HomeserverResult<string[]>>;
   deleteDevices(userId: string, deviceIds: string[]): Promise<HomeserverResult<null>>;
+  /** The account's published keys, read with the admin service account's own token (`/keys/query`). */
+  queryKeys(userId: string): Promise<HomeserverResult<PublishedKeys>>;
 }
 
 export interface HomeserverAdminOptions {
@@ -187,6 +198,7 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
           deactivated: data.deactivated === true || data.deactivated === 1,
           erased: data.erased === true,
           locked: data.locked === true,
+          suspended: data.suspended === true,
           shadowBanned: data.shadow_banned === true || data.shadow_banned === 1,
           isGuest: data.is_guest === true || data.is_guest === 1,
           appserviceId: typeof data.appservice_id === "string" ? data.appservice_id : null,
@@ -216,6 +228,21 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
         body: { devices: deviceIds },
       });
       return result.ok ? { ok: true, data: null } : result;
+    },
+
+    async queryKeys(userId) {
+      const result = await call("POST", "/_matrix/client/v3/keys/query", {
+        ...admin,
+        body: { device_keys: { [userId]: [] } },
+      });
+      if (!result.ok) return result;
+      const section = (name: string) => asObject(result.data[name]);
+      const devices = asObject(section("device_keys")?.[userId]);
+      if (!section("device_keys")) return { ok: false, failure: { kind: "invalid_response" } };
+      const crossSigning = ["master_keys", "self_signing_keys", "user_signing_keys"].some(
+        (name) => asObject(section(name)?.[userId]) !== null,
+      );
+      return { ok: true, data: { deviceKeyCount: devices ? Object.keys(devices).length : 0, crossSigning } };
     },
   };
 }

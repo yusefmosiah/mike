@@ -56,6 +56,24 @@ beforeAll(async () => {
       }
       if (req.headers.authorization !== `Bearer ${ADMIN_TOKEN}`) return void send(res, 401, { errcode: "M_MISSING_TOKEN", error: LEAK });
       if (mode === "forbidden") return void send(res, 403, { errcode: "M_FORBIDDEN", error: LEAK });
+      if (url === "/_matrix/client/v3/keys/query" && req.method === "POST") {
+        const who = Object.keys((body?.device_keys as Record<string, unknown>) ?? {})[0] ?? "";
+        if (who === "@broken:home-a.test") return void send(res, 200, { failures: {} });
+        if (who === "@plain:home-a.test") return void send(res, 200, { device_keys: { [who]: {} }, failures: {} });
+        if (who === "@signed:home-a.test") {
+          return void send(res, 200, {
+            device_keys: { [who]: {} },
+            master_keys: { [who]: { user_id: who, usage: ["master"], keys: {} } },
+            failures: {},
+          });
+        }
+        return void send(res, 200, {
+          device_keys: { [who]: { AAA: { device_id: "AAA" }, BBB: { device_id: "BBB" } } },
+          master_keys: {},
+          self_signing_keys: {},
+          failures: {},
+        });
+      }
       const user = /^\/_synapse\/admin\/v2\/users\/([^/]+)(\/devices|\/delete_devices)?$/.exec(url);
       if (user && decodeURIComponent(user[1]) === "@missing:home-a.test") {
         return void send(res, 404, { errcode: "M_NOT_FOUND", error: "User not found" });
@@ -67,6 +85,7 @@ beforeAll(async () => {
           deactivated: false,
           erased: false,
           locked: false,
+          suspended: true,
           shadow_banned: false,
           is_guest: false,
           appservice_id: null,
@@ -178,6 +197,7 @@ describe("homeserver client", () => {
         deactivated: false,
         erased: false,
         locked: false,
+        suspended: true,
         shadowBanned: false,
         isGuest: false,
         appserviceId: null,
@@ -210,8 +230,22 @@ describe("homeserver client", () => {
     expect(seen).toEqual([]);
   });
 
+  it("reads an account's published keys with the admin token", async () => {
+    expect(await client().queryKeys("@u:home-a.test")).toEqual({ ok: true, data: { deviceKeyCount: 2, crossSigning: false } });
+    expect(seen[0]).toMatchObject({
+      method: "POST",
+      url: "/_matrix/client/v3/keys/query",
+      authorization: `Bearer ${ADMIN_TOKEN}`,
+      body: { device_keys: { "@u:home-a.test": [] } },
+    });
+    expect(await client().queryKeys("@plain:home-a.test")).toEqual({ ok: true, data: { deviceKeyCount: 0, crossSigning: false } });
+    expect(await client().queryKeys("@signed:home-a.test")).toEqual({ ok: true, data: { deviceKeyCount: 0, crossSigning: true } });
+    // An answer without a device_keys section is not read as "no keys".
+    expect(await client().queryKeys("@broken:home-a.test")).toEqual({ ok: false, failure: { kind: "invalid_response" } });
+  });
+
   it("has no way to use the admin 'log in as user' route", () => {
     const methods = Object.keys(client()).sort();
-    expect(methods).toEqual(["deleteDevices", "getUser", "listDevices", "logout", "registerUser"]);
+    expect(methods).toEqual(["deleteDevices", "getUser", "listDevices", "logout", "queryKeys", "registerUser"]);
   });
 });

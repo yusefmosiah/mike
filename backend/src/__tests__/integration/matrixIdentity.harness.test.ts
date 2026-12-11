@@ -77,6 +77,38 @@ const edPair = () => {
   return { pub: unpadded(Buffer.from(pair.publicKey.export({ format: "jwk" }).x!, "base64url")), priv: pair.privateKey };
 };
 
+function deviceKeysFor(userId: string, deviceId: string): Json {
+  const ed = edPair();
+  const curve = unpadded(Buffer.from(crypto.generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x!, "base64url"));
+  return {
+    ed,
+    body: signed(
+      {
+        user_id: userId,
+        device_id: deviceId,
+        algorithms: ["x.olm-mlkem768.v3", "x.megolm.v1.aes-sha2.olm-mlkem768"],
+        keys: { [`ed25519:${deviceId}`]: ed.pub, [`curve25519:${deviceId}`]: curve },
+      },
+      userId,
+      deviceId,
+      ed.priv,
+    ),
+  };
+}
+
+function crossSigningFor(userId: string): Json {
+  const m = edPair();
+  const sub = (usage: string) => {
+    const k = edPair();
+    return signed({ user_id: userId, usage: [usage], keys: { [`ed25519:${k.pub}`]: k.pub } }, userId, m.pub, m.priv);
+  };
+  return {
+    master_key: { user_id: userId, usage: ["master"], keys: { [`ed25519:${m.pub}`]: m.pub } },
+    self_signing_key: sub("self_signing"),
+    user_signing_key: sub("user_signing"),
+  };
+}
+
 maybeDescribe("chat identity bridge against the local harness", () => {
   let memory: ReturnType<typeof memoryAccountStore>;
   let adminToken = "";
@@ -138,19 +170,7 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     expect(login.json.user_id).toBe(userId);
     device = { id: login.json.device_id, token: login.json.access_token };
 
-    const ed = edPair();
-    const curve = unpadded(Buffer.from(crypto.generateKeyPairSync("x25519").publicKey.export({ format: "jwk" }).x!, "base64url"));
-    const deviceKeys = signed(
-      {
-        user_id: userId,
-        device_id: device.id,
-        algorithms: ["x.olm-mlkem768.v3", "x.megolm.v1.aes-sha2.olm-mlkem768"],
-        keys: { [`ed25519:${device.id}`]: ed.pub, [`curve25519:${device.id}`]: curve },
-      },
-      userId,
-      device.id,
-      ed.priv,
-    );
+    const { ed, body: deviceKeys } = deviceKeysFor(userId, device.id);
     const upload = await api(HOME_A, "POST", "/_matrix/client/v3/keys/upload", device.token, { device_keys: deviceKeys });
     expect(upload.status).toBe(200);
     const query = await api(HOME_A, "POST", "/_matrix/client/v3/keys/query", device.token, { device_keys: { [userId]: [] } });
@@ -187,18 +207,7 @@ maybeDescribe("chat identity bridge against the local harness", () => {
       localpart: row.localpart,
     });
     expect(password).toEqual(expect.any(String));
-    const crossSigning = () => {
-      const m = edPair();
-      const sub = (usage: string) => {
-        const k = edPair();
-        return signed({ user_id: userId, usage: [usage], keys: { [`ed25519:${k.pub}`]: k.pub } }, userId, m.pub, m.priv);
-      };
-      return {
-        master_key: { user_id: userId, usage: ["master"], keys: { [`ed25519:${m.pub}`]: m.pub } },
-        self_signing_key: sub("self_signing"),
-        user_signing_key: sub("user_signing"),
-      };
-    };
+    const crossSigning = () => crossSigningFor(userId);
     const first = await api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", device.token, crossSigning());
     expect(first.status).toBe(200);
     const replacement = crossSigning();
@@ -249,9 +258,62 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     expect(res.status).toBe(200);
     expect(res.body.user_id).toBe(`@${localpart}:${SERVER}`);
     expect(rowOf(owner).state).toBe("active");
+    // Adoption never keeps the stored password (it cannot be proven to be the account's).
+    expect(rowOf(owner).reauth_secret_ciphertext).toBeNull();
     const devices = await api(HOME_A, "GET", `/_synapse/admin/v2/users/${encodeURIComponent(res.body.user_id)}/devices`, adminToken);
     expect(devices.json.devices).toEqual([]);
     expect((await jwtLogin(HOME_A, res.body.login_token)).status).toBe(200);
+  });
+
+  // The attack: the row is recorded (its localpart readable in the database)
+  // and its registration has not happened yet or was interrupted; someone
+  // holding the login signing key signs in by token at that localpart, which
+  // makes Synapse create the account (one device, no password).
+  async function tokenLoginAfterRow(label: string) {
+    const owner = `${label}-${crypto.randomUUID()}`;
+    const localpart = newPersonLocalpart();
+    seedProvisioning(owner, localpart, crypto.randomBytes(32).toString("base64url"), new Date(Date.now() - 2_000));
+    const forged = mintLoginToken({ localpart, serverName: SERVER, issuer: "matrix-local/home-a", signingKey: signingKey() });
+    const login = await jwtLogin(HOME_A, forged.token);
+    expect(login.status).toBe(200);
+    return { owner, userId: login.json.user_id as string, intruder: { id: login.json.device_id as string, token: login.json.access_token as string } };
+  }
+  const devicesOf = async (id: string) =>
+    (await api(HOME_A, "GET", `/_synapse/admin/v2/users/${encodeURIComponent(id)}/devices`, adminToken)).json.devices.map(
+      (d: Json) => d.device_id,
+    );
+
+  it("refuses a token-login account made after the row that uploaded device keys, and leaves it alone", async () => {
+    const { owner, userId: id, intruder } = await tokenLoginAfterRow("keys-after-row");
+    expect((await api(HOME_A, "POST", "/_matrix/client/v3/keys/upload", intruder.token, { device_keys: deviceKeysFor(id, intruder.id).body })).status).toBe(200);
+    const res = await session(owner);
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("chat_identity_blocked");
+    expect(res.body.login_token).toBeUndefined();
+    expect(rowOf(owner).state).toBe("conflict");
+    expect(await devicesOf(id)).toEqual([intruder.id]);
+  });
+
+  it("refuses a token-login account made after the row that published only a cross-signing identity", async () => {
+    const { owner, userId: id, intruder } = await tokenLoginAfterRow("xsign-after-row");
+    // No device keys: only the cross-signing identity tells this account apart.
+    expect((await api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", intruder.token, crossSigningFor(id))).status).toBe(200);
+    const res = await session(owner);
+    expect(res.status).toBe(409);
+    expect(rowOf(owner).state).toBe("conflict");
+    expect(await devicesOf(id)).toEqual([intruder.id]);
+  });
+
+  it("adopts a key-less token-login account made after the row (the documented residual risk), revoking the intruder", async () => {
+    const { owner, userId: id, intruder } = await tokenLoginAfterRow("bare-after-row");
+    const res = await session(owner);
+    expect(res.status).toBe(200);
+    expect(res.body.user_id).toBe(id);
+    expect(rowOf(owner).state).toBe("active");
+    expect(rowOf(owner).reauth_secret_ciphertext).toBeNull();
+    // The intruder's device and its token are gone.
+    expect(await devicesOf(id)).toEqual([]);
+    expect((await api(HOME_A, "GET", "/_matrix/client/v3/account/whoami", intruder.token)).status).toBe(401);
   });
 
   it("refuses an account at its localpart that token login created before the row, and mints nothing", async () => {

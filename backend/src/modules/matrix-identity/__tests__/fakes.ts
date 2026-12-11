@@ -124,6 +124,11 @@ export interface FakeAccount {
   creationTimeMs: number;
   devices: string[];
   deactivated?: boolean;
+  suspended?: boolean;
+  /** Devices that have uploaded device keys. */
+  deviceKeys?: string[];
+  /** Whether a cross-signing identity is published. */
+  crossSigning?: boolean;
 }
 
 /** A homeserver whose accounts live in a map; every call is recorded. */
@@ -181,6 +186,7 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
           deactivated: account.deactivated ?? false,
           erased: false,
           locked: false,
+          suspended: account.suspended ?? false,
           shadowBanned: false,
           isGuest: false,
           appserviceId: null,
@@ -201,8 +207,25 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
       const injected = failed("deleteDevices");
       if (injected) return injected;
       const account = accounts.get(userId);
-      if (account) account.devices = account.devices.filter((d) => !deviceIds.includes(d));
+      if (account) {
+        // As Synapse does: the devices' tokens and device keys go with them.
+        account.devices = account.devices.filter((d) => !deviceIds.includes(d));
+        account.deviceKeys = (account.deviceKeys ?? []).filter((d) => !deviceIds.includes(d));
+        for (const [token, session] of tokens) {
+          if (session.userId === userId && deviceIds.includes(session.deviceId)) tokens.delete(token);
+        }
+      }
       return { ok: true, data: null };
+    },
+    async queryKeys(userId) {
+      calls.push({ op: "queryKeys", args: { userId } });
+      const injected = failed("queryKeys");
+      if (injected) return injected;
+      const account = accounts.get(userId);
+      return {
+        ok: true,
+        data: { deviceKeyCount: account?.deviceKeys?.length ?? 0, crossSigning: account?.crossSigning ?? false },
+      };
     },
   };
 

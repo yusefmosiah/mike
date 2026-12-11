@@ -7,7 +7,7 @@ import {
 } from "../matrixIdentity.provision";
 import { openReauthSecret } from "../matrixIdentity.secrets";
 import type { MatrixAccountRow } from "../matrixIdentity.shared";
-import { fakeHomeserver, memoryAccountStore } from "./fakes";
+import { fakeHomeserver, memoryAccountStore, type FakeAccount } from "./fakes";
 
 const SERVER = "home-a.test";
 const SECRET = "x".repeat(40);
@@ -131,7 +131,7 @@ describe("ensureAccount: concurrent first calls", () => {
 });
 
 describe("ensureAccount: a crash between registering and recording", () => {
-  it("adopts the account its own interrupted attempt created, deletes the stray device, keeps the secret", async () => {
+  it("adopts the account its own interrupted attempt created, deletes the stray device, drops the secret", async () => {
     const env = setup();
     const { deps, memory, hs } = env;
     hs.onAfterRegister(async () => {
@@ -156,8 +156,16 @@ describe("ensureAccount: a crash between registering and recording", () => {
     const account = hs.accounts.get(`@${row.localpart}:${SERVER}`)!;
     expect(account.devices).toEqual([]);
     expect(hs.count("deleteDevices")).toBe(1);
-    expect(openReauthSecret(SECRET, row, bindingOf(row))).toBe(account.password);
-    expect(env.log).toHaveBeenCalledWith("recovered an interrupted provisioning attempt", expect.any(Object));
+    // Keys read before and after the deletion.
+    expect(hs.count("queryKeys")).toBe(2);
+    // An adopted account never keeps a stored password: the bridge cannot prove it is the account's.
+    expect(row.reauth_secret_ciphertext).toBeNull();
+    expect(row.reauth_secret_iv).toBeNull();
+    expect(row.reauth_secret_tag).toBeNull();
+    expect(env.log).toHaveBeenCalledWith(
+      "recovered an interrupted provisioning attempt; the stored re-authentication password is dropped",
+      { account_id: row.id, attempt: 2 },
+    );
   });
 
   it("adopts after a crash that came after the logout (no device left)", async () => {
@@ -208,6 +216,38 @@ describe("ensureAccount: a crash between registering and recording", () => {
     expect(hs.accounts.size).toBe(1);
   });
 
+  it("a stale lease holder that resumes after another attempt finished changes nothing", async () => {
+    const env = setup();
+    const { deps, memory, hs } = env;
+    // Holder A registers, then stalls before logging out.
+    let resumeA!: () => void;
+    hs.onAfterRegister(() => new Promise<void>((resolve) => (resumeA = resolve)));
+    const a = ensureAccount(deps, OWNER);
+    await vi.waitFor(() => expect(hs.count("registerUser")).toBe(1));
+    hs.onAfterRegister(null);
+
+    // A's lease runs out; B takes the row over, adopts A's account and activates it.
+    env.advance(31_000);
+    const b = await ensureAccount(deps, OWNER);
+    expect(b.ok).toBe(true);
+    expect(b.ok && b.data.provisioning_attempts).toBe(2);
+
+    // A resumes: its logout finds its token already revoked (B deleted the
+    // device), the admin deletion is a no-op, and its stale "mark active" is refused.
+    const markActive = vi.spyOn(memory.store, "markActive");
+    resumeA();
+    const resultA = await a;
+    expect(markActive).toHaveBeenCalledWith(expect.any(String), 1, expect.any(Boolean), expect.any(Date));
+    expect(await markActive.mock.results[0].value).toEqual({ ok: true, data: null });
+
+    expect(resultA).toEqual(b);
+    expect(memory.rows()).toHaveLength(1);
+    expect(memory.rows()[0]).toMatchObject({ state: "active", provisioning_attempts: 2 });
+    expect(hs.count("registerUser")).toBe(2);
+    expect(hs.accounts.size).toBe(1);
+    expect([...hs.accounts.values()][0].devices).toEqual([]);
+  });
+
   it("refuses an answer for a user id other than the one it registered", async () => {
     const { deps, hs, memory } = setup();
     const register = hs.homeserver.registerUser;
@@ -222,7 +262,7 @@ describe("ensureAccount: a crash between registering and recording", () => {
 });
 
 describe("ensureAccount: an account the bridge did not create", () => {
-  const seedForeign = (env: ReturnType<typeof setup>, patch: Partial<{ admin: boolean; creationTimeMs: number; devices: string[] }>) => {
+  const seedForeign = (env: ReturnType<typeof setup>, patch: Partial<FakeAccount>) => {
     env.deps.newLocalpart = () => LOCALPART;
     env.hs.accounts.set(`@${LOCALPART}:${SERVER}`, {
       password: "not ours",
@@ -259,11 +299,99 @@ describe("ensureAccount: an account the bridge did not create", () => {
     expect(await ensureAccount(env.deps, OWNER)).toEqual({ ok: false, failure: { kind: "conflict" } });
   });
 
+  it("refuses a suspended account", async () => {
+    const env = setup();
+    seedForeign(env, { suspended: true, creationTimeMs: env.now() + 1_000 });
+    expect(await ensureAccount(env.deps, OWNER)).toEqual({ ok: false, failure: { kind: "conflict" } });
+  });
+
   it("refuses an account someone has already signed in to (more than the registration device)", async () => {
     const env = setup();
     seedForeign(env, { creationTimeMs: env.now() + 1_000, devices: ["REG", "JWTDEVICE"] });
     expect(await ensureAccount(env.deps, OWNER)).toEqual({ ok: false, failure: { kind: "conflict" } });
     expect(env.hs.accounts.get(`@${LOCALPART}:${SERVER}`)!.devices).toEqual(["REG", "JWTDEVICE"]);
+  });
+});
+
+describe("ensureAccount: a token-login account created after the row", () => {
+  // The row is recorded and the first registration fails; before the retry,
+  // someone who read the localpart and holds the login signing key signs in
+  // by token, which creates the account (one device, no password).
+  async function intrude(patch: Partial<FakeAccount>) {
+    const env = setup();
+    env.deps.newLocalpart = () => LOCALPART;
+    env.hs.failNext("registerUser", { kind: "unreachable", reason: "network" });
+    expect((await ensureAccount(env.deps, OWNER)).ok).toBe(false);
+    env.advance(1_000);
+    env.hs.accounts.set(`@${LOCALPART}:${SERVER}`, {
+      password: "",
+      admin: false,
+      creationTimeMs: env.now(),
+      devices: ["JWTDEVICE"],
+      ...patch,
+    });
+    return { env, result: await ensureAccount(env.deps, OWNER) };
+  }
+
+  it.each([
+    ["device keys", { deviceKeys: ["JWTDEVICE"] }],
+    ["a cross-signing identity", { crossSigning: true }],
+    ["both", { deviceKeys: ["JWTDEVICE"], crossSigning: true }],
+  ])("is refused when it has published %s, and is left as it is", async (_name, patch) => {
+    const { env, result } = await intrude(patch);
+    expect(result).toEqual({ ok: false, failure: { kind: "conflict" } });
+    expect(env.memory.rows()[0].state).toBe("conflict");
+    // Seen before any deletion: the intruder's device (and so its keys) is untouched.
+    expect(env.hs.count("deleteDevices")).toBe(0);
+    expect(env.hs.accounts.get(`@${LOCALPART}:${SERVER}`)!.devices).toEqual(["JWTDEVICE"]);
+    expect(env.log.mock.calls.some(([message]) => String(message).startsWith("ALERT"))).toBe(true);
+  });
+
+  it("is refused when keys appear between the device check and the deletion", async () => {
+    const env = setup();
+    env.deps.newLocalpart = () => LOCALPART;
+    env.hs.failNext("registerUser", { kind: "unreachable", reason: "network" });
+    await ensureAccount(env.deps, OWNER);
+    env.hs.accounts.set(`@${LOCALPART}:${SERVER}`, {
+      password: "",
+      admin: false,
+      creationTimeMs: env.now() + 1_000,
+      devices: ["JWTDEVICE"],
+    });
+    const deleteDevices = env.hs.homeserver.deleteDevices;
+    env.hs.homeserver.deleteDevices = async (userId, deviceIds) => {
+      // The intruder publishes a cross-signing identity just before the deletion lands.
+      env.hs.accounts.get(userId)!.crossSigning = true;
+      return deleteDevices(userId, deviceIds);
+    };
+    expect(await ensureAccount(env.deps, OWNER)).toEqual({ ok: false, failure: { kind: "conflict" } });
+  });
+
+  it("without any keys is adopted (residual risk): the intruder's device goes and no password is kept", async () => {
+    const { env, result } = await intrude({});
+    expect(result.ok).toBe(true);
+    const [row] = env.memory.rows();
+    expect(row.state).toBe("active");
+    expect(row.reauth_secret_ciphertext).toBeNull();
+    expect(env.hs.accounts.get(`@${LOCALPART}:${SERVER}`)!.devices).toEqual([]);
+  });
+
+  it("answers a homeserver failure, not an adoption, when the keys cannot be read", async () => {
+    const env = setup();
+    env.deps.newLocalpart = () => LOCALPART;
+    env.hs.failNext("registerUser", { kind: "unreachable", reason: "network" });
+    await ensureAccount(env.deps, OWNER);
+    env.hs.accounts.set(`@${LOCALPART}:${SERVER}`, {
+      password: "",
+      admin: false,
+      creationTimeMs: env.now() + 1_000,
+      devices: ["JWTDEVICE"],
+    });
+    env.hs.failNext("queryKeys", { kind: "server_error", status: 502 });
+    const result = await ensureAccount(env.deps, OWNER);
+    expect(result).toEqual({ ok: false, failure: { kind: "homeserver", failure: { kind: "server_error", status: 502 } } });
+    expect(env.memory.rows()[0].state).toBe("provisioning");
+    expect(env.hs.count("deleteDevices")).toBe(0);
   });
 });
 
@@ -330,6 +458,7 @@ describe("adoptableAfterInterruptedAttempt", () => {
     deactivated: false,
     erased: false,
     locked: false,
+    suspended: false,
     shadowBanned: false,
     isGuest: false,
     appserviceId: null,
@@ -347,6 +476,7 @@ describe("adoptableAfterInterruptedAttempt", () => {
     ["deactivated", { deactivated: true }],
     ["erased", { erased: true }],
     ["locked", { locked: true }],
+    ["suspended", { suspended: true }],
     ["shadow-banned", { shadowBanned: true }],
     ["a guest", { isGuest: true }],
     ["an application service's user", { appserviceId: "bridge" }],
