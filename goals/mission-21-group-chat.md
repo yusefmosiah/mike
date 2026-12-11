@@ -377,8 +377,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 core is on local main through S3.6: with the off-by-default feature on, the patched crypto crate is a hybrid-only client core (classical Olm, stock rooms, backup, import/export, history bundles, forwarded keys and dehydrated devices refused; device-trust gate). S3.6 took two builder rounds plus a follow-up, with two independent review seats on round 1 and one on round 2; the orchestrator reran the verify on main (23 checks incl. headless Chrome). Series is 1,683 lines inside upstream of 2,000. S4: local two-home harness landed with token sign-in proved on Synapse 1.167 (143 assertions); the identity-bridge design is committed and its sign-in claims were tested, two refuted. In motion: design for the two bindings outside the upstream trees (S3.7, S3.8); identity-bridge backend packages. Nothing is pushed."
-  source_ref: "main 493265d4 (local; origin/main is 4f1316b0)"
+  slice: "On local main: S1; S2; S3.0-S3.6 (hybrid-only crypto core, 1,683 lines inside upstream of 2,000); S4 local two-home harness with token sign-in proved; the identity bridge backend (account creation and session endpoint; devices, identity reset, account deletion that closes the chat account first, colleague lookup), off by default, each package reviewed by two independent seats with a fresh seat on its fix round, and backend and frontend verify rerun on main by the orchestrator. In motion: S3.7a-b WASM binding crate (last follow-up after its re-review); S3.7c compare-and-swap head slot. Not started: S3.7d-f (TypeScript driver, cross-tab ownership, packaging), S3.8 native binding, S3.9 rebase rehearsal, S5-S10. Nothing is pushed."
+  source_ref: "main 1ee73df9 (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
