@@ -274,5 +274,7 @@ export async function requireMfaIfEnrolled(
     return;
   }
 
+  // For requireRecentSignIn, which holds an enrolled person to both factors.
+  res.locals.mfaNextLevel = data.nextLevel ?? "none";
   next();
 }

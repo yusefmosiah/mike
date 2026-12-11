@@ -77,3 +77,8 @@ export async function closeStackDb(): Promise<void> {
   pool = undefined;
   await current?.end();
 }
+
+/** A raw query on the stack database as its owner (tests that must reach the auth schema). */
+export async function stackSql(sql: string, params: unknown[] = []): Promise<Record<string, unknown>[]> {
+  return (await stackPool()!.query(sql, params)).rows;
+}

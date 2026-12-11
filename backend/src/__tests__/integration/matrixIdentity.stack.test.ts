@@ -2,15 +2,13 @@
 // keys and compare-and-set writes that make provisioning race-safe, the
 // identity-column trigger, the format check, the deny-all grants, and the
 // account-deletion order (20261211_02): an auth user cannot be deleted while
-// their chat account is open, and a closed row stays as a tombstone. Also
-// the `amr` claim a real GoTrue sign-in carries, which the recent-sign-in
-// check reads. The homeserver is the in-memory fake; the database and
-// GoTrue are real.
+// their chat account is open, and a closed row stays as a tombstone. The
+// homeserver is the in-memory fake; the database and GoTrue are real. The
+// fresh-sign-in rule has its own suite (recentSignIn.stack.test.ts).
 import { randomUUID } from "node:crypto";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { asRole, stackAuth, stackConfigured, stackDb, stackUserAuth } from "./stackDb";
 import { closeMatrixAccountsForUser } from "../../modules/matrix-identity/matrixIdentity.deactivate";
-import { lastAuthenticatedAt } from "../../middleware/recentSignIn";
 import type { MatrixIdentityConfig } from "../../lib/matrixIdentityConfig";
 import { generateKeyPairSync } from "node:crypto";
 import { ensureAccount } from "../../modules/matrix-identity/matrixIdentity.provision";
@@ -334,16 +332,5 @@ maybeDescribe("matrix_accounts on Postgres", () => {
     const found = await dbAccountStore(db).findActiveForOwners([a, b, randomUUID()], SERVER);
     expect(found.ok && found.data.map((r) => r.owner_user_id)).toEqual([a]);
     expect(await dbAccountStore(db).findActiveForOwners([a], `x${SERVER}`)).toEqual({ ok: true, data: [] });
-  });
-
-  it("reads the sign-in time a real GoTrue access token carries", async () => {
-    const user = await newUser();
-    const before = Math.floor(Date.now() / 1000) - 5;
-    const signedIn = await stackUserAuth().signInWithPassword({ email: emails.get(user)!, password: "StackTest1!" });
-    expect(signedIn.error).toBeNull();
-    const at = lastAuthenticatedAt(signedIn.data.session!.access_token);
-    expect(at).not.toBeNull();
-    expect(at!).toBeGreaterThanOrEqual(before);
-    expect(at!).toBeLessThanOrEqual(Math.floor(Date.now() / 1000) + 5);
   });
 });
