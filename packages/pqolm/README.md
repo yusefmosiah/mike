@@ -54,7 +54,7 @@ signed prekey freshness time the same review raised is deferred.
 | `src/maintenance.rs` | A client library's side of sections 5 and 11 around key upload and sync: a new device's prekeys, the home's reports (supply, use), the timers, the upload objects |
 | `src/web.rs` | The WebAssembly test surface (wasm-bindgen), compiled only with the `wasm` feature |
 | `src/kat.rs`, `src/vectors.rs`, `src/bin/vectors.rs` | Known-answer entry points and the vector tool (`kat` feature only) |
-| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending, batches, commit and recover, crash points, two exchanges and two processes on one stored state), `persistence.rs` (pickles), `rotation.rs` (section 11), `content.rs` (the serde content type against `parse_content`), `end_to_end.rs` (the vectors through the handshake functions, and the wrapper vectors through the public entry points), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
+| `tests/` | Native tests: `handshake.rs` (positive), `negative.rs` (section 10), `two_phase.rs` (pending, batches, commit and recover, crash points, two exchanges and two processes on one stored state), `persistence.rs` (pickles), `rotation.rs` (section 11), `content.rs` (the serde content type against `parse_content`), `end_to_end.rs` (the vectors through the handshake functions, and the wrapper vectors through the public entry points), `initiator_send.rs` (`CT` in the record, `x.kem` on every pre-key message across a pickle and none after a reply, through `event::encrypt`), `kem_vectors.rs` (NIST, Wycheproof), `vectors.rs` (the committed files), `labels.rs` (name neutrality) |
 | `wasm-tests/` | Node tests against the WebAssembly builds; `exports.mjs` checks a built module for this crate's exports |
 | `gocross/` | The Go implementation (standard library only, so no `go.sum`) |
 | `vectors/` | NIST ACVP, Wycheproof, and the handshake vectors |
@@ -191,7 +191,25 @@ MAX_ONE_TIME_PREKEYS = 5000  // held at most; the oldest is erased to make one m
 // The session record.
 SessionRecord::to_json(&self) -> Value; SessionRecord::from_json(&Value) -> Result<SessionRecord, Error>
 impl Serialize, Deserialize for SessionRecord   // the same form
+SessionRecord::kem_ciphertext: Option<Vec<u8>>  // CT: the initiator's, until a reply
+SessionRecord::forget_kem_ciphertext_if_answered(&mut self, &Session) -> bool
+
+// Sending on a session of this protocol (module `event`): x.kem from the
+// record on every pre-key message, none on a normal one; the record forgets
+// CT once the session has decrypted a reply. A pre-key message with no CT in
+// the record is MissingKem, refused before the ratchet moves.
+event::encrypt(session: &mut Session, record: &mut SessionRecord, sender_key, plaintext: &[u8], message_id: Option<String>) -> Result<ToDeviceContent, Error>
 ```
+
+**Changed for S3.4** (nothing has shipped): `SessionRecord` has a new
+public member, `kem_ciphertext`: `create_outbound` puts `CT` there as well
+as in `Outbound::kem_ciphertext`, so a client that stores the record with
+the session (as it must) keeps `x.kem` across restarts, and section 8's
+"every pre-key message until a reply" needs nothing else stored. It is
+written only while it is held, so a responder's record, and an initiator's
+after a reply, keep the nine-member form. `SessionRecord::forget_kem_ciphertext_if_answered`
+and `event::encrypt` are new. Wire format, labels, derivation and vectors are
+unchanged.
 
 **Changed in S3.1b** (nothing has shipped): `PreparedBatch` and
 `BatchEntry` are new, and `PreparedInbound` is now a batch of one. The
@@ -373,9 +391,12 @@ write ids or a repeated one, an undecodable or missing replay digest, base64 in
   pickles shows counts only. What a caller's serializer or database does
   with the bytes is the caller's.
 - **The session record** is stored as `SessionRecord::to_json` writes it
-  (the same through serde): exactly its nine members. Its `algorithm`
-  member is its version; reading a record of another algorithm is
-  `Error::WrongAlgorithm`, and an unknown member is refused.
+  (the same through serde): exactly its nine members, plus
+  `kem_ciphertext` (base64 of `CT`) on the initiator's record until the
+  session has decrypted a reply. Its `algorithm` member is its version;
+  reading a record of another algorithm is `Error::WrongAlgorithm`, and an
+  unknown member, a `kem_ciphertext` of other than 1,088 bytes or one on a
+  responder's record is refused (`null` reads as absent).
 
 ### Accepting first messages
 

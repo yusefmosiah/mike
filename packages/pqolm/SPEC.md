@@ -504,7 +504,7 @@ cannot remove an entry without breaking the signature.
 | One-time ML-KEM prekey: id, 64-byte seed | with the Olm account, under the same at-rest encryption; never in a backup that leaves the device | at 9.11 of the exchange that uses it |
 | Last-resort ML-KEM prekey: id, seed, replay record | the same | on retirement (section 11) |
 | Encapsulation randomness, `SS`, `DH1` to `DH3`, the derivation's input and output | never | before the handshake function returns, success or failure |
-| The session | Olm's own pickle, plus a record: session algorithm, `kid`, `LR`, `FB`, the peer's user id, device id, `IK` and `SK` | with the session |
+| The session | Olm's own pickle, plus a record: session algorithm, `kid`, `LR`, `FB`, the peer's user id, device id, `IK` and `SK`; on the initiator's side, `CT` too until a reply has been decrypted (section 8) | with the session (`CT`: once a reply has been decrypted) |
 
 A session's record lets a client show, and an auditor check, under
 which algorithm every stored session was made. A stored session with no

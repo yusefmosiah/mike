@@ -19,11 +19,11 @@ use std::collections::BTreeMap;
 use serde::{de, Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{json, Value};
 use vodozemac::{
-    olm::{OlmMessage, PreKeyMessage},
+    olm::{OlmMessage, PreKeyMessage, Session},
     Curve25519PublicKey,
 };
 
-use crate::{Error, ALGORITHM, KEM_CIPHERTEXT_LEN, KEM_CONTENT_FIELD};
+use crate::{Error, SessionRecord, ALGORITHM, KEM_CIPHERTEXT_LEN, KEM_CONTENT_FIELD};
 
 /// The `x.kem` member: the prekey id and the ciphertext. As serde, an object
 /// of exactly these two members (any other member is refused), the
@@ -235,4 +235,46 @@ pub fn content(
         (0, _) => Err(Error::MissingKem),
         _ => Err(Error::Malformed("x.kem on a normal message")),
     }
+}
+
+/// Encrypts `plaintext` on a session of this protocol and builds its content
+/// for the peer the record names: `x.kem` (the record's prekey id and `CT`) on
+/// every pre-key message, none on a normal one (section 8).
+///
+/// Once the session has decrypted a reply, the record forgets `CT` first
+/// ([`SessionRecord::forget_kem_ciphertext_if_answered`]); store the record
+/// again with the session afterwards. If the session would send a pre-key
+/// message and the record holds no `CT` (a responder's record never sends
+/// one), it is refused with [`Error::MissingKem`] before the ratchet moves.
+pub fn encrypt(
+    session: &mut Session,
+    record: &mut SessionRecord,
+    sender_key: Curve25519PublicKey,
+    plaintext: &[u8],
+    message_id: Option<String>,
+) -> Result<ToDeviceContent, Error> {
+    record.forget_kem_ciphertext_if_answered(session);
+    let kem = match (session.has_received_message(), &record.kem_ciphertext) {
+        (true, _) => None,
+        (false, Some(ct)) if ct.len() == KEM_CIPHERTEXT_LEN => Some(KemFields {
+            key_id: record.kem_key_id.clone(),
+            ciphertext: ct.clone(),
+        }),
+        (false, _) => return Err(Error::MissingKem),
+    };
+    let message = session
+        .encrypt(plaintext)
+        .map_err(|_| Error::Malformed("plaintext"))?;
+    // The ratchet decides the message type; it matches what was read above.
+    let kem = match &message {
+        OlmMessage::PreKey(_) => kem,
+        OlmMessage::Normal(_) => None,
+    };
+    Ok(ToDeviceContent {
+        sender_key,
+        recipient_key: record.peer_curve25519,
+        message,
+        message_id,
+        kem,
+    })
 }

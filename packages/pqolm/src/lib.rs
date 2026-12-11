@@ -530,9 +530,10 @@ pub enum Role {
 /// used. Public values only.
 ///
 /// Its stored form ([`SessionRecord::to_json`], and the same through serde)
-/// is a JSON object of exactly these members, keys as base64. The
-/// `algorithm` member is its version: a record naming any other algorithm is
-/// refused when read, as is any unknown member.
+/// is a JSON object of exactly these members, keys as base64, with
+/// `kem_ciphertext` present only while it is held. The `algorithm` member is
+/// its version: a record naming any other algorithm is refused when read, as
+/// is any unknown member.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionRecord {
     /// Always [`ALGORITHM`].
@@ -553,11 +554,19 @@ pub struct SessionRecord {
     pub peer_curve25519: Curve25519PublicKey,
     /// The peer's `SK`.
     pub peer_ed25519: Ed25519PublicKey,
+    /// `CT`, on the initiator's side until the session has decrypted a reply:
+    /// it goes with every pre-key message (section 8), across restarts.
+    /// [`event::encrypt`] forgets it once the session is no longer sending
+    /// pre-key messages ([`SessionRecord::forget_kem_ciphertext_if_answered`]).
+    /// Always `None` on the responder's side. A public value, stored with the
+    /// session.
+    pub kem_ciphertext: Option<Vec<u8>>,
 }
 
 impl SessionRecord {
     fn new(role: Role, kem_key_id: &str, lr: bool, fb: bool, peer: &VerifiedDevice) -> Self {
         Self {
+            kem_ciphertext: None,
             algorithm: ALGORITHM,
             role,
             kem_key_id: kem_key_id.to_owned(),
@@ -569,9 +578,16 @@ impl SessionRecord {
             peer_ed25519: peer.ed25519,
         }
     }
+    /// Forgets [`SessionRecord::kem_ciphertext`] once `session` has decrypted
+    /// a message from the peer: from then on it sends normal messages only,
+    /// which never carry `x.kem`. Returns whether it was forgotten now.
+    pub fn forget_kem_ciphertext_if_answered(&mut self, session: &Session) -> bool {
+        session.has_received_message() && self.kem_ciphertext.take().is_some()
+    }
+
     /// The record as JSON, for storage beside the session's pickle.
     pub fn to_json(&self) -> Value {
-        json!({
+        let mut v = json!({
             "algorithm": self.algorithm,
             "role": match self.role { Role::Initiator => "initiator", Role::Responder => "responder" },
             "kem_key_id": self.kem_key_id,
@@ -581,7 +597,11 @@ impl SessionRecord {
             "peer_device_id": self.peer_device_id,
             "peer_curve25519": self.peer_curve25519.to_base64(),
             "peer_ed25519": self.peer_ed25519.to_base64(),
-        })
+        });
+        if let Some(ct) = &self.kem_ciphertext {
+            v["kem_ciphertext"] = vodozemac::base64_encode(ct).into();
+        }
+        v
     }
 
     /// Reads a stored record. A record of another algorithm is
@@ -608,6 +628,8 @@ struct RecordForm {
     peer_device_id: String,
     peer_curve25519: String,
     peer_ed25519: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    kem_ciphertext: Option<String>,
 }
 
 impl Serialize for SessionRecord {
@@ -622,6 +644,7 @@ impl Serialize for SessionRecord {
             peer_device_id: self.peer_device_id.clone(),
             peer_curve25519: self.peer_curve25519.to_base64(),
             peer_ed25519: self.peer_ed25519.to_base64(),
+            kem_ciphertext: self.kem_ciphertext.as_deref().map(vodozemac::base64_encode),
         }
         .serialize(s)
     }
@@ -637,7 +660,19 @@ impl<'de> Deserialize<'de> for SessionRecord {
         if f.kem_key_id.len() >= 1 << 16 {
             return Err(D::Error::custom("kem_key_id too long"));
         }
+        // Only an initiator holds `CT`, and only one of the right length.
+        let kem_ciphertext = match f.kem_ciphertext {
+            Some(_) if f.role != Role::Initiator => {
+                return Err(D::Error::custom("kem_ciphertext on a responder's record"));
+            }
+            Some(ct) => match vodozemac::base64_decode(ct) {
+                Ok(ct) if ct.len() == KEM_CIPHERTEXT_LEN => Some(ct),
+                _ => return Err(D::Error::custom("kem_ciphertext")),
+            },
+            None => None,
+        };
         Ok(Self {
+            kem_ciphertext,
             algorithm: ALGORITHM,
             role: f.role,
             kem_key_id: f.kem_key_id,
@@ -658,9 +693,10 @@ impl<'de> Deserialize<'de> for SessionRecord {
 pub struct Outbound {
     /// The Olm session. Its first messages are pre-key messages.
     pub session: Session,
-    /// The record to store with it.
+    /// The record to store with it. It holds `CT` too
+    /// ([`SessionRecord::kem_ciphertext`]) until a reply is decrypted.
     pub record: SessionRecord,
-    /// `CT`, sent in [`KEM_CONTENT_FIELD`].
+    /// `CT`, sent in [`KEM_CONTENT_FIELD`] (the same as the record's).
     pub kem_ciphertext: Vec<u8>,
 }
 
@@ -874,13 +910,14 @@ pub(crate) fn create_outbound_using<K: Kem>(
         },
         rng,
     )?;
-    let record = SessionRecord::new(
+    let mut record = SessionRecord::new(
         Role::Initiator,
         &kem.key_id,
         kem.last_resort,
         one_time_key.fallback,
         device,
     );
+    record.kem_ciphertext = Some(ct.to_vec());
     Ok(Outbound {
         session,
         record,
