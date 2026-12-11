@@ -1,0 +1,135 @@
+import crypto from "node:crypto";
+import { describe, expect, it } from "vitest";
+import { carriesProductName, matrixIdentityConfiguration } from "../matrixIdentityConfig";
+import { BRAND } from "../brand";
+import { validateRuntimeConfiguration } from "../runtimeConfig";
+
+const pkcs8 = (curve: string) =>
+  crypto.generateKeyPairSync("ec", { namedCurve: curve }).privateKey.export({ format: "pem", type: "pkcs8" }).toString();
+const P256 = pkcs8("prime256v1");
+
+const complete = {
+  MATRIX_IDENTITY_ENABLED: "true",
+  MATRIX_SERVER_NAME: "home-a.test",
+  MATRIX_HOMESERVER_URL: "http://synapse:8008/",
+  MATRIX_HOMESERVER_PUBLIC_URL: "https://matrix.example.test",
+  MATRIX_REGISTRATION_SHARED_SECRET: "r".repeat(40),
+  MATRIX_ADMIN_ACCESS_TOKEN: "syt_admin",
+  MATRIX_LOGIN_JWT_PRIVATE_KEY: P256,
+  MATRIX_LOGIN_JWT_ISSUER: "chat-identity/home-a",
+  MATRIX_REAUTH_ENCRYPTION_SECRET: "e".repeat(40),
+} as NodeJS.ProcessEnv;
+
+describe("matrixIdentityConfiguration", () => {
+  it("is disabled unless switched on, whatever else is set", () => {
+    expect(matrixIdentityConfiguration({})).toEqual({ status: "disabled" });
+    expect(matrixIdentityConfiguration({ ...complete, MATRIX_IDENTITY_ENABLED: "yes" })).toEqual({ status: "disabled" });
+  });
+
+  it("reads a complete configuration", () => {
+    const result = matrixIdentityConfiguration(complete);
+    expect(result.status).toBe("ready");
+    if (result.status !== "ready") return;
+    expect(result.config).toMatchObject({
+      serverName: "home-a.test",
+      homeserverUrl: "http://synapse:8008",
+      homeserverPublicUrl: "https://matrix.example.test",
+      loginIssuer: "chat-identity/home-a",
+      identityReset: "allowed",
+      reauthEncryptionSecret: "e".repeat(40),
+      requestTimeoutMs: 10_000,
+    });
+    expect(result.config.loginSigningKey.asymmetricKeyType).toBe("ec");
+  });
+
+  it("accepts a PEM written on one line with \\n escapes", () => {
+    const oneLine = P256.replace(/\n/g, "\\n");
+    expect(matrixIdentityConfiguration({ ...complete, MATRIX_LOGIN_JWT_PRIVATE_KEY: oneLine }).status).toBe("ready");
+  });
+
+  it("names every missing setting", () => {
+    const result = matrixIdentityConfiguration({ MATRIX_IDENTITY_ENABLED: "true" });
+    expect(result.status).toBe("invalid");
+    const errors = result.status === "invalid" ? result.errors.join("\n") : "";
+    for (const name of [
+      "MATRIX_SERVER_NAME",
+      "MATRIX_HOMESERVER_URL",
+      "MATRIX_HOMESERVER_PUBLIC_URL",
+      "MATRIX_REGISTRATION_SHARED_SECRET",
+      "MATRIX_ADMIN_ACCESS_TOKEN",
+      "MATRIX_LOGIN_JWT_PRIVATE_KEY",
+      "MATRIX_LOGIN_JWT_ISSUER",
+      "MATRIX_REAUTH_ENCRYPTION_SECRET",
+    ]) {
+      expect(errors).toContain(name);
+    }
+  });
+
+  it.each([
+    ["a server name that is not a host", { MATRIX_SERVER_NAME: "home a" }, "MATRIX_SERVER_NAME"],
+    ["a non-http homeserver URL", { MATRIX_HOMESERVER_URL: "ftp://synapse" }, "MATRIX_HOMESERVER_URL"],
+    ["a relative URL", { MATRIX_HOMESERVER_URL: "synapse:8008" }, "MATRIX_HOMESERVER_URL"],
+    ["a URL with credentials", { MATRIX_HOMESERVER_PUBLIC_URL: "https://u:p@matrix.example.test" }, "MATRIX_HOMESERVER_PUBLIC_URL"],
+    ["a short shared secret", { MATRIX_REGISTRATION_SHARED_SECRET: "short" }, "MATRIX_REGISTRATION_SHARED_SECRET"],
+    ["a key on another curve", { MATRIX_LOGIN_JWT_PRIVATE_KEY: pkcs8("secp384r1") }, "MATRIX_LOGIN_JWT_PRIVATE_KEY"],
+    ["text that is not a key", { MATRIX_LOGIN_JWT_PRIVATE_KEY: "not a key" }, "MATRIX_LOGIN_JWT_PRIVATE_KEY"],
+    ["an issuer with spaces", { MATRIX_LOGIN_JWT_ISSUER: "my issuer" }, "MATRIX_LOGIN_JWT_ISSUER"],
+    ["an issuer carrying the product name", { MATRIX_LOGIN_JWT_ISSUER: `${BRAND.name}-chat` }, "product name"],
+    ["an unknown reset mode", { MATRIX_IDENTITY_RESET: "sometimes" }, "MATRIX_IDENTITY_RESET"],
+    ["a short encryption secret", { MATRIX_REAUTH_ENCRYPTION_SECRET: "short" }, "MATRIX_REAUTH_ENCRYPTION_SECRET"],
+  ])("refuses %s", (_name, patch, message) => {
+    const result = matrixIdentityConfiguration({ ...complete, ...patch });
+    expect(result.status).toBe("invalid");
+    expect(result.status === "invalid" ? result.errors.join("\n") : "").toContain(message);
+  });
+
+  it("needs no encryption secret in no-reset mode, and keeps none", () => {
+    const result = matrixIdentityConfiguration({
+      ...complete,
+      MATRIX_IDENTITY_RESET: "off",
+      MATRIX_REAUTH_ENCRYPTION_SECRET: "",
+    });
+    expect(result.status === "ready" && result.config).toMatchObject({ identityReset: "off", reauthEncryptionSecret: null });
+    const withSecret = matrixIdentityConfiguration({ ...complete, MATRIX_IDENTITY_RESET: "off" });
+    expect(withSecret.status === "ready" && withSecret.config.reauthEncryptionSecret).toBeNull();
+  });
+
+  it("requires https for the browser-facing URL in production, not for the internal one", () => {
+    const production = { ...complete, NODE_ENV: "production" };
+    expect(matrixIdentityConfiguration(production).status).toBe("ready");
+    const result = matrixIdentityConfiguration({ ...production, MATRIX_HOMESERVER_PUBLIC_URL: "http://matrix.example.test" });
+    expect(result.status === "invalid" && result.errors).toEqual(["MATRIX_HOMESERVER_PUBLIC_URL must use https in production"]);
+  });
+
+  it("clamps the request deadline", () => {
+    const at = (value: string) => {
+      const result = matrixIdentityConfiguration({ ...complete, MATRIX_HOMESERVER_TIMEOUT_MS: value });
+      return result.status === "ready" ? result.config.requestTimeoutMs : null;
+    };
+    expect(at("5")).toBe(1_000);
+    expect(at("999999")).toBe(60_000);
+    expect(at("2500")).toBe(2_500);
+    expect(at("soon")).toBe(10_000);
+  });
+
+  it("stops startup when switched on but incomplete, and only then", () => {
+    const base = {
+      AUTH_URL: "http://auth.test",
+      AUTH_SERVICE_KEY: "service-role-key",
+      DATABASE_URL: "postgres://db.test/x",
+    } as NodeJS.ProcessEnv;
+    expect(() => validateRuntimeConfiguration(base)).not.toThrow();
+    expect(() => validateRuntimeConfiguration({ ...base, ...complete })).not.toThrow();
+    expect(() => validateRuntimeConfiguration({ ...base, MATRIX_IDENTITY_ENABLED: "true" })).toThrow(
+      /MATRIX_SERVER_NAME is required/,
+    );
+  });
+});
+
+describe("carriesProductName", () => {
+  it("matches the name in any case or punctuation, and ignores names under three letters", () => {
+    expect(carriesProductName("x-ACME_law", "Acme Law")).toBe(true);
+    expect(carriesProductName("chat-identity", "Acme")).toBe(false);
+    expect(carriesProductName("pabc", "ab")).toBe(false);
+  });
+});

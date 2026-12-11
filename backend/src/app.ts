@@ -26,6 +26,7 @@ import { uploadSessionsRouter } from "./modules/uploads/uploads.routes";
 import { audioRouter } from "./modules/audio/audio.routes";
 import { citationsRouter } from "./modules/citations/citations.routes";
 import { computersRouter } from "./modules/computers/computers.routes";
+import { matrixIdentityRouter } from "./modules/matrix-identity/matrixIdentity.routes";
 import {
   publicationContentRouter,
   publicationsRouter,
@@ -270,6 +271,7 @@ app.use("/audio", audioRouter);
 app.use("/vault", vaultRouter);
 app.use("/publications", publicationsRouter);
 app.use("/computers", computersRouter);
+app.use("/matrix", matrixIdentityRouter);
 // /diligence (RLM deep runs) is not mounted: the work is tabled until its
 // sandbox and model lane are redone (goals/STATUS.md).
 

@@ -246,6 +246,38 @@ the web app deletes legacy auth local/session-storage entries and the Word
 add-in deletes legacy OfficeRuntime access/refresh tokens. Users authenticate
 once to establish the new cookie; tokens are not copied through JavaScript.
 
+### Chat identity bridge (off by default)
+
+The chat identity bridge gives each person an account on this install's
+Matrix homeserver and mints 60-second login tokens for it
+([docs/matrix-identity.md](matrix-identity.md)). It stays off unless
+`MATRIX_IDENTITY_ENABLED=true`. When it is switched on, the backend refuses to
+start unless all of these are set:
+
+- `MATRIX_SERVER_NAME`;
+- `MATRIX_HOMESERVER_URL`, the internal address;
+- `MATRIX_HOMESERVER_PUBLIC_URL`, the browser's address, over https;
+- `MATRIX_REGISTRATION_SHARED_SECRET`;
+- `MATRIX_ADMIN_ACCESS_TOKEN`;
+- `MATRIX_LOGIN_JWT_PRIVATE_KEY`, an ES256 PKCS#8 PEM;
+- `MATRIX_LOGIN_JWT_ISSUER`;
+- `MATRIX_REAUTH_ENCRYPTION_SECRET`, unless `MATRIX_IDENTITY_RESET=off`.
+
+Apply `20261211_01_matrix_accounts.sql` first.
+
+Two deployment requirements come with it:
+
+- **Do not expose the homeserver's admin API (`/_synapse/admin`) where
+  clients connect.** Synapse's token login signs in as any local account, a
+  server admin included, and creates any account that does not exist yet. The
+  login signing key therefore reaches the admin API unless that API is only
+  on an internal address.
+- **Store the login signing key with the same care as the admin token.**
+
+Run Synapse, not Tuwunel, with `password_config: {enabled: only_for_reauth}`
+and `jwt_config` holding the public key. The page linked above has the full
+list.
+
 ### Object-storage CORS for direct uploads
 
 Mike's upload-session API gives an authenticated browser a short-lived signed

@@ -997,3 +997,35 @@ export type ComputerCommandResult =
   | { ok: true; observation: ComputerObservation }
   | { ok: true; act: ComputerActResult }
   | { ok: false; error: string };
+
+// ── Chat identity: a person's Matrix account on this install's homeserver ──
+// Served by backend/src/modules/matrix-identity/ (docs/matrix-identity.md).
+
+/** GET /matrix/account. Never creates an account. */
+export type MatrixAccountResponse =
+  | { enabled: false }
+  | {
+      enabled: true;
+      server_name: string;
+      /** Where the browser reaches the homeserver's client API. */
+      homeserver_base_url: string;
+      /** `@localpart:server_name` once the account is active, otherwise null. */
+      user_id: string | null;
+      /** none: not created yet; unavailable: blocked or closed (the session route says which). */
+      state: "none" | "provisioning" | "active" | "unavailable";
+    };
+
+/**
+ * POST /matrix/session. `login_token` is a JWT for the caller's own account,
+ * valid for `expires_in` seconds: post it once to
+ * `${homeserver_base_url}/_matrix/client/v3/login` as
+ * `{ type: "org.matrix.login.jwt", token }`. The homeserver does not enforce
+ * single use (each use is a new device), so never store, share or log it.
+ */
+export interface MatrixSessionResponse {
+  homeserver_base_url: string;
+  server_name: string;
+  user_id: string;
+  login_token: string;
+  expires_in: number;
+}

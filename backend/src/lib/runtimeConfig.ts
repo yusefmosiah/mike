@@ -2,6 +2,7 @@
 // the model allow-gate); re-exported here so this module stays the single
 // discoverable home for boot-time configuration checks.
 export { assertPrivateModeBoot } from "./privateMode";
+import { matrixIdentityConfiguration } from "./matrixIdentityConfig";
 
 function required(env: NodeJS.ProcessEnv, names: readonly string[]): string {
   for (const name of names) {
@@ -252,6 +253,11 @@ export function validateRuntimeConfiguration(
       "AUTH_HANDOFF_ENCRYPTION_SECRET is required when WORD_ADDIN_URL is set",
     );
   }
+
+  // The chat identity bridge is off unless switched on; switched on, a
+  // missing or invalid setting stops startup rather than leaving it half-run.
+  const matrixIdentity = matrixIdentityConfiguration(env);
+  if (matrixIdentity.status === "invalid") errors.push(...matrixIdentity.errors);
 
   const errorsBeforeProductionChecks = errors.length;
   if (env.NODE_ENV === "production") {

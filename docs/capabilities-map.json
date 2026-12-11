@@ -16,6 +16,8 @@
   "tool:check_citations": "docs/inline-citations.md",
   "route:/computers": "docs/computer-use.md",
   "module:computers": "docs/computer-use.md",
+  "route:/matrix": "docs/matrix-identity.md",
+  "module:matrix-identity": "docs/matrix-identity.md",
   "tool:computer_act": "docs/computer-use.md",
   "tool:computer_observe": "docs/computer-use.md",
   "route:/single-documents": "docs/documents.md",
