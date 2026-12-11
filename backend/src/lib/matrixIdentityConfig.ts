@@ -213,13 +213,17 @@ export function matrixIdentityConfiguration(
 }
 
 /**
- * The one warning an enabled bridge logs at startup (no ids, no values):
- * deleting a person's account here does not yet close their chat account
- * (that is the next work package's account-deletion step).
+ * The warning an enabled bridge logs at startup (no ids, no values) while
+ * identity reset is allowed: the reset sends an email notice before it is
+ * authorised, and no email sender is wired in this repository yet, so every
+ * reset is refused (modules/matrix-identity/matrixIdentity.notice.ts).
  */
-export const MATRIX_IDENTITY_DELETION_WARNING =
-  "chat identity bridge is enabled, but deleting an account does not yet deactivate its chat account; do not enable it for real users until the account-deletion step lands (docs/matrix-identity.md)";
+export const MATRIX_IDENTITY_RESET_NOTICE_WARNING =
+  "chat identity reset is allowed, but no email sender for reset notices is configured, so every identity reset is refused (docs/matrix-identity.md)";
 
 export function matrixIdentityStartupWarning(env: NodeJS.ProcessEnv = process.env): string | null {
-  return matrixIdentityConfiguration(env).status === "ready" ? MATRIX_IDENTITY_DELETION_WARNING : null;
+  const configuration = matrixIdentityConfiguration(env);
+  return configuration.status === "ready" && configuration.config.identityReset === "allowed"
+    ? MATRIX_IDENTITY_RESET_NOTICE_WARNING
+    : null;
 }

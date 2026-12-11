@@ -1,6 +1,8 @@
 // A small client for the homeserver calls the bridge makes with its own
 // credentials: shared-secret registration, logging out the device that
-// registration creates, and the admin lookups provisioning needs.
+// registration creates, the admin lookups provisioning needs, a person's
+// device list and device deletion, deactivation with erase, and completing
+// the password stage of an identity-reset challenge (see uiaPasswordStage).
 //
 // Rules it keeps:
 // - Every request has a deadline (AbortSignal.timeout).
@@ -47,6 +49,34 @@ export interface HomeserverUser {
   creationTimeMs: number | null;
 }
 
+/** One of an account's devices, as the admin device list reports it. */
+export interface HomeserverDevice {
+  deviceId: string;
+  displayName: string | null;
+  /** Last activity in milliseconds since the epoch, or null when never seen. */
+  lastSeenTs: number | null;
+}
+
+/**
+ * Where a user-interactive-auth session for replacing cross-signing keys
+ * stands, as seen from a request made with the admin service account's own
+ * token on the same route:
+ * - open: a session on that route, password stage not completed;
+ * - completed: its password stage is completed (for some account);
+ * - other_operation: the session belongs to another route (Synapse refuses
+ *   to use it here), so nothing was or will be submitted to it;
+ * - unknown_session: no such session;
+ * - wrong_password: the submitted password was refused;
+ * - not_challenged: the request needed no interactive auth at all.
+ */
+export type UiaSessionState =
+  | "open"
+  | "completed"
+  | "other_operation"
+  | "unknown_session"
+  | "wrong_password"
+  | "not_challenged";
+
 /** What the homeserver publishes of an account's end-to-end keys. */
 export interface PublishedKeys {
   /** Devices with uploaded device keys. */
@@ -65,6 +95,38 @@ export interface HomeserverAdmin {
   deleteDevices(userId: string, deviceIds: string[]): Promise<HomeserverResult<null>>;
   /** The account's published keys, read with the admin service account's own token (`/keys/query`). */
   queryKeys(userId: string): Promise<HomeserverResult<PublishedKeys>>;
+  /** The account's devices with display name and last activity (admin API). */
+  listDeviceDetails(userId: string): Promise<HomeserverResult<HomeserverDevice[]>>;
+  /** Admin deactivation with erase. Repeating it on a deactivated account succeeds. */
+  deactivateUser(userId: string): Promise<HomeserverResult<null>>;
+  /** The admin service account's own user id. */
+  adminUserId(): Promise<HomeserverResult<string>>;
+  /**
+   * Give the admin service account a cross-signing master key if it has
+   * none (a first upload needs no interactive auth). The private half is
+   * discarded: the key exists only so the account's own requests to the
+   * signing-key route reach Synapse's interactive-auth check
+   * (uiaPasswordStage). The admin account is never in a room.
+   */
+  ensureAdminCrossSigning(adminUserId: string): Promise<HomeserverResult<null>>;
+  /**
+   * Read (password omitted) or complete (password given) the password stage
+   * of the interactive-auth session `session` on
+   * `POST /_matrix/client/v3/keys/device_signing/upload`, using the admin
+   * service account's own token. Synapse 1.167 binds such a session to its
+   * route and method only, not to the token that opened it, and records a
+   * completed stage on the session before it compares the authenticated user
+   * with the requester. So the stage is recorded for the person (and this
+   * request itself is refused as "another user"); the person's own client
+   * then repeats its upload with the session and succeeds. A session opened
+   * on any other route is refused before the password is even checked.
+   * Neither the person's access token nor the password leaves the backend.
+   */
+  uiaPasswordStage(args: {
+    adminUserId: string;
+    session: string;
+    user?: { userId: string; password: string };
+  }): Promise<HomeserverResult<UiaSessionState>>;
 }
 
 export interface HomeserverAdminOptions {
@@ -106,11 +168,13 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
   const base = options.baseUrl.replace(/\/+$/, "");
   const doFetch = options.fetchImpl ?? fetch;
 
-  async function call(
+  type Sent = { ok: true; status: number; body: Json | null } | { ok: false; failure: HomeserverFailure };
+
+  async function send(
     method: "GET" | "POST",
     path: string,
     { body, bearer }: { body?: Json; bearer?: string } = {},
-  ): Promise<HomeserverResult<Json>> {
+  ): Promise<Sent> {
     let response: Response;
     try {
       response = await doFetch(`${base}${path}`, {
@@ -137,22 +201,36 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
     } catch {
       parsed = null;
     }
-    if (response.ok) {
+    return { ok: true, status: response.status, body: parsed };
+  }
+
+  const errcodeOf = (body: Json | null): string | null =>
+    typeof body?.errcode === "string" && ERRCODE.test(body.errcode) ? body.errcode : null;
+
+  async function call(
+    method: "GET" | "POST",
+    path: string,
+    init: { body?: Json; bearer?: string } = {},
+  ): Promise<HomeserverResult<Json>> {
+    const sent = await send(method, path, init);
+    if (!sent.ok) return sent;
+    const { status, body: parsed } = sent;
+    if (status >= 200 && status < 300) {
       return parsed ? { ok: true, data: parsed } : { ok: false, failure: { kind: "invalid_response" } };
     }
-    const errcode = typeof parsed?.errcode === "string" && ERRCODE.test(parsed.errcode) ? parsed.errcode : null;
+    const errcode = errcodeOf(parsed);
     if (errcode === "M_USER_IN_USE") return { ok: false, failure: { kind: "user_in_use" } };
-    if (response.status === 404 && (errcode === "M_NOT_FOUND" || errcode === null)) {
+    if (status === 404 && (errcode === "M_NOT_FOUND" || errcode === null)) {
       return { ok: false, failure: { kind: "not_found" } };
     }
-    if (response.status >= 500) return { ok: false, failure: { kind: "server_error", status: response.status } };
-    return { ok: false, failure: { kind: "rejected", status: response.status, errcode } };
+    if (status >= 500) return { ok: false, failure: { kind: "server_error", status } };
+    return { ok: false, failure: { kind: "rejected", status, errcode } };
   }
 
   const admin = { bearer: options.adminAccessToken };
   const userPath = (userId: string) => encodeURIComponent(userId);
 
-  return {
+  const client: HomeserverAdmin = {
     async registerUser({ localpart, password }) {
       const nonceResult = await call("GET", "/_synapse/admin/v1/register");
       if (!nonceResult.ok) return nonceResult;
@@ -244,7 +322,95 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
       );
       return { ok: true, data: { deviceKeyCount: devices ? Object.keys(devices).length : 0, crossSigning } };
     },
+
+    async listDeviceDetails(userId) {
+      const result = await call("GET", `/_synapse/admin/v2/users/${userPath(userId)}/devices`, admin);
+      if (!result.ok) return result;
+      const devices = result.data.devices;
+      if (!Array.isArray(devices)) return { ok: false, failure: { kind: "invalid_response" } };
+      const out: HomeserverDevice[] = [];
+      for (const entry of devices) {
+        const device = asObject(entry);
+        if (!device || typeof device.device_id !== "string") return { ok: false, failure: { kind: "invalid_response" } };
+        const seen = device.last_seen_ts;
+        out.push({
+          deviceId: device.device_id,
+          displayName: typeof device.display_name === "string" ? device.display_name : null,
+          lastSeenTs: typeof seen === "number" && Number.isFinite(seen) ? seen : null,
+        });
+      }
+      return { ok: true, data: out };
+    },
+
+    async deactivateUser(userId) {
+      const result = await call("POST", `/_synapse/admin/v1/deactivate/${userPath(userId)}`, { ...admin, body: { erase: true } });
+      return result.ok ? { ok: true, data: null } : result;
+    },
+
+    async adminUserId() {
+      const result = await call("GET", "/_matrix/client/v3/account/whoami", admin);
+      if (!result.ok) return result;
+      const userId = result.data.user_id;
+      return typeof userId === "string" && userId.startsWith("@")
+        ? { ok: true, data: userId }
+        : { ok: false, failure: { kind: "invalid_response" } };
+    },
+
+    async ensureAdminCrossSigning(adminUserId) {
+      const keys = await client.queryKeys(adminUserId);
+      if (!keys.ok) return keys;
+      if (keys.data.crossSigning) return { ok: true, data: null };
+      const result = await call("POST", SIGNING_KEY_UPLOAD, { ...admin, body: throwawayMasterKey(adminUserId) });
+      return result.ok ? { ok: true, data: null } : result;
+    },
+
+    async uiaPasswordStage({ adminUserId, session, user }) {
+      const auth: Json = user
+        ? {
+            type: "m.login.password",
+            session,
+            identifier: { type: "m.id.user", user: user.userId },
+            password: user.password,
+          }
+        : { session };
+      // A fresh key every time, so the request always differs from what the
+      // admin account has published and reaches the interactive-auth check.
+      const sent = await send("POST", SIGNING_KEY_UPLOAD, { ...admin, body: { ...throwawayMasterKey(adminUserId), auth } });
+      if (!sent.ok) return sent;
+      const { status, body } = sent;
+      const errcode = errcodeOf(body);
+      if (status >= 200 && status < 300) return { ok: true, data: "not_challenged" };
+      if (status === 400) return { ok: true, data: "unknown_session" };
+      if (status === 401) {
+        const completed = Array.isArray(body?.completed) ? body.completed : [];
+        if (completed.includes("m.login.password")) return { ok: true, data: "completed" };
+        if (errcode === "M_FORBIDDEN") return { ok: true, data: "wrong_password" };
+        if (Array.isArray(body?.flows)) return { ok: true, data: "open" };
+        return { ok: false, failure: { kind: "rejected", status, errcode } };
+      }
+      if (status === 403) {
+        // M_FORBIDDEN: the session's stage is complete for an account that
+        // is not the requester (Synapse's "Invalid auth"). M_UNKNOWN: the
+        // session was opened on another route.
+        if (errcode === "M_FORBIDDEN") return { ok: true, data: "completed" };
+        if (errcode === "M_UNKNOWN") return { ok: true, data: "other_operation" };
+        return { ok: false, failure: { kind: "rejected", status, errcode } };
+      }
+      if (status >= 500) return { ok: false, failure: { kind: "server_error", status } };
+      return { ok: false, failure: { kind: "rejected", status, errcode } };
+    },
   };
+  return client;
+}
+
+const SIGNING_KEY_UPLOAD = "/_matrix/client/v3/keys/device_signing/upload";
+
+/** A cross-signing master key for `userId` whose private half is thrown away at once. */
+function throwawayMasterKey(userId: string): Json {
+  const { publicKey } = crypto.generateKeyPairSync("ed25519");
+  const raw = Buffer.from(publicKey.export({ format: "jwk" }).x ?? "", "base64url");
+  const key = raw.toString("base64").replace(/=+$/, "");
+  return { master_key: { user_id: userId, usage: ["master"], keys: { [`ed25519:${key}`]: key } } };
 }
 
 /** The loggable shape of a failure: kind, status and code only. */

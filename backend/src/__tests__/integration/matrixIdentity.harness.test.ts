@@ -14,9 +14,27 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import request from "supertest";
 import type { AccountStore } from "../../modules/matrix-identity/matrixIdentity.store";
 
-const state = vi.hoisted(() => ({ store: undefined as AccountStore | undefined }));
-vi.mock("../../lib/db", () => ({ createDb: () => ({}) }));
-vi.mock("../../modules/matrix-identity/matrixIdentity.store", () => ({ dbAccountStore: () => state.store }));
+const state = vi.hoisted(() => ({ store: undefined as AccountStore | undefined, db: {} as unknown, notices: [] as string[] }));
+vi.mock("../../lib/db", () => ({ createDb: () => state.db }));
+vi.mock("../../modules/matrix-identity/matrixIdentity.store", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  dbAccountStore: () => state.store,
+}));
+// The reset's email notice: no sender is wired in the repository yet; here one that records.
+vi.mock("../../modules/matrix-identity/matrixIdentity.notice", async (importOriginal) => ({
+  ...(await importOriginal<object>()),
+  resetNoticeSender: () => ({
+    configured: true,
+    async send(notice: { userId: string }) {
+      state.notices.push(notice.userId);
+      return true;
+    },
+  }),
+}));
+// The recent-sign-in check reads a GoTrue token; sign-in here is the test stub.
+vi.mock("../../middleware/recentSignIn", () => ({
+  requireRecentSignIn: () => (_req: unknown, _res: unknown, next: () => void) => next(),
+}));
 vi.mock("../../middleware/auth", () => ({
   requireAuth: (
     req: { get(name: string): string | undefined },
@@ -34,6 +52,9 @@ vi.mock("../../middleware/auth", () => ({
 
 import { app } from "../../app";
 import { memoryAccountStore } from "../../modules/matrix-identity/__tests__/fakes";
+import { tablesDb } from "../../modules/matrix-identity/__tests__/bridge";
+import { closeMatrixAccountsForUser } from "../../modules/matrix-identity/matrixIdentity.service";
+import type { Db } from "../../lib/db";
 import { createHomeserverAdmin, registrationMac } from "../../modules/matrix-identity/matrixIdentity.homeserver";
 import { openReauthSecret, sealReauthSecret } from "../../modules/matrix-identity/matrixIdentity.secrets";
 import { newPersonLocalpart, type MatrixAccountRow } from "../../modules/matrix-identity/matrixIdentity.shared";
@@ -138,6 +159,7 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     vi.stubEnv("MATRIX_REAUTH_ENCRYPTION_SECRET", ENCRYPTION_SECRET);
     memory = memoryAccountStore();
     state.store = memory.store;
+    state.db = tablesDb({}).db;
   });
 
   afterAll(() => {
@@ -202,7 +224,7 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     const row = rowOf(person);
     const password = openReauthSecret(ENCRYPTION_SECRET, row, {
       accountId: row.id,
-      ownerUserId: row.owner_user_id,
+      ownerUserId: row.owner_user_id ?? "",
       serverName: row.server_name,
       localpart: row.localpart,
     });
@@ -238,6 +260,8 @@ maybeDescribe("chat identity bridge against the local harness", () => {
       conflict_detected_at: null,
       deactivation_requested_at: null,
       deactivated_at: null,
+      identity_reset_window_started_at: null,
+      identity_reset_window_count: 0,
     };
     const seeded = memoryAccountStore([...memory.rows(), row]);
     memory = seeded;
@@ -341,5 +365,140 @@ maybeDescribe("chat identity bridge against the local harness", () => {
     const res = await session(owner);
     expect(res.status).toBe(409);
     expect(rowOf(owner).state).toBe("conflict");
+  });
+
+  // ── WP4: devices, identity reset, account deletion ─────────────────────
+
+  async function personOnChat(label: string) {
+    const owner = `${label}-${crypto.randomUUID()}`;
+    const res = await session(owner);
+    expect(res.status).toBe(200);
+    const login = await jwtLogin(HOME_A, res.body.login_token, { initial_device_display_name: `${label} browser` });
+    expect(login.status).toBe(200);
+    return { owner, userId: res.body.user_id as string, device: { id: login.json.device_id as string, token: login.json.access_token as string } };
+  }
+  const as = (owner: string) => ({
+    get: (route: string) => request(app).get(route).set("x-test-user", owner),
+    post: (route: string, body?: unknown) => request(app).post(route).set("x-test-user", owner).send(body as object),
+    del: (route: string) => request(app).delete(route).set("x-test-user", owner),
+  });
+  const whoami = async (token: string) => (await api(HOME_A, "GET", "/_matrix/client/v3/account/whoami", token)).status;
+
+  it("lists exactly the devices the homeserver has for the caller", async () => {
+    const { owner, userId, device } = await personOnChat("devices");
+    const second = await jwtLogin(HOME_A, (await session(owner)).body.login_token);
+    const listed = await as(owner).get("/matrix/devices");
+    expect(listed.status).toBe(200);
+    const fromBridge = (listed.body.devices as Json[]).map((d) => d.device_id).sort();
+    expect(fromBridge).toEqual((await devicesOf(userId)).sort());
+    expect(fromBridge).toEqual([device.id, second.json.device_id].sort());
+    expect((listed.body.devices as Json[]).find((d) => d.device_id === device.id)!.display_name).toBe("devices browser");
+  });
+
+  it("removing one device revokes its token and leaves the others", async () => {
+    const { owner, userId, device } = await personOnChat("remove-one");
+    const other = await jwtLogin(HOME_A, (await session(owner)).body.login_token);
+    expect((await as(owner).del(`/matrix/devices/${encodeURIComponent(device.id)}`)).status).toBe(204);
+    expect(await whoami(device.token)).toBe(401);
+    expect(await whoami(other.json.access_token)).toBe(200);
+    expect(await devicesOf(userId)).toEqual([other.json.device_id]);
+  });
+
+  it("sign out of chat everywhere removes every token-login device and revokes its token", async () => {
+    const { owner, userId, device } = await personOnChat("remove-all");
+    const other = await jwtLogin(HOME_A, (await session(owner)).body.login_token, { refresh_token: true });
+    expect(other.json.refresh_token).toEqual(expect.any(String));
+    const res = await as(owner).post("/matrix/devices/remove-all");
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual({ removed: 2 });
+    expect(await whoami(device.token)).toBe(401);
+    expect(await whoami(other.json.access_token)).toBe(401);
+    expect(await devicesOf(userId)).toEqual([]);
+    // The device's refresh token went with it.
+    const refreshed = await api(HOME_A, "POST", "/_matrix/client/v3/refresh", undefined, { refresh_token: other.json.refresh_token });
+    expect(refreshed.status).toBe(401);
+    expect(refreshed.json.access_token).toBeUndefined();
+  });
+
+  it("identity reset: the client replaces its master key ONLY with the bridge completing the password stage", async () => {
+    const { owner, userId, device } = await personOnChat("reset");
+    expect((await api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", device.token, crossSigningFor(userId))).status).toBe(200);
+    // Every device lost: a new browser signs in.
+    expect((await as(owner).post("/matrix/devices/remove-all")).status).toBe(200);
+    const fresh = await jwtLogin(HOME_A, (await session(owner)).body.login_token);
+    const token = fresh.json.access_token as string;
+    const replacement = crossSigningFor(userId);
+    const upload = (body: Json) => api(HOME_A, "POST", "/_matrix/client/v3/keys/device_signing/upload", token, body);
+    const challenge = await upload(replacement);
+    expect(challenge.status).toBe(401);
+    const sessionId = challenge.json.session as string;
+    // Without the bridge the session does not authorise anything.
+    expect((await upload({ ...replacement, auth: { session: sessionId } })).status).toBe(401);
+    // The bridge completes the stage server-to-server; the browser never sees the password.
+    const authorised = await as(owner).post("/matrix/identity-reset", { session: sessionId });
+    expect(authorised.status).toBe(200);
+    expect(authorised.body).toEqual({ status: "authorized" });
+    expect(JSON.stringify(authorised.body)).not.toMatch(/password/i);
+    expect(state.notices).toContain(owner);
+    const done = await upload({ ...replacement, auth: { session: sessionId } });
+    expect(done.status).toBe(200);
+    const query = await api(HOME_A, "POST", "/_matrix/client/v3/keys/query", token, { device_keys: { [userId]: [] } });
+    expect(query.json.master_keys[userId].keys).toEqual(replacement.master_key.keys);
+  });
+
+  it("identity reset never completes a session the client opened on another route", async () => {
+    const { owner, device } = await personOnChat("reset-other-route");
+    const deactivate = await api(HOME_A, "POST", "/_matrix/client/v3/account/deactivate", device.token, {});
+    expect(deactivate.status).toBe(401);
+    const res = await as(owner).post("/matrix/identity-reset", { session: deactivate.json.session });
+    expect(res.status).toBe(400);
+    expect(res.body.code).toBe("identity_reset_session_invalid");
+    // The deactivation session is still not authorised: the account stays.
+    expect((await api(HOME_A, "POST", "/_matrix/client/v3/account/deactivate", device.token, { auth: { session: deactivate.json.session } })).status).toBe(401);
+    expect(await whoami(device.token)).toBe(200);
+  });
+
+  it("identity reset is unavailable, typed, for an account that kept no password", async () => {
+    // Crash recovery drops the stored password (above); such an account cannot be reset.
+    const owner = `nopass-${crypto.randomUUID()}`;
+    await session(owner);
+    const row = rowOf(owner);
+    const stripped = memoryAccountStore(
+      memory.rows().map((r) => (r.id === row.id ? { ...r, reauth_secret_ciphertext: null, reauth_secret_iv: null, reauth_secret_tag: null } : r)),
+    );
+    memory = stripped;
+    state.store = stripped.store;
+    const res = await as(owner).post("/matrix/identity-reset", { session: "anything" });
+    expect(res.status).toBe(409);
+    expect(res.body.code).toBe("identity_reset_unavailable");
+  });
+
+  it("account deletion's step erases the account: tokens die, token login fails, the localpart is never registered again", async () => {
+    const { owner, userId, device } = await personOnChat("deleted");
+    const localpart = userId.slice(1).split(":")[0];
+    const closed = await closeMatrixAccountsForUser({} as Db, owner);
+    expect(closed).toEqual({ ok: true, data: { closed: 1, alreadyClosed: 0 } });
+    expect(rowOf(owner).state).toBe("deactivated");
+    expect(rowOf(owner).reauth_secret_ciphertext).toBeNull();
+    const user = await api(HOME_A, "GET", `/_synapse/admin/v2/users/${encodeURIComponent(userId)}`, adminToken);
+    expect(user.json.deactivated).toBe(true);
+    expect(user.json.erased).toBe(true);
+    expect(await devicesOf(userId)).toEqual([]);
+    expect(await whoami(device.token)).toBe(401);
+    // A token for the localpart, as the signing key would mint, is refused.
+    const forged = mintLoginToken({ localpart, serverName: SERVER, issuer: "matrix-local/home-a", signingKey: signingKey() });
+    const login = await jwtLogin(HOME_A, forged.token);
+    expect(login.status).toBe(403);
+    expect(login.json.errcode).toBe("M_USER_DEACTIVATED");
+    // The bridge mints nothing more for the person and registers nothing.
+    const again = await session(owner);
+    expect(again.status).toBe(403);
+    expect(again.body.code).toBe("chat_account_closed");
+    expect(again.body.login_token).toBeUndefined();
+    // Nor can the localpart be registered again on the homeserver.
+    const homeserver = createHomeserverAdmin({ baseUrl: HOME_A, registrationSharedSecret: sharedSecret(), adminAccessToken: adminToken, timeoutMs: 10_000 });
+    expect(await homeserver.registerUser({ localpart, password: "x".repeat(32) })).toEqual({ ok: false, failure: { kind: "user_in_use" } });
+    // Closing again changes nothing.
+    expect(await closeMatrixAccountsForUser({} as Db, owner)).toEqual({ ok: true, data: { closed: 0, alreadyClosed: 1 } });
   });
 });

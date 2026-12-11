@@ -6,32 +6,16 @@
 // traffic and never holds the person's Matrix access token.
 import type { MatrixAccountResponse, MatrixSessionResponse } from "@mike/contracts";
 import type { Db } from "../../lib/db";
-import { matrixIdentityConfiguration, type MatrixIdentityConfig } from "../../lib/matrixIdentityConfig";
+import type { MatrixIdentityConfig } from "../../lib/matrixIdentityConfig";
 import { failure, internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
-import {
-  createHomeserverAdmin,
-  describeHomeserverFailure,
-  type HomeserverAdmin,
-  type HomeserverFailure,
-} from "./matrixIdentity.homeserver";
+import { describeFailure, homeserverFor, readyMatrixIdentityConfig, UNAVAILABLE } from "./matrixIdentity.context";
+import type { HomeserverAdmin } from "./matrixIdentity.homeserver";
 import { ensureAccount, type ProvisionDeps } from "./matrixIdentity.provision";
 import { isPersonLocalpart, matrixUserId } from "./matrixIdentity.shared";
 import { dbAccountStore, type AccountStore } from "./matrixIdentity.store";
 import { LOGIN_TOKEN_TTL_SECONDS, mintLoginToken } from "./matrixIdentity.tokens";
 
-const describeFailure = (failure: HomeserverFailure) =>
-  Object.entries(describeHomeserverFailure(failure))
-    .map(([key, value]) => `${key}=${value}`)
-    .join(" ");
-
-const UNAVAILABLE = () =>
-  failure("not_found", "Chat sign-in is not available on this server.", "chat_identity_unavailable");
-
-/** The bridge's configuration, or null while it is switched off or not fully configured (inert). */
-export function readyMatrixIdentityConfig(env: NodeJS.ProcessEnv = process.env): MatrixIdentityConfig | null {
-  const configuration = matrixIdentityConfiguration(env);
-  return configuration.status === "ready" ? configuration.config : null;
-}
+export { readyMatrixIdentityConfig };
 
 export interface SessionOverrides {
   /** Tests substitute the homeserver client; production builds it from the configuration. */
@@ -39,15 +23,6 @@ export interface SessionOverrides {
   store?: AccountStore;
   config?: MatrixIdentityConfig | null;
   provision?: Partial<Omit<ProvisionDeps, "store" | "homeserver">>;
-}
-
-function homeserverFor(config: MatrixIdentityConfig): HomeserverAdmin {
-  return createHomeserverAdmin({
-    baseUrl: config.homeserverUrl,
-    registrationSharedSecret: config.registrationSharedSecret,
-    adminAccessToken: config.adminAccessToken,
-    timeoutMs: config.requestTimeoutMs,
-  });
 }
 
 /** GET: never provisions, never mints. */

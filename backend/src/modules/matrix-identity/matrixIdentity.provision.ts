@@ -66,6 +66,7 @@ import {
   matrixUserId,
   newPersonLocalpart,
   newReauthPassword,
+  secretBinding,
   type MatrixAccountRow,
 } from "./matrixIdentity.shared";
 import type { AccountStore } from "./matrixIdentity.store";
@@ -106,7 +107,7 @@ const defaultLog = (message: string, fields: Record<string, unknown>) =>
   console.error(`[matrix-identity] ${message}`, fields);
 
 function binding(row: Pick<MatrixAccountRow, "id" | "owner_user_id" | "server_name" | "localpart">): SecretBinding {
-  return { accountId: row.id, ownerUserId: row.owner_user_id, serverName: row.server_name, localpart: row.localpart };
+  return secretBinding(row);
 }
 
 /** Could this existing account only be the one an earlier attempt of ours registered? */

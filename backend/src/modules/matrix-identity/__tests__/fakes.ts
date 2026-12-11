@@ -1,9 +1,15 @@
 // Test doubles for the bridge: an AccountStore that keeps the table's
 // unique keys and compare-and-set rules in memory, and a homeserver that
 // behaves like Synapse's shared-secret registration and admin routes.
-import type { HomeserverAdmin, HomeserverFailure, HomeserverResult, HomeserverUser } from "../matrixIdentity.homeserver";
+import type {
+  HomeserverAdmin,
+  HomeserverFailure,
+  HomeserverResult,
+  HomeserverUser,
+  UiaSessionState,
+} from "../matrixIdentity.homeserver";
 import type { MatrixAccountRow } from "../matrixIdentity.shared";
-import type { AccountStore, NewAccount, StoreResult } from "../matrixIdentity.store";
+import { resetWindow, type AccountStore, type NewAccount, type StoreResult } from "../matrixIdentity.store";
 
 export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => Date = () => new Date()) {
   const rows: MatrixAccountRow[] = seed.map((row) => ({ ...row }));
@@ -56,6 +62,8 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
         conflict_detected_at: null,
         deactivation_requested_at: null,
         deactivated_at: null,
+        identity_reset_window_started_at: null,
+        identity_reset_window_count: 0,
       };
       rows.push(row);
       return { ok: true, data: copy(row) };
@@ -108,12 +116,100 @@ export function memoryAccountStore(seed: MatrixAccountRow[] = [], clock: () => D
       guarded(id, attempts, { provisioning_lease_until: null, updated_at: now.toISOString() });
       return { ok: true, data: null };
     },
+    async findActiveForOwners(ownerUserIds, serverName) {
+      const injected = fail("findActiveForOwners");
+      if (injected) return injected;
+      return {
+        ok: true,
+        data: rows
+          .filter((r) => r.owner_user_id !== null && ownerUserIds.includes(r.owner_user_id) && r.server_name === serverName && r.state === "active")
+          .map(copy),
+      };
+    },
+    async findAllForOwner(ownerUserId) {
+      const injected = fail("findAllForOwner");
+      if (injected) return injected;
+      return { ok: true, data: rows.filter((r) => r.owner_user_id === ownerUserId).map(copy) };
+    },
+    async beginDeactivation(read, now) {
+      const injected = fail("beginDeactivation");
+      if (injected) return injected;
+      const row = rows.find(
+        (r) =>
+          r.id === read.id &&
+          r.state === read.state &&
+          (read.state === "active" ||
+            read.state === "conflict" ||
+            (read.state === "provisioning" &&
+              r.provisioning_attempts === read.provisioning_attempts &&
+              (r.provisioning_lease_until === null || Date.parse(r.provisioning_lease_until) < now.getTime()))),
+      );
+      if (!row) return { ok: true, data: null };
+      Object.assign(row, {
+        state: "deactivating",
+        provisioning_lease_until: null,
+        deactivation_requested_at: now.toISOString(),
+        updated_at: now.toISOString(),
+      });
+      return { ok: true, data: copy(row) };
+    },
+    async markDeactivated(id, now) {
+      const injected = fail("markDeactivated");
+      if (injected) return injected;
+      const row = rows.find((r) => r.id === id && r.state === "deactivating");
+      if (!row) return { ok: true, data: null };
+      Object.assign(row, {
+        state: "deactivated",
+        deactivated_at: now.toISOString(),
+        updated_at: now.toISOString(),
+        reauth_secret_ciphertext: null,
+        reauth_secret_iv: null,
+        reauth_secret_tag: null,
+      });
+      return { ok: true, data: copy(row) };
+    },
+    async takeResetSlot(read, now, max, windowMs) {
+      const injected = fail("takeResetSlot");
+      if (injected) return injected;
+      const window = resetWindow(read, now, windowMs);
+      if (window.count >= max) return { ok: true, data: "limited" as const };
+      const row = rows.find(
+        (r) =>
+          r.id === read.id &&
+          r.state === "active" &&
+          r.identity_reset_window_count === read.identity_reset_window_count &&
+          r.identity_reset_window_started_at === read.identity_reset_window_started_at,
+      );
+      if (!row) return { ok: true, data: null };
+      if (window.fresh) {
+        row.identity_reset_window_started_at = now.toISOString();
+        row.identity_reset_window_count = 1;
+      } else {
+        row.identity_reset_window_count = window.count + 1;
+      }
+      return { ok: true, data: copy(row) };
+    },
   };
   return {
     store,
     rows: () => rows.map(copy),
-    failNext(op: "findPerson" | "insertProvisioning" | "claimLease" | "markActive") {
+    failNext(
+      op:
+        | "findPerson"
+        | "insertProvisioning"
+        | "claimLease"
+        | "markActive"
+        | "findActiveForOwners"
+        | "findAllForOwner"
+        | "beginDeactivation"
+        | "markDeactivated"
+        | "takeResetSlot",
+    ) {
       failNext = op;
+    },
+    /** Change a row directly, as another process (or a crash) would leave it. */
+    patch(id: string, patch: Partial<MatrixAccountRow>) {
+      Object.assign(rows.find((r) => r.id === id)!, patch);
     },
   };
 }
@@ -129,6 +225,16 @@ export interface FakeAccount {
   deviceKeys?: string[];
   /** Whether a cross-signing identity is published. */
   crossSigning?: boolean;
+  erased?: boolean;
+  /** Display names and last activity, by device id. */
+  deviceInfo?: Record<string, { displayName?: string; lastSeenTs?: number }>;
+}
+
+/** A user-interactive-auth session as the fake homeserver keeps it. */
+export interface FakeUiaSession {
+  route: "signing_keys" | "other";
+  /** The account whose password completed the stage, if any. */
+  completedFor: string | null;
 }
 
 /** A homeserver whose accounts live in a map; every call is recorded. */
@@ -140,6 +246,9 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
   let seq = 0;
   /** Runs after registration succeeds on the homeserver and before the answer leaves: a crash point. */
   let afterRegister: (() => Promise<void>) | null = null;
+  const sessions = new Map<string, FakeUiaSession>();
+  const adminId = `@bridgeadmin:${serverName}`;
+  let adminCrossSigning = false;
 
   const failed = (op: string): { ok: false; failure: HomeserverFailure } | null => {
     const failure = failures.get(op);
@@ -217,6 +326,64 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
       }
       return { ok: true, data: null };
     },
+    async listDeviceDetails(userId) {
+      calls.push({ op: "listDeviceDetails", args: { userId } });
+      const injected = failed("listDeviceDetails");
+      if (injected) return injected;
+      const account = accounts.get(userId);
+      if (!account) return { ok: false, failure: { kind: "not_found" } };
+      return {
+        ok: true,
+        data: account.devices.map((deviceId) => ({
+          deviceId,
+          displayName: account.deviceInfo?.[deviceId]?.displayName ?? null,
+          lastSeenTs: account.deviceInfo?.[deviceId]?.lastSeenTs ?? null,
+        })),
+      };
+    },
+    async deactivateUser(userId) {
+      calls.push({ op: "deactivateUser", args: { userId } });
+      const injected = failed("deactivateUser");
+      if (injected) return injected;
+      const account = accounts.get(userId);
+      if (!account) return { ok: false, failure: { kind: "not_found" } };
+      // As Synapse does with erase: devices, tokens and the password go.
+      account.deactivated = true;
+      account.erased = true;
+      account.devices = [];
+      account.password = "";
+      for (const [token, session] of tokens) if (session.userId === userId) tokens.delete(token);
+      return { ok: true, data: null };
+    },
+    async adminUserId() {
+      calls.push({ op: "adminUserId", args: {} });
+      const injected = failed("adminUserId");
+      if (injected) return injected;
+      return { ok: true, data: adminId };
+    },
+    async ensureAdminCrossSigning(id) {
+      calls.push({ op: "ensureAdminCrossSigning", args: { id } });
+      const injected = failed("ensureAdminCrossSigning");
+      if (injected) return injected;
+      adminCrossSigning = true;
+      return { ok: true, data: null };
+    },
+    async uiaPasswordStage({ adminUserId: requester, session, user }): Promise<HomeserverResult<UiaSessionState>> {
+      // The password is never recorded in `calls`.
+      calls.push({ op: "uiaPasswordStage", args: { requester, session, withPassword: Boolean(user), userId: user?.userId } });
+      const injected = failed(user ? "uiaSubmit" : "uiaRead");
+      if (injected) return injected;
+      if (!adminCrossSigning) return { ok: true, data: "not_challenged" };
+      const state = sessions.get(session);
+      if (!state) return { ok: true, data: "unknown_session" };
+      if (state.route !== "signing_keys") return { ok: true, data: "other_operation" };
+      if (user) {
+        const account = accounts.get(user.userId);
+        if (!account || !account.password || account.password !== user.password) return { ok: true, data: "wrong_password" };
+        state.completedFor = user.userId;
+      }
+      return { ok: true, data: state.completedFor ? "completed" : "open" };
+    },
     async queryKeys(userId) {
       calls.push({ op: "queryKeys", args: { userId } });
       const injected = failed("queryKeys");
@@ -233,6 +400,11 @@ export function fakeHomeserver(serverName: string, clock: () => number = () => D
     homeserver,
     accounts,
     calls,
+    sessions,
+    /** The account's own client opens a session, as the homeserver's 401 answer to its key upload would. */
+    openSession(id: string, route: FakeUiaSession["route"] = "signing_keys") {
+      sessions.set(id, { route, completedFor: null });
+    },
     count: (op: string) => calls.filter((c) => c.op === op).length,
     failNext(op: string, failure: HomeserverFailure) {
       failures.set(op, failure);

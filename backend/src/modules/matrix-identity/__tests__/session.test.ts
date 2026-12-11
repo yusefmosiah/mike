@@ -38,6 +38,8 @@ function row(patch: Partial<MatrixAccountRow>): MatrixAccountRow {
     created_at: "2026-12-11T10:00:00.000Z",
     updated_at: "2026-12-11T10:00:00.000Z",
     provisioned_at: "2026-12-11T10:00:00.000Z",
+    identity_reset_window_started_at: null,
+    identity_reset_window_count: 0,
     conflict_detected_at: null,
     deactivation_requested_at: null,
     deactivated_at: null,

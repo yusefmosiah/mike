@@ -1029,3 +1029,78 @@ export interface MatrixSessionResponse {
   login_token: string;
   expires_in: number;
 }
+
+/** One of the caller's own devices on this install's home. */
+export interface MatrixDevice {
+  device_id: string;
+  /** The name the device gave itself, or null. Chosen by the client: display it as text, never as markup. */
+  display_name: string | null;
+  /** ISO time of the device's last activity the homeserver recorded, or null. */
+  last_seen_at: string | null;
+}
+
+/** GET /matrix/devices. The signed-in caller's own devices only. */
+export interface MatrixDevicesResponse {
+  devices: MatrixDevice[];
+}
+
+/**
+ * POST /matrix/devices/remove-all ("sign out of chat everywhere") and
+ * DELETE /matrix/devices/:deviceId (204, no body). Both need a sign-in in the
+ * last five minutes (`403 recent_sign_in_required` otherwise) and MFA when
+ * enrolled. Every removed device loses its session, and with it the messages
+ * only it could read.
+ */
+export interface MatrixDevicesRemovedResponse {
+  removed: number;
+}
+
+/**
+ * POST /matrix/identity-reset. `session` is the `session` of the homeserver's
+ * 401 answer to the client's own upload of its new cross-signing keys
+ * (`POST /_matrix/client/v3/keys/device_signing/upload`). The backend
+ * completes that session's password stage server-to-server; the client then
+ * repeats the same upload with `auth: { session }`. Needs a sign-in in the
+ * last five minutes and MFA when enrolled; at most three a day.
+ *
+ * Typed refusals: `409 identity_reset_unavailable` (this account has no
+ * reset: a new chat account is the only way), `409
+ * identity_reset_not_configured` (the server cannot send the notice email,
+ * so it allows no reset), `400 identity_reset_session_invalid`, `429
+ * identity_reset_rate_limited`.
+ */
+export interface MatrixIdentityResetRequest {
+  session: string;
+}
+
+export interface MatrixIdentityResetResponse {
+  status: "authorized";
+}
+
+/**
+ * POST /matrix/contacts/resolve. Colleagues in one organisation the caller
+ * belongs to who have an active chat account on this install. Never creates
+ * an account for anyone; people without one are simply absent.
+ */
+export interface MatrixContactsResolveRequest {
+  org_id: string;
+  /** One member's account id. */
+  member_user_id?: string;
+  /** A prefix of a member's display name, a word of it, or their email address (case-insensitive). */
+  query?: string;
+  /** `next_cursor` from the previous page. */
+  cursor?: string;
+  /** 1–100, default 50. */
+  limit?: number;
+}
+
+export interface MatrixContact {
+  display_name: string | null;
+  /** `@localpart:server_name` */
+  user_id: string;
+}
+
+export interface MatrixContactsResolveResponse {
+  contacts: MatrixContact[];
+  next_cursor: string | null;
+}

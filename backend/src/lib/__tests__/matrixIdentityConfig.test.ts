@@ -124,10 +124,12 @@ describe("matrixIdentityConfiguration", () => {
     expect(matrixIdentityConfiguration(complete).status).toBe("ready");
   });
 
-  it("warns once at startup, without values, only when the bridge is on", () => {
+  it("warns once at startup, without values, only when the bridge is on and reset is allowed", () => {
     expect(matrixIdentityStartupWarning({})).toBeNull();
+    expect(matrixIdentityStartupWarning({ ...complete, MATRIX_IDENTITY_RESET: "off" })).toBeNull();
     const warning = matrixIdentityStartupWarning(complete);
-    expect(warning).toMatch(/deleting an account does not yet deactivate its chat account/);
+    expect(warning).toMatch(/no email sender for reset notices is configured/);
+    expect(warning).not.toMatch(/deleting an account/);
     for (const secret of Object.values(complete)) {
       if (secret && secret.length > 8) expect(warning).not.toContain(secret);
     }

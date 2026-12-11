@@ -11,7 +11,8 @@ export type MatrixAccountState = "provisioning" | "active" | "conflict" | "deact
 export interface MatrixAccountRow {
   id: string;
   kind: "person";
-  owner_user_id: string;
+  /** Null only on a closed row whose owner was deleted (a tombstone). */
+  owner_user_id: string | null;
   server_name: string;
   localpart: string;
   state: MatrixAccountState;
@@ -26,6 +27,10 @@ export interface MatrixAccountRow {
   conflict_detected_at: string | null;
   deactivation_requested_at: string | null;
   deactivated_at: string | null;
+  /** Start of the current 24-hour identity-reset window, or null before the first reset. */
+  identity_reset_window_started_at: string | null;
+  /** Identity resets taken in that window. */
+  identity_reset_window_count: number;
 }
 
 export const MATRIX_ACCOUNT_COLUMNS = [
@@ -46,6 +51,8 @@ export const MATRIX_ACCOUNT_COLUMNS = [
   "conflict_detected_at",
   "deactivation_requested_at",
   "deactivated_at",
+  "identity_reset_window_started_at",
+  "identity_reset_window_count",
 ].join(", ");
 
 /** A person's localpart: `p` and 20 characters of lower-case base32 (RFC 4648). */
@@ -76,6 +83,16 @@ export function isPersonLocalpart(value: unknown): value is string {
 
 export function matrixUserId(localpart: string, serverName: string): string {
   return `@${localpart}:${serverName}`;
+}
+
+/** The secret's associated-data binding: the row it was sealed for. */
+export function secretBinding(row: Pick<MatrixAccountRow, "id" | "owner_user_id" | "server_name" | "localpart">): {
+  accountId: string;
+  ownerUserId: string;
+  serverName: string;
+  localpart: string;
+} {
+  return { accountId: row.id, ownerUserId: row.owner_user_id ?? "", serverName: row.server_name, localpart: row.localpart };
 }
 
 /**

@@ -298,7 +298,7 @@ describe("POST /matrix/session", () => {
     expectNoSecrets([...logged, JSON.stringify(res.body)]);
     // The next call, with the homeserver back, provisions the same row.
     failing = false;
-    const retry = await session(memory.rows()[0].owner_user_id);
+    const retry = await session(memory.rows()[0].owner_user_id!);
     expect(retry.status).toBe(200);
     expect(memory.rows()).toHaveLength(1);
   });

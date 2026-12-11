@@ -1,8 +1,16 @@
 // Facade for the chat identity bridge: one Matrix account on this install's
-// homeserver per person, and short-lived login tokens for it.
+// homeserver per person, short-lived login tokens for it, the person's own
+// devices, identity reset, finding colleagues, and closing the account when
+// the person's account here is deleted.
 //
 //   matrixIdentity.session.ts    — the account view and the session (provision + mint)
 //   matrixIdentity.provision.ts  — the provisioning state machine
+//   matrixIdentity.devices.ts    — list and remove the caller's own devices
+//   matrixIdentity.reset.ts      — authorise an identity reset (completes the homeserver's password stage)
+//   matrixIdentity.notice.ts     — the email notice a reset must send first
+//   matrixIdentity.contacts.ts   — colleagues' chat ids, within one shared organisation
+//   matrixIdentity.deactivate.ts — closing a person's chat account (account deletion)
+//   matrixIdentity.context.ts    — configuration, clients and the caller's active account
 //   matrixIdentity.homeserver.ts — the homeserver calls made with the bridge's credentials
 //   matrixIdentity.tokens.ts     — ES256 login tokens
 //   matrixIdentity.secrets.ts    — the encrypted re-authentication password
@@ -15,3 +23,8 @@ export {
   getMatrixAccount,
   readyMatrixIdentityConfig,
 } from "./matrixIdentity.session";
+export { coarseNetwork } from "./matrixIdentity.context";
+export { listMatrixDevices, removeAllMatrixDevices, removeMatrixDevice } from "./matrixIdentity.devices";
+export { authorizeIdentityReset, RATE_LIMITED_CODE as IDENTITY_RESET_RATE_LIMITED } from "./matrixIdentity.reset";
+export { resolveColleagues } from "./matrixIdentity.contacts";
+export { closeMatrixAccountsForUser, describeCloseFailure } from "./matrixIdentity.deactivate";

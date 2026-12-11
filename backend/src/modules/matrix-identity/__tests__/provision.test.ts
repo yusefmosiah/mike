@@ -47,7 +47,7 @@ function setup(options: { identityReset?: "allowed" | "off"; secret?: string | n
 
 const bindingOf = (row: MatrixAccountRow) => ({
   accountId: row.id,
-  ownerUserId: row.owner_user_id,
+  ownerUserId: row.owner_user_id ?? "",
   serverName: row.server_name,
   localpart: row.localpart,
 });

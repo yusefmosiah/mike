@@ -246,6 +246,18 @@ describe("homeserver client", () => {
 
   it("has no way to use the admin 'log in as user' route", () => {
     const methods = Object.keys(client()).sort();
-    expect(methods).toEqual(["deleteDevices", "getUser", "listDevices", "logout", "queryKeys", "registerUser"]);
+    expect(methods).toEqual([
+      "adminUserId",
+      "deactivateUser",
+      "deleteDevices",
+      "ensureAdminCrossSigning",
+      "getUser",
+      "listDeviceDetails",
+      "listDevices",
+      "logout",
+      "queryKeys",
+      "registerUser",
+      "uiaPasswordStage",
+    ]);
   });
 });
