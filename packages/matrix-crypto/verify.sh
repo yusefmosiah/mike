@@ -15,12 +15,13 @@
 # github.com (apply.sh clones upstream anonymously over https) and crates.io.
 # The IndexedDB tests need wasm-pack and Google Chrome (wasm-pack fetches the
 # matching chromedriver). The browser binding (wasm-binding/) needs wasm-pack,
-# binaryen's wasm-opt, Node 22 with npm (its build installs Babel from
-# wasm-binding/package-lock.json), clang with the wasm32 target, and Chrome
-# for its browser test (see wasm-binding/build.sh). Without wasm-pack, Chrome
-# or wasm-opt this script fails, unless MATRIX_CRYPTO_SKIP_BROWSER=1
-# acknowledges that what needs them is skipped; the skip is then printed in
-# the result.
+# binaryen's wasm-opt version 133, Node 22 with npm (its build installs Babel
+# from wasm-binding/package-lock.json), clang with the wasm32 target, and
+# Chrome for its browser test (see wasm-binding/build.sh). Without wasm-pack
+# or Chrome this script fails, unless MATRIX_CRYPTO_SKIP_BROWSER=1
+# acknowledges that the tests run in Chrome are skipped; the skip is then
+# printed in the result. The skip never covers the binding's build, export
+# check or Node tests: without wasm-pack or wasm-opt those fail.
 # Build output goes to target/ in this directory; the clones to .upstream/.
 set -euo pipefail
 . "$(cd "$(dirname "$0")" && pwd)/lib.sh"
@@ -671,7 +672,8 @@ fi
 # (in-memory store) and in headless Chrome (IndexedDB, with a reload).
 binding_pkg="$here/target/binding-pkg/release"
 binding_upstream="$here/target/binding-pkg/upstream"
-binding_node_tests=18
+binding_node_tests=24
+binding_browser_checks=35
 binding_build() {
 	command -v node >/dev/null || die "the browser binding needs Node 22 (node is not on PATH)"
 	[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ] || die "the browser binding needs Node 22 or newer, found $(node --version)"
@@ -687,7 +689,12 @@ binding_node() {
 	grep -q "^# pass $binding_node_tests\$" "$1" && grep -q '^# fail 0$' "$1" ||
 		die "the binding's Node tests: expected $binding_node_tests passing and none failing"
 }
-binding_browser() { node "$here/wasm-binding/tests/browser.mjs" "$binding_pkg"; }
+binding_browser() {
+	node "$here/wasm-binding/tests/browser.mjs" "$binding_pkg" 2>&1 | tee "$1"
+	[ "${PIPESTATUS[0]}" = 0 ] || return 1
+	grep -q "($binding_browser_checks checks, " "$1" ||
+		die "the binding's Chrome test: expected $binding_browser_checks checks"
+}
 # Sizes of the shipped module (raw, gzip -9, brotli 11), recorded in README.
 binding_sizes() {
 	node -e '
@@ -698,21 +705,15 @@ binding_sizes() {
 		console.log(`release module: ${b.length} bytes raw, ${z.gzipSync(b, { level: 9 }).length} gzip -9, ${br.length} brotli 11`);
 	' "$binding_pkg/pkg/matrix_sdk_crypto_wasm_bg.wasm"
 }
-binding=skipped
-if command -v wasm-pack >/dev/null && command -v wasm-opt >/dev/null; then
-	binding=built
-elif [ "${MATRIX_CRYPTO_SKIP_BROWSER:-}" != 1 ]; then
-	die "the browser binding needs wasm-pack and binaryen's wasm-opt; install them, or set MATRIX_CRYPTO_SKIP_BROWSER=1 to skip it knowingly"
+# Not covered by MATRIX_CRYPTO_SKIP_BROWSER: build.sh fails, with how to
+# install it, on whatever it lacks (wasm-pack, wasm-opt 133, Node, npm).
+run "browser binding: build (release)" binding_build
+run "browser binding: exports are upstream's plus the additions" binding_exports
+run "browser binding: two machines from JavaScript, in Node, traps in child processes" binding_node "$tmp/binding-node.log"
+if [ "$browser" = chrome ]; then
+	run "browser binding: IndexedDB, a reload, the gate, traps and a failing store in headless Chrome" binding_browser "$tmp/binding-browser.log"
 fi
-if [ "$binding" = built ]; then
-	run "browser binding: build (release)" binding_build
-	run "browser binding: exports are upstream's plus the additions" binding_exports
-	run "browser binding: two machines from JavaScript, in Node" binding_node "$tmp/binding-node.log"
-	if [ "$browser" = chrome ]; then
-		run "browser binding: two machines on IndexedDB in headless Chrome, and a reload" binding_browser
-	fi
-	binding_size=$(binding_sizes)
-fi
+binding_size=$(binding_sizes)
 
 echo
 echo "upstream matrix-sdk-crypto tests: feature off: $(counts "$tmp/off.log")"
@@ -731,12 +732,8 @@ if [ "$browser" = chrome ]; then
 else
 	echo "IndexedDB browser tests: SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1): not verified"
 fi
-if [ "$binding" = built ]; then
-	echo "browser binding: exports checked; Node tests: $(sed -nE 's/^# pass ([0-9]+)$/\1 passed/p' "$tmp/binding-node.log"); headless Chrome: $([ "$browser" = chrome ] && echo passed || echo "SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1)")"
-	echo "  $binding_size"
-else
-	echo "browser binding: SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1, no wasm-pack or wasm-opt): not verified"
-fi
+echo "browser binding: exports checked; Node tests: $(sed -nE 's/^# pass ([0-9]+)$/\1 passed/p' "$tmp/binding-node.log"); headless Chrome: $([ "$browser" = chrome ] && echo "$binding_browser_checks checks passed" || echo "SKIPPED (MATRIX_CRYPTO_SKIP_BROWSER=1)")"
+echo "  $binding_size"
 echo
 echo "step times:"
 printf '  %s\n' "${summary[@]}"

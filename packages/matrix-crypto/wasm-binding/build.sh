@@ -9,19 +9,26 @@
 #   wasm-binding/build.sh --out DIR       output directory (default:
 #                                         ../target/binding-pkg/<profile>)
 #   wasm-binding/build.sh --upstream DIR  instead, upstream's binding from the
-#                                         clone with x-hybrid-olm off, as a
-#                                         debug build: the export check's
-#                                         reference (export-check.mjs)
+#                                         clone with x-hybrid-olm off, in
+#                                         the same profile (no wasm-opt): the
+#                                         export check's reference
+#                                         (export-check.mjs), which compares
+#                                         like with like
 #
 # The output is build output (under target/, ignored); checking a built
 # package into the repository is a later work package (S3.7f).
 #
 # Needs apply.sh to have run (.upstream/), rustup (the toolchain of
-# ../rust-toolchain.toml, with wasm32-unknown-unknown), wasm-pack 0.14.0,
-# binaryen's wasm-opt (release only), Node 22 and npm (Babel for the
-# CommonJS glue, from package-lock.json here), clang with the wasm32 target
-# (ring's C), and an LLVM archiver (see pick_ar). On a GitHub ubuntu runner:
-# clang and llvm-ar-<N> are preinstalled; install wasm-pack and binaryen.
+# ../rust-toolchain.toml, with wasm32-unknown-unknown and llvm-tools),
+# wasm-pack 0.14, binaryen's wasm-opt version 133 exactly (release only),
+# Node 22 and npm (Babel for the CommonJS glue, from package-lock.json
+# here), clang with the wasm32 target (ring's C), and an LLVM archiver (see
+# pick_ar). The wasm-bindgen CLI is not wasm-pack's download: the first
+# build installs the version Cargo.lock names with `cargo install --locked`
+# into ../target/tools/ (crates.io checksums and the CLI's own lockfile pin
+# it) and wasm-pack runs with --mode no-install, so it uses only that one.
+# On a GitHub ubuntu runner: clang is preinstalled; install wasm-pack and
+# binaryen (the workflow does).
 set -euo pipefail
 binding=$(cd "$(dirname "$0")" && pwd)
 . "$binding/../lib.sh"
@@ -42,7 +49,7 @@ done
 
 wasm_clone=$(repo_dir wasm)
 [ -f "$wasm_clone/Cargo.toml" ] || die "no patched binding at $wasm_clone; run apply.sh first"
-for tool in cargo wasm-pack node npm; do
+for tool in cargo wasm-pack node npm shasum; do
 	command -v "$tool" >/dev/null || die "$tool is not on PATH"
 done
 case $(wasm-pack --version) in
@@ -77,11 +84,32 @@ pick_ar() {
 AR_wasm32_unknown_unknown=$(pick_ar)
 export AR_wasm32_unknown_unknown
 
-# Paths in the module (panic locations) name no build machine.
+# Paths in the module (panic locations) name no build machine. RUSTFLAGS
+# is split on spaces, so a path with one cannot be remapped: refuse it.
 repo_root=$(cd "$binding/../../.." && pwd)
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
+case "$repo_root$cargo_home" in
+*[[:space:]]*) die "the checkout ($repo_root) or CARGO_HOME ($cargo_home) has a space in its path; RUSTFLAGS cannot carry it: build from a path without one" ;;
+esac
 export RUSTFLAGS="--remap-path-prefix=$repo_root=/src --remap-path-prefix=$cargo_home=/cargo ${RUSTFLAGS:-}"
 export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
+
+# The wasm-bindgen CLI, at the version the crate's Cargo.lock resolves (the
+# CLI must match the library), from crates.io with its own lockfile, in a
+# tool directory of ours. wasm-pack (--mode no-install) then uses this one
+# and downloads nothing.
+bindgen_for() {
+	local lock=$1 version dir
+	version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$lock")
+	[ -n "$version" ] || die "no wasm-bindgen in $lock"
+	dir="$here/target/tools/wasm-bindgen-cli-$version"
+	if [ "$("$dir/bin/wasm-bindgen" --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
+		echo "• installing wasm-bindgen-cli $version (cargo install --locked) into $dir" >&2
+		rm -rf "$dir"
+		(cd "$here" && cargo install --quiet --locked --root "$dir" wasm-bindgen-cli --version "=$version") >&2
+	fi
+	echo "$dir/bin"
+}
 
 # wasm-pack's own build step, with --out-name so that the generated files
 # keep upstream's names and upstream's loaders load them unchanged. No pack
@@ -89,16 +117,18 @@ export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-0}
 pack() {
 	local crate=$1 dest=$2 target=$3 mode=$4
 	shift 4
-	(cd "$crate" && CARGO_TARGET_DIR="$here/target/$target" wasm-pack build --no-pack --no-opt \
-		--target bundler --out-dir "$dest" --out-name matrix_sdk_crypto_wasm --weak-refs "$mode" "$@")
+	local bin
+	bin=$(bindgen_for "$crate/Cargo.lock")
+	(cd "$crate" && PATH="$bin:$PATH" CARGO_TARGET_DIR="$here/target/$target" wasm-pack build --mode no-install \
+		--no-pack --no-opt --target bundler --out-dir "$dest" --out-name matrix_sdk_crypto_wasm --weak-refs "$mode" "$@")
 }
 
 if [ -n "$upstream_out" ]; then
 	rm -rf "$upstream_out"
 	mkdir -p "$(dirname "$upstream_out")"
 	upstream_out=$(cd "$(dirname "$upstream_out")" && pwd)/$(basename "$upstream_out")
-	echo "• upstream's binding (feature off), debug, into $upstream_out (archiver $AR_wasm32_unknown_unknown)"
-	pack "$wasm_clone" "$upstream_out/pkg" binding-upstream --dev -- --locked
+	echo "• upstream's binding (feature off), $profile, into $upstream_out (archiver $AR_wasm32_unknown_unknown)"
+	pack "$wasm_clone" "$upstream_out/pkg" binding-upstream "--$profile" -- --locked
 	exit 0
 fi
 
@@ -114,8 +144,11 @@ pack "$binding" "$staging/pkg" binding "--$profile" -- --locked
 wasm="$staging/pkg/matrix_sdk_crypto_wasm_bg.wasm"
 wasm_opt_version="none (debug build)"
 if [ "$profile" = release ]; then
-	command -v wasm-opt >/dev/null || die "wasm-opt (binaryen) is not on PATH"
-	wasm_opt_version=$(wasm-opt --version)
+	command -v wasm-opt >/dev/null || die "wasm-opt (binaryen) is not on PATH: install binaryen version_133 (https://github.com/WebAssembly/binaryen/releases/tag/version_133)"
+	wasm_opt_version="$(wasm-opt --version) ($(command -v wasm-opt))"
+	# The same optimiser as CI, so that sizes and bytes compare.
+	[ "${wasm_opt_version%% (*}" = "wasm-opt version 133" ] ||
+		die "wasm-opt version 133 is required, found \"$wasm_opt_version\": install binaryen version_133 (https://github.com/WebAssembly/binaryen/releases/tag/version_133)"
 	# Upstream's release settings: optimise for size, keep the name section
 	# (its Cargo.toml's wasm-opt = ['-Oz', '-g']), then strip the debug
 	# information into the shipped module and keep the symbol map beside it
@@ -133,11 +166,9 @@ fi
 # babel.config.cjs adds preset-env for the running Node, which this build
 # leaves out).
 rm "$staging/pkg/matrix_sdk_crypto_wasm.js" "$staging/pkg/.gitignore"
-lock_sum=$(shasum -a 256 "$binding/package-lock.json" | cut -d' ' -f1)
-if [ "$(cat "$binding/node_modules/.installed-lock" 2>/dev/null)" != "$lock_sum" ]; then
-	(cd "$binding" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error)
-	echo "$lock_sum" >"$binding/node_modules/.installed-lock"
-fi
+# Every time: npm ci installs exactly package-lock.json (checking each
+# package's integrity hash) into a fresh node_modules, whatever was there.
+(cd "$binding" && npm ci --ignore-scripts --no-audit --no-fund --loglevel=error)
 # Run from here: Babel reads a root config only from its working directory,
 # and there is none here.
 (cd "$binding" && node_modules/.bin/babel --no-babelrc --plugins @babel/plugin-transform-modules-commonjs \
@@ -154,11 +185,19 @@ node "$binding/package-json.mjs" "$wasm_clone/package.json" >"$staging/package.j
 	echo "hybrid-crypto-wasm ($profile build)"
 	echo "matrix-sdk-crypto-wasm $WASM_SHA, series $(series_hash wasm)"
 	echo "matrix-rust-sdk $SDK_SHA, series $(series_hash sdk)"
-	echo "binding crate $(cat "$binding/Cargo.toml" "$binding/Cargo.lock" "$binding"/src/*.rs | shasum -a 256 | cut -d' ' -f1)"
+	echo "binding crate $(cat "$binding/Cargo.toml" "$binding/Cargo.lock" "$binding"/src/*.rs "$binding/build.sh" \
+		"$binding/package.json" "$binding/package-lock.json" "$binding/package-json.mjs" "$binding/NOTICE" |
+		shasum -a 256 | cut -d' ' -f1) (Cargo.toml, Cargo.lock, src, build.sh, package.json, package-lock.json, package-json.mjs, NOTICE)"
 	echo "$(cd "$binding" && rustc --version)"
 	wasm-pack --version
+	bin=$(bindgen_for "$binding/Cargo.lock")
+	echo "$("$bin/wasm-bindgen" --version) (cargo install --locked from crates.io, $bin)"
 	echo "wasm-opt: $wasm_opt_version"
 	echo "babel: $("$binding/node_modules/.bin/babel" --version)"
+	echo "node: $(node --version)"
+	cc=${CC_wasm32_unknown_unknown:-clang}
+	echo "C compiler for wasm32 (ring): $(command -v "$cc" || echo "$cc"): $("$cc" --version 2>/dev/null | head -1)"
+	echo "archiver: $AR_wasm32_unknown_unknown: $("$AR_wasm32_unknown_unknown" --version 2>/dev/null | grep -m1 -i version)"
 	echo
 	(cd "$staging" && find . -type f ! -name BUILD-INFO ! -name '*.debug.wasm' ! -name '*.symbols' | LC_ALL=C sort |
 		sed 's|^\./||' | while read -r f; do shasum -a 256 "$f"; done)

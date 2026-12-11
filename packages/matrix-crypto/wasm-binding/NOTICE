@@ -18,8 +18,10 @@ The module and its JavaScript combine:
   glue crate) and hybrid-crypto-wasm (this binding crate), from the
   repository this package is built in. GNU Affero General Public License,
   version 3 only.
-- Other Rust crates, each under its own licence, as listed in the build's
-  Cargo.lock.
+- Other Rust crates, each under its own licence (among them MPL-2.0,
+  BSD-3-Clause, ISC, Unicode-3.0 and BSL-1.0). This notice does not list
+  them yet, and the AGPL text is not yet shipped with the package: it is
+  not ready to be redistributed (README, "S3.7f's entry criteria").
 
 The combined work is distributed under the GNU Affero General Public
 License, version 3 only (AGPL-3.0-only); its corresponding source is the

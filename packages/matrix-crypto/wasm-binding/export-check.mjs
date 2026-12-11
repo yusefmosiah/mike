@@ -1,30 +1,62 @@
 // The export check: the built binding exports exactly what upstream's
-// binding exports, plus exactly this crate's additions, at three levels:
-// the JavaScript glue's exports, the TypeScript declarations, and the
-// WebAssembly module's own export section. A name that is new or missing
-// fails, and so does anything that would construct an inbound group session
-// from JavaScript or carry the handshake crate's own test surface.
+// binding exports, plus exactly this crate's additions. Compared at four
+// levels:
+//
+// - the TypeScript declarations: every exported name with its kind
+//   (function, class, enum, interface, type), and the member list of every
+//   class, enum and interface, line by line, so that a member added to an
+//   existing class fails even when it adds no new module export;
+// - the JavaScript glue's exports (the ES module) and the CommonJS copy's
+//   (which must export the same names as the ES module);
+// - the WebAssembly module's own export section.
+//
+// A name, kind or member that is new or missing fails, and so does anything
+// that would construct an inbound group session from JavaScript (beyond the
+// libolm migration path upstream already has, listed below) or carry the
+// handshake crate's own wasm-bindgen surface.
 //
 //   node export-check.mjs <upstream package dir> <our package dir>
 //
 // The upstream package is upstream's binding from the pinned clone with
-// x-hybrid-olm off (build.sh --upstream, a debug build: the names do not
-// depend on the profile); ours is build.sh's output.
-import { readFileSync } from "node:fs";
-import { join } from "node:path";
+// x-hybrid-olm off (build.sh --upstream, in the same profile as ours, since
+// the closure trampolines depend on dead-code elimination); ours is
+// build.sh's output.
+import { existsSync, readFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
 
-// This crate's additions (src/lib.rs). Change this list with the crate.
-const ADDED_FUNCTIONS = [
-    "encryptRoomEventChecked",
-    "encryptStateEventChecked",
-    "hybridEncryptionAlgorithm",
-    "hybridPrekeyHealth",
-    "hybridRetireAfterRestore",
-    "hybridRoomAlgorithm",
-    "hybridRoomEventAlgorithm",
-];
-// Declared for TypeScript only (no runtime value).
-const ADDED_TYPES = ["HybridPrekeyHealth"];
+// This crate's additions (src/lib.rs), by kind. Change these with the crate.
+const ADDED = {
+    function: [
+        "decryptRoomEventChecked",
+        "encryptRoomEventChecked",
+        "encryptStateEventChecked",
+        "hybridEncryptionAlgorithm",
+        "hybridGetRoomEncryption",
+        "hybridModuleHealthy",
+        "hybridPrekeyHealth",
+        "hybridRetireAfterRestore",
+        "hybridRoomAlgorithm",
+        "hybridSetRoomEncryption",
+    ],
+    // Declared for TypeScript only (no runtime value).
+    interface: ["HybridDecryptedRoomEvent", "HybridPrekeyHealth", "HybridRoomEncryption", "HybridRoomEncryptionOptions"],
+    class: [],
+    enum: [],
+    type: [],
+    // In the module's export section only, not in the glue: the private
+    // start function that chains the panic hook (wasm-bindgen calls it from
+    // the module's start; the glue does not export it).
+    wasmOnly: ["install_panic_hook"],
+};
+
+// Inherited from upstream and inert here, so allowed although they bring
+// keys in from outside: `Migration.migrateMegolmSessions` stores a libolm
+// `PickledInboundGroupSession` (upstream's libolm migration). Such a room key
+// is recorded as Megolm v1, which the hybrid-only core refuses to decrypt
+// with and `decryptRoomEventChecked` rejects; the driver (S3.7d) must not
+// expose `Migration` at all (README, "What the binding must not expose").
+const INHERITED_KEY_PATHS = ["Migration", "PickledInboundGroupSession"];
 
 const [upstreamDir, oursDir] = process.argv.slice(2);
 if (!upstreamDir || !oursDir) {
@@ -34,10 +66,10 @@ if (!upstreamDir || !oursDir) {
 
 const read = (dir, file) => readFileSync(join(dir, "pkg", file), "utf8");
 const sorted = (names) => [...new Set(names)].sort();
+const failures = [];
 
-/** Names the wasm-bindgen glue module exports. */
-function jsExports(dir) {
-    const src = read(dir, "matrix_sdk_crypto_wasm_bg.js");
+/** Names an ES module of wasm-bindgen glue exports. */
+function esExports(src) {
     const names = [...src.matchAll(/^export (?:async )?(?:function\*?|class|const|let|var) ([A-Za-z_$][\w$]*)/gm)].map(
         (m) => m[1],
     );
@@ -50,14 +82,45 @@ function jsExports(dir) {
     return sorted(names);
 }
 
-/** Names the generated TypeScript declarations export. */
-function dtsExports(dir) {
+/**
+ * Names Babel's CommonJS output exports, by loading it: the glue only
+ * defines functions and classes until a module is handed to it
+ * (`__wbg_set_wasm`), so requiring it runs nothing of the binding.
+ */
+function cjsExports(file) {
+    return sorted(Object.keys(createRequire(import.meta.url)(resolve(file))));
+}
+
+/**
+ * The TypeScript declarations: `kind name` for each export, and for each
+ * class, enum and interface its member lines (doc comments dropped, one
+ * declaration per line as wasm-bindgen writes them).
+ */
+function declarations(dir) {
     const src = read(dir, "matrix_sdk_crypto_wasm.d.ts");
-    return sorted(
-        [...src.matchAll(/^export (?:declare )?(?:function|class|enum|const enum|interface|type|const) ([A-Za-z_$][\w$]*)/gm)].map(
-            (m) => m[1],
-        ),
-    );
+    const kinds = new Map();
+    const members = new Map();
+    const re = /^export (?:declare )?(function|class|enum|const enum|interface|type|const) ([A-Za-z_$][\w$]*)/gm;
+    for (const m of src.matchAll(re)) {
+        const kind = m[1] === "const enum" ? "enum" : m[1];
+        kinds.set(m[2], kind);
+        if (!["class", "enum", "interface"].includes(kind)) continue;
+        const open = src.indexOf("{", m.index);
+        let depth = 0;
+        let end = open;
+        for (; end < src.length; end++) {
+            if (src[end] === "{") depth++;
+            else if (src[end] === "}" && --depth === 0) break;
+        }
+        const body = src
+            .slice(open + 1, end)
+            .replace(/\/\*[\s\S]*?\*\//g, "")
+            .split("\n")
+            .map((l) => l.trim())
+            .filter((l) => l && !l.startsWith("//"));
+        members.set(m[2], body);
+    }
+    return { kinds, members };
 }
 
 /** The WebAssembly module's export section. */
@@ -66,58 +129,136 @@ function wasmExports(dir) {
     return sorted(WebAssembly.Module.exports(new WebAssembly.Module(bytes)).map((e) => e.name));
 }
 
-const failures = [];
+// wasm-bindgen's own plumbing, the only names not compared: `__wbg_*` (the
+// glue's shims for what the module imports, the glue's `__wbg_set_wasm`,
+// and the module's `__wbg_<class>_free` destructors) and `__wbindgen_*` (its
+// allocator, externref table, exception store and start). wasm-bindgen
+// generates them for whatever API it plumbs, and they are no API a caller
+// is meant to reach: every class, function or member they could serve is a
+// declared export, compared exactly above. Several carry hashes of the crate
+// graph that differ between two builds. Everything else is compared, with
+// the crate hashes in names replaced: the externref helpers and abort
+// handlers exactly, and the closure trampolines
+// (`wasm_bindgen_<hash>___convert__closures_____invoke_*`, which call a
+// Rust closure handed to JavaScript, one per closure signature) as a class
+// of their own: ours may have no trampoline upstream lacks (a new closure
+// signature crossing to JavaScript fails), while one of upstream's may be
+// missing, since the feature compiles out code that used it; those are
+// listed. Both builds must be the same profile (build.sh --upstream builds
+// upstream's in the profile ours is), as dead-code elimination differs.
+const plumbing = (n) => /^__wbg|^__wbindgen/.test(n);
+const trampoline = (n) => /^wasm_bindgen_<hash>___convert__closures_/.test(n);
+const unhash = (n) => n.replace(/_[0-9a-f]{16}(?=_)/g, "_<hash>");
+
+const expected = (kinds) => sorted(kinds.flatMap((k) => ADDED[k]));
 function compare(level, upstream, ours, added) {
     const missing = upstream.filter((n) => !ours.includes(n));
     const extra = ours.filter((n) => !upstream.includes(n));
-    const want = sorted(added);
     if (missing.length) failures.push(`${level}: missing upstream's ${missing.join(", ")}`);
-    if (JSON.stringify(sorted(extra)) !== JSON.stringify(want)) {
-        failures.push(`${level}: the additions are [${sorted(extra).join(", ")}], expected [${want.join(", ")}]`);
+    if (JSON.stringify(sorted(extra)) !== JSON.stringify(sorted(added))) {
+        failures.push(`${level}: the additions are [${sorted(extra).join(", ")}], expected [${sorted(added).join(", ")}]`);
     }
     console.log(`${level}: upstream ${upstream.length}, ours ${ours.length}, added ${extra.length}${missing.length ? `, missing ${missing.length}` : ""}`);
-    return { upstream, ours, extra };
 }
 
-// Internal names, not API: the glue's shims for what the module imports
-// (`__wbg_*`, `__wbindgen_*`) and the module's own runtime and closure
-// trampolines (`__wbindgen_*`, `__externref_*`, `wasm_bindgen_<hash>___*`).
-// Their names carry hashes of the crate graph and differ between debug and
-// release, so they cannot be compared across two builds; they are counted
-// and listed. Every other name is compared exactly, at each level.
-const internal = (n) => /^__wbg|^__wbindgen|^__externref|^__wbg_|^wasm_bindgen_[0-9a-f]+___/.test(n);
-const api = (names) => names.filter((n) => !internal(n));
-const jsUp = jsExports(upstreamDir);
-const jsOurs = jsExports(oursDir);
+// 1. Declarations: names with their kinds, then the members.
+const up = declarations(upstreamDir);
+const ours = declarations(oursDir);
+compare(
+    "TypeScript declarations (kind and name)",
+    [...up.kinds].map(([n, k]) => `${k} ${n}`),
+    [...ours.kinds].map(([n, k]) => `${k} ${n}`),
+    Object.entries(ADDED)
+        .filter(([k]) => k !== "wasmOnly")
+        .flatMap(([k, names]) => names.map((n) => `${k} ${n}`)),
+);
+let memberCount = 0;
+for (const [name, lines] of up.members) {
+    const mine = ours.members.get(name);
+    if (!mine) continue; // reported as missing above
+    memberCount += lines.length;
+    const gone = lines.filter((l) => !mine.includes(l));
+    const added = mine.filter((l) => !lines.includes(l));
+    if (gone.length || added.length) {
+        failures.push(
+            `${up.kinds.get(name)} ${name}'s members differ: ${added.map((l) => `+ ${l}`).concat(gone.map((l) => `- ${l}`)).join("; ")}`,
+        );
+    }
+}
+console.log(`members of upstream's ${up.members.size} classes, enums and interfaces: ${memberCount} lines, compared one by one`);
+
+// 2. The glue: ES module against upstream's, CommonJS copy against ours.
+const jsUp = esExports(read(upstreamDir, "matrix_sdk_crypto_wasm_bg.js"));
+const jsOurs = esExports(read(oursDir, "matrix_sdk_crypto_wasm_bg.js"));
+const api = (names) => names.filter((n) => !plumbing(n));
+compare("JavaScript glue exports (ES module)", api(jsUp), api(jsOurs), expected(["function", "class", "enum"]));
+const cjsFile = join(oursDir, "pkg", "matrix_sdk_crypto_wasm_bg.cjs");
+if (existsSync(cjsFile)) {
+    const cjs = cjsExports(cjsFile);
+    if (JSON.stringify(cjs) !== JSON.stringify(jsOurs)) {
+        const only = (a, b) => a.filter((n) => !b.includes(n));
+        failures.push(`the CommonJS glue's exports differ from the ES module's: only CommonJS [${only(cjs, jsOurs).join(", ")}], only ES [${only(jsOurs, cjs).join(", ")}]`);
+    }
+    console.log(`JavaScript glue exports (CommonJS): ${cjs.length}, the same names as the ES module's`);
+} else {
+    failures.push(`no CommonJS glue at ${cjsFile}`);
+}
+
+// 3. The module itself. Additions appear under their JavaScript names.
 const wasmUp = wasmExports(upstreamDir);
 const wasmOurs = wasmExports(oursDir);
-compare("JavaScript glue exports", api(jsUp), api(jsOurs), ADDED_FUNCTIONS);
-compare("TypeScript declarations", dtsExports(upstreamDir), dtsExports(oursDir), [...ADDED_FUNCTIONS, ...ADDED_TYPES]);
-compare("WebAssembly module exports", api(wasmUp), api(wasmOurs), ADDED_FUNCTIONS);
+const wasmApiUp = api(wasmUp).map(unhash);
+const wasmApiOurs = api(wasmOurs).map(unhash);
+compare(
+    "WebAssembly module exports (outside the closure trampolines)",
+    wasmApiUp.filter((n) => !trampoline(n)),
+    wasmApiOurs.filter((n) => !trampoline(n)),
+    expected(["function", "wasmOnly"]),
+);
+const trampUp = wasmApiUp.filter(trampoline);
+const trampOurs = wasmApiOurs.filter(trampoline);
+const newTramps = trampOurs.filter((n) => !trampUp.includes(n));
+const goneTramps = trampUp.filter((n) => !trampOurs.includes(n));
+if (newTramps.length) failures.push(`closure trampolines upstream's build does not have: ${newTramps.join(", ")}`);
 console.log(
-    `internal names (not compared): glue shims upstream ${jsUp.length - api(jsUp).length}, ours ${jsOurs.length - api(jsOurs).length}; ` +
-        `module runtime upstream ${wasmUp.length - api(wasmUp).length}, ours ${wasmOurs.length - api(wasmOurs).length}`,
+    `closure trampolines: upstream ${trampUp.length}, ours ${trampOurs.length}, new ${newTramps.length}` +
+        (goneTramps.length ? `; compiled out with the feature: ${goneTramps.join(", ")}` : ""),
+);
+console.log(
+    `wasm-bindgen plumbing (__wbg*, __wbindgen*; not compared): glue upstream ${jsUp.length - api(jsUp).length}, ours ${jsOurs.length - api(jsOurs).length}; ` +
+        `module upstream ${wasmUp.length - api(wasmUp).length}, ours ${wasmOurs.length - api(wasmOurs).length}`,
 );
 
-// Belt and braces, on top of the exact comparison above.
-const ourDts = read(oursDir, "matrix_sdk_crypto_wasm.d.ts");
-const igs = ourDts.match(/export class InboundGroupSession \{[\s\S]*?\n\}/);
+// 4. Belt and braces, on top of the exact comparison above.
+// The `InboundGroupSession` class: no public constructor, no static factory.
+const igs = ours.members.get("InboundGroupSession");
 if (!igs) failures.push("InboundGroupSession is not declared");
-else if (!/private constructor\(\);/.test(igs[0]) || /static \w+\(/.test(igs[0])) {
+else if (!igs.includes("private constructor();") || igs.some((l) => /^static /.test(l))) {
     failures.push("InboundGroupSession can be constructed from JavaScript (a public constructor or a static factory)");
 }
-const raw = wasmOurs;
-const constructing = raw.filter((n) => /^inboundgroupsession_(new|from|import)/i.test(n));
+const constructing = wasmOurs.filter((n) => /^inboundgroupsession_(new|from|import)/i.test(n));
 if (constructing.length) failures.push(`WebAssembly exports construct an inbound group session: ${constructing.join(", ")}`);
+for (const name of INHERITED_KEY_PATHS) {
+    if (!up.kinds.has(name)) failures.push(`${name} is listed as inherited from upstream but upstream does not declare it: update the list`);
+}
 // The handshake crate's own wasm-bindgen surface (packages/pqolm, feature
-// `wasm`): its classes, its four name functions and its known-answer hooks.
-const handshake = /^(pq|kat)|^(algorithm|kemKeyAlgorithm|roomAlgorithm|derivationLabel)$|_kat|^Pq/i;
-const leaked = [...jsOurs, ...raw].filter((n) => handshake.test(n));
+// `wasm`, src/web.rs): its classes (Pq*), its four name functions (snake
+// case there: algorithm, kem_key_algorithm, room_algorithm,
+// derivation_label) and its known-answer hooks (kat_*), in either case.
+const handshake = /^(pq|kat_)|_kat_|^(algorithm|kem_?key_?algorithm|room_?algorithm|derivation_?label)$/i;
+const leaked = [...jsOurs, ...wasmOurs, ...ours.kinds.keys()].filter((n) => handshake.test(n));
 if (leaked.length) failures.push(`the handshake crate's own exports leaked in: ${sorted(leaked).join(", ")}`);
 
-console.log(`additions: ${ADDED_FUNCTIONS.join(", ")} (and the type ${ADDED_TYPES.join(", ")})`);
+console.log(
+    `additions: functions ${ADDED.function.join(", ")}; interfaces ${ADDED.interface.join(", ")}; ` +
+        `module only ${ADDED.wasmOnly.join(", ")}` +
+        `; inherited key paths allowed (inert, not for the driver): ${INHERITED_KEY_PATHS.join(", ")}`,
+);
 if (failures.length) {
     for (const f of failures) console.error(`✗ ${f}`);
     process.exit(1);
 }
-console.log("✓ exports: upstream's binding, exactly, plus the listed additions; no inbound group session constructor, no handshake test surface");
+console.log(
+    "✓ exports: upstream's binding, exactly (names, kinds and members), plus the listed additions; " +
+        "the InboundGroupSession class has no constructor or factory; no handshake surface",
+);
