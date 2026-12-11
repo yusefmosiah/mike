@@ -220,7 +220,11 @@ export function createHomeserverAdmin(options: HomeserverAdminOptions): Homeserv
     }
     const errcode = errcodeOf(parsed);
     if (errcode === "M_USER_IN_USE") return { ok: false, failure: { kind: "user_in_use" } };
-    if (status === 404 && (errcode === "M_NOT_FOUND" || errcode === null)) {
+    // Only Synapse's own answer counts as "no such thing". A bare 404 (a
+    // reverse proxy that blocks /_synapse/admin, a wrong base URL) is a
+    // refusal: treating it as "gone" would let account deletion mark a live
+    // chat account closed.
+    if (status === 404 && errcode === "M_NOT_FOUND") {
       return { ok: false, failure: { kind: "not_found" } };
     }
     if (status >= 500) return { ok: false, failure: { kind: "server_error", status } };

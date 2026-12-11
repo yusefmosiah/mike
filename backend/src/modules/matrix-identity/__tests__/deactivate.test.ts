@@ -118,7 +118,37 @@ describe("closeMatrixAccountsForUser", () => {
     const result = await closeMatrixAccountsForUser(db, OWNER, { ...t.overrides, store: memory.store });
     expect(result).toEqual({ ok: true, data: { closed: 1, alreadyClosed: 0 } });
     expect(memory.rows()[0].state).toBe("deactivated");
-    expect(t.hs.calls.map((c) => c.op)).toEqual(["listDevices", "deactivateUser"]);
+    expect(t.hs.calls.map((c) => c.op)).toEqual(["adminUserId", "listDevices", "deactivateUser"]);
+  });
+
+  it("does not believe a missing account for a row that was active, and keeps the deletion waiting", async () => {
+    const t = testBridge();
+    const row = await t.provision(OWNER);
+    t.hs.accounts.delete(userIdOf(row));
+    const result = await closeMatrixAccountsForUser(db, OWNER, t.overrides);
+    expect(result).toMatchObject({ ok: false, kind: "error" });
+    if (!result.ok) expect(describeCloseFailure(result)).toBe("chat account not closed: step=list_devices kind=not_found");
+    expect(t.memory.rows()[0].state).toBe("deactivating");
+    expect(t.logs.some((l) => l.message.startsWith("ALERT a chat account that was active is missing"))).toBe(true);
+  });
+
+  it("fails, and believes nothing, when a bare 404 or another homeserver answers", async () => {
+    const t = testBridge();
+    await t.provision(OWNER);
+    // A proxy blocking the admin API answers a plain 404: the client reports it as a refusal.
+    t.hs.failNext("listDevices", { kind: "rejected", status: 404, errcode: null });
+    const blocked = await closeMatrixAccountsForUser(db, OWNER, t.overrides);
+    if (!blocked.ok) expect(describeCloseFailure(blocked)).toBe("chat account not closed: step=list_devices kind=rejected status=404");
+    expect(blocked.ok).toBe(false);
+    t.hs.failNext("adminUserId", { kind: "rejected", status: 404, errcode: null });
+    expect((await closeMatrixAccountsForUser(db, OWNER, t.overrides)).ok).toBe(false);
+    // An admin account on another server name: not the configured homeserver.
+    const elsewhere = { ...t.hs.homeserver, adminUserId: async () => ({ ok: true as const, data: "@bridgeadmin:home-z.test" }) };
+    const wrong = await closeMatrixAccountsForUser(db, OWNER, { ...t.overrides, homeserver: elsewhere });
+    if (!wrong.ok) expect(describeCloseFailure(wrong)).toBe("chat account not closed: step=whoami kind=wrong_homeserver");
+    expect(wrong.ok).toBe(false);
+    expect(t.memory.rows()[0].state).toBe("deactivating");
+    expect(t.hs.accounts.get(userIdOf(t.memory.rows()[0]))!.deactivated).toBeFalsy();
   });
 
   it("closes a conflict row without touching the foreign account at its localpart, and raises an alert", async () => {

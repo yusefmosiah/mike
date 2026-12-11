@@ -8,7 +8,7 @@ import { createHomeserverAdmin, type UiaSessionState } from "../matrixIdentity.h
 const ADMIN_TOKEN = "syt_admin_token_value";
 const LEAK = "internal: synapse db at 10.0.0.3";
 
-type Answer = { status: number; body: unknown };
+type Answer = { status: number; body: unknown; raw?: string };
 type Sent = { method: string; url: string; authorization: string | null; body: Record<string, any> | null };
 
 function scripted(answers: Answer[]) {
@@ -23,7 +23,9 @@ function scripted(answers: Answer[]) {
       body: init?.body ? JSON.parse(String(init.body)) : null,
     });
     const answer = answers.shift() ?? { status: 500, body: { errcode: "M_UNKNOWN", error: LEAK } };
-    return new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
+    return answer.raw !== undefined
+      ? new Response(answer.raw, { status: answer.status, headers: { "content-type": "text/html" } })
+      : new Response(JSON.stringify(answer.body), { status: answer.status, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   const client = createHomeserverAdmin({
     baseUrl: "http://hs.test",
@@ -82,6 +84,20 @@ describe("devices and deactivation", () => {
     const failed = await client.deactivateUser("@pabc:home-a.test");
     expect(failed).toEqual({ ok: false, failure: { kind: "server_error", status: 502 } });
     expect(JSON.stringify(failed)).not.toContain(LEAK);
+  });
+
+  it("never reads a bare 404 (a proxy blocking the admin API) as a missing account", async () => {
+    const html = "<html><body>404 Not Found</body></html>";
+    const { client } = scripted([
+      { status: 404, body: null, raw: html },
+      { status: 404, body: null, raw: html },
+      { status: 404, body: { errcode: "M_UNRECOGNIZED", error: LEAK } },
+      { status: 404, body: null, raw: html },
+    ]);
+    expect(await client.listDevices("@pabc:home-a.test")).toEqual({ ok: false, failure: { kind: "rejected", status: 404, errcode: null } });
+    expect(await client.deactivateUser("@pabc:home-a.test")).toEqual({ ok: false, failure: { kind: "rejected", status: 404, errcode: null } });
+    expect(await client.getUser("@pabc:home-a.test")).toEqual({ ok: false, failure: { kind: "rejected", status: 404, errcode: "M_UNRECOGNIZED" } });
+    expect(await client.listDeviceDetails("@pabc:home-a.test")).toEqual({ ok: false, failure: { kind: "rejected", status: 404, errcode: null } });
   });
 
   it("reads the admin account's own id", async () => {

@@ -123,14 +123,30 @@ async function closeRow(
       ids,
     );
   } else {
+    // A positive signal that this is the configured homeserver before any
+    // "gone" is believed: the admin token works and its account is on the
+    // configured server name. Anything else fails and is retried.
+    const admin = await b.homeserver.adminUserId();
+    if (!admin.ok) return closeFailed(b, ids, "whoami", admin.failure);
+    if (!admin.data.endsWith(`:${row.server_name}`)) {
+      b.log("ALERT the homeserver's admin account is not on the configured server name; chat account not closed", ids);
+      return internalFailure(new Error("chat account not closed: step=whoami kind=wrong_homeserver"));
+    }
+    // "No such account" is acceptable only for a row that never became
+    // active: its registration may never have reached the homeserver.
+    // Synapse never deletes an account, so for a row that did become active
+    // it means something is wrong (a restored homeserver database, a
+    // misrouted request), and an operator must look.
+    const missingIsFine = row.provisioned_at === null;
     const userId = matrixUserId(row.localpart, row.server_name);
     const devices = await deleteEveryDevice(b.homeserver, userId);
     if (!devices.ok) return closeFailed(b, ids, devices.step, devices.failure);
+    if (devices.missing && !missingIsFine) {
+      b.log("ALERT a chat account that was active is missing from the homeserver; chat account not closed", ids);
+      return closeFailed(b, ids, "list_devices", { kind: "not_found" });
+    }
     const deactivated = await b.homeserver.deactivateUser(userId);
-    // not_found: the account was never registered (a provisioning row whose
-    // registration never reached the homeserver). The tombstone still keeps
-    // its localpart from ever being given out.
-    if (!deactivated.ok && deactivated.failure.kind !== "not_found") {
+    if (!deactivated.ok && !(deactivated.failure.kind === "not_found" && missingIsFine)) {
       return closeFailed(b, ids, "deactivate", deactivated.failure);
     }
   }
