@@ -133,6 +133,23 @@ run "matrix-sdk-crypto-ffi native, feature on" sdk_cargo check -p matrix-sdk-cry
 run "matrix-sdk-crypto-wasm binding wasm32, feature off" wasm_cargo check --target wasm32-unknown-unknown
 run "matrix-sdk-crypto-wasm binding wasm32, feature on" wasm_cargo check --target wasm32-unknown-unknown --features x-hybrid-olm
 
+# ---- 4b. pqolm's wasm-bindgen exports (its own WebAssembly test surface)
+# compile only with its `wasm` feature. Nothing in the binding's graph may
+# turn that on, or the binding's module would export them. Checked on the
+# feature graph, which needs no build; reading the built module's export
+# section (packages/pqolm/wasm-tests/exports.mjs) needs a full wasm build of
+# the binding and was done by hand for work package S3.1b.
+pqolm_wasm_exports_off() {
+	local tree
+	tree=$(wasm_cargo tree --target wasm32-unknown-unknown --features x-hybrid-olm -e features -i pqolm)
+	echo "$tree" | grep -q '^pqolm v' || die "pqolm is not in the binding's graph with x-hybrid-olm on"
+	if echo "$tree" | grep -q 'pqolm feature "wasm"'; then
+		die "the binding's graph turns on pqolm's \`wasm\` feature: its wasm-bindgen exports would land in the binding"
+	fi
+	echo "  pqolm in the binding: $(echo "$tree" | grep -o 'pqolm feature "[a-z]*"' | sort -u | tr '\n' ' ')(no \`wasm\`)"
+}
+run "pqolm's wasm exports stay out of the binding (feature graph)" pqolm_wasm_exports_off
+
 # ---- 5. Upstream's own matrix-sdk-crypto unit tests, as the regression gate.
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT

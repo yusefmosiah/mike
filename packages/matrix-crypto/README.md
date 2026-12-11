@@ -108,7 +108,14 @@ exits non-zero. Re-running is safe:
      feature.
    - `matrix-sdk-sqlite` and `matrix-sdk-crypto-ffi` native with the feature.
    - The matrix-sdk-crypto-wasm binding on wasm32, off and on.
-6. **Upstream's tests.** It runs `matrix-sdk-crypto`'s own unit tests
+6. **pqolm's exports stay out of the binding.** The handshake crate's
+   wasm-bindgen exports (its own WebAssembly test surface) compile only
+   with its `wasm` feature. The step fails if the binding's feature graph
+   (`cargo tree -e features`, with `x-hybrid-olm`) turns that feature on.
+   For S3.1b the built binding's export section was also read by hand with
+   `packages/pqolm/wasm-tests/exports.mjs`: none of the crate's exports
+   with the feature off, and 55 of them when it was forced on.
+7. **Upstream's tests.** It runs `matrix-sdk-crypto`'s own unit tests
    (`cargo test --lib`) with the feature off and on, as the regression gate.
    The feature-on run must pass exactly one more test, the link check.
 
