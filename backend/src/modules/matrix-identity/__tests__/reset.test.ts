@@ -93,7 +93,10 @@ describe("authorizeIdentityReset", () => {
     expect(row.identity_reset_times).toHaveLength(1);
     // The session is recorded, sealed, to be closed two minutes later at the latest.
     expect(row.identity_reset_session_ciphertext).toEqual(expect.any(String));
-    expect(row.identity_reset_session_ciphertext).not.toContain("S1");
+    // Sealed, not stored as is (a substring check could match random base64 by chance).
+    expect(row.identity_reset_session_ciphertext).not.toBe("S1");
+    expect(Buffer.from(row.identity_reset_session_ciphertext!, "base64").toString("utf8")).not.toBe("S1");
+    expect(row.identity_reset_session_tag).toEqual(expect.any(String));
     expect(Date.parse(row.identity_reset_session_close_after!) - Date.parse("2026-12-11T10:00:00.000Z")).toBe(IDENTITY_RESET_CLOSE_AFTER_SECONDS * 1000);
   });
 
@@ -441,13 +444,18 @@ describe("authorizeIdentityReset", () => {
   it("writes neither the password nor the session id to the audit log, the logs or the notice", async () => {
     const { t, alice, sent, reset } = await setup();
     const password = t.passwordOf(alice)!;
-    await reset();
+    // Session ids with a `~`, which no base64 ciphertext can contain, so a
+    // random sealed value never matches by chance.
+    t.hs.openSession("first~session");
+    await reset("first~session");
     t.hs.accounts.get(userIdOf(alice))!.password = "x";
-    t.hs.openSession("S2");
-    await reset("S2");
+    t.hs.openSession("second~session");
+    await reset("second~session");
     const text = JSON.stringify([t.audits, t.logs, sent, t.hs.calls]);
     expect(text).not.toContain(password);
-    expect(JSON.stringify([t.audits, t.logs, sent, t.memory.rows()])).not.toContain("S1");
+    const stored = JSON.stringify([t.audits, t.logs, sent, t.memory.rows()]);
+    expect(stored).not.toContain("first~session");
+    expect(stored).not.toContain("second~session");
   });
 });
 
