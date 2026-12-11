@@ -337,8 +337,8 @@ owner_rulings:
 
 now:
   status: working
-  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 patch scaffold (9815d91c), S3.1 handshake-crate persistence and two-phase accept (8a9989d7), S3.1b atomic accept with the room key, batching, write-id recovery and keyed replay-row digest (0ed0dedc; one independent review seat passed it, follow-up delta read by the orchestrator), S4a local two-home federation harness (a598934e). In motion: S3.2 (names and records patch), sent back to hold the hybrid-room enabling half until hybrid sessions exist and to move tests out of upstream files. Nothing is pushed."
-  source_ref: "main 0ed0dedc (local; origin/main is 4f1316b0)"
+  slice: "S3 (matrix-sdk-crypto integration). Landed on local main: S3.0 patch scaffold, S3.1 and S3.1b (handshake-crate persistence, atomic accept, batching), S3.2 names and records patch (576ee923; first review led to holding back the hybrid-room enabling half, second independent review passed; 254 lines inside upstream, 248 production), S4a local two-home federation harness. In motion: S3.3 (hybrid prekey upload, counts, paired rotation) in an Opus 5.5 lane. A feature-on build is still a classical client in every respect except hybrid rooms, which fail closed; nothing classical is refused until S3.6. Nothing is pushed."
+  source_ref: "main 576ee923 (local; origin/main is 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
