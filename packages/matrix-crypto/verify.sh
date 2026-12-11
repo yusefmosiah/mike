@@ -182,7 +182,8 @@ run "pqolm's wasm exports stay out of the binding (feature graph)" pqolm_wasm_ex
 baseline_passed=474
 baseline_ignored=store::memorystore::integration_tests::cryptostore_integration_tests::test_save_inbound_group_session_from_old_backup
 # Upstream tests ignored with the feature on: the first four build a
-# classical Olm session with a device that lists only the hybrid algorithm;
+# classical Olm session with a device that lists only the hybrid algorithm
+# (series tests initiator::* test the hybrid equivalents);
 # the fifth tests upstream's own timer rotation of the fallback key, which the
 # prekey store replaces; the last expects no further upload after a key
 # upload response that leaves the hybrid count out, which means none on the
@@ -194,6 +195,70 @@ ignored_with_feature=(
 	session_manager::sessions::tests::test_failed_devices_handling
 	olm::account::tests::test_fallback_key_creation
 	machine::tests::test_keys_for_upload
+)
+# Upstream tests that FAIL with the feature on, until the responder (S3.5):
+# upstream's test helpers (`build_session_for_pair`, `create_session`,
+# `Account::create_session_for_test_helper`) set up a session between two
+# feature-on machines from one Curve25519 key. A feature-on device lists only
+# the hybrid algorithm, and since S3.4 such a device gets a hybrid session or
+# none (no classical fallback), so the helper makes none (`MissingSession`,
+# or `SessionCreationError::Hybrid(.., Malformed("claimed keys"))`); and the
+# peer could not accept a hybrid first message before S3.5 anyway. Each must
+# fail, so this list cannot go stale: one that starts passing fails the check.
+failing_with_feature=(
+	gossiping::machine::tests::test_secret_broadcasting
+	gossiping::machine::tests::test_secret_share_cycle
+	machine::tests::decryption_verification_state::test_backup_imported_session_stays_legacy_after_keys_query
+	machine::tests::decryption_verification_state::test_decryption_trust_requirement
+	machine::tests::decryption_verification_state::test_decryption_trust_with_identity_change
+	machine::tests::decryption_verification_state::test_decryption_verification_state
+	machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_cross_signed
+	machine::tests::decryption_verification_state::test_verification_states_spoofed_sender_untrusted
+	machine::tests::interactive_verification::test_interactive_verification
+	machine::tests::interactive_verification::test_interactive_verification_started_from_request
+	machine::tests::megolm_sender_data::test_receive_megolm_session_from_known_device
+	machine::tests::megolm_sender_data::test_receive_megolm_session_from_unknown_device
+	machine::tests::megolm_sender_data::test_receive_megolm_session_with_bad_device_keys
+	machine::tests::megolm_sender_data::test_update_device_info_senderdata_on_keys_query
+	machine::tests::megolm_sender_data::test_update_unknown_device_senderdata_on_keys_query
+	machine::tests::olm_encryption::test_decrypt_to_device_message_with_unsigned_sender_keys
+	machine::tests::olm_encryption::test_getting_most_recent_session
+	machine::tests::olm_encryption::test_olm_encryption
+	machine::tests::olm_encryption::test_olm_encryption_with_fallback_key
+	machine::tests::olm_encryption::test_session_creation
+	machine::tests::send_encrypted_to_device::test_encrypted_to_device_from_deleted_device
+	machine::tests::send_encrypted_to_device::test_excluding_insecure_does_not_prevent_key_events_being_processed
+	machine::tests::send_encrypted_to_device::test_excluding_insecure_means_custom_to_device_events_from_unverified_devices_are_utd
+	machine::tests::send_encrypted_to_device::test_processed_to_device_variants
+	machine::tests::send_encrypted_to_device::test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown
+	machine::tests::send_encrypted_to_device::test_send_encrypted_to_device
+	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_unverified_identity
+	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verification_violation
+	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_identity
+	machine::tests::send_encrypted_to_device::test_send_olm_encryption_info_verified_locally
+	machine::tests::test_importing_private_cross_signing_keys_verifies_the_public_identity
+	machine::tests::test_megolm_decryption_keeps_the_sticky_marker
+	machine::tests::test_megolm_encryption
+	machine::tests::test_room_key_over_megolm
+	machine::tests::test_room_key_sharing
+	machine::tests::test_room_key_with_fake_identity_keys
+	machine::tests::test_session_encryption_info_can_be_fetched
+	machine::tests::test_to_device_messages_from_dehydrated_devices_are_ignored
+	machine::tests::test_unsigned_decryption
+	machine::tests::test_withheld_unverified
+	session_manager::group_sessions::tests::test_resend_session_after_unwedging
+	session_manager::group_sessions::tests::test_room_key_bundle_sharing
+	store::crypto_store_wrapper::test::test_cache_cleared_after_device_update
+)
+# The same with the bindings' feature set: these as well.
+failing_with_feature_bindings=(
+	gossiping::machine::tests::test_key_share_cycle_megolm_v1
+	gossiping::machine::tests::test_key_share_cycle_without_session
+	gossiping::machine::tests::test_reject_forward_from_another_user
+	gossiping::machine::tests::test_secret_push_receive
+	gossiping::machine::tests::test_secret_push_receive_untrusted
+	gossiping::machine::tests::test_secret_pushing
+	machine::tests::test_query_ratcheted_key
 )
 # The bindings' feature set: both bindings build matrix-sdk-crypto with
 # unstable-msc3814 (dehydrated devices), and the FFI with these two as well.
@@ -217,9 +282,25 @@ series_tests_off=(
 series_tests_on=(
 	algorithms::test_device_keys_list_only_the_hybrid_algorithms
 	classical::test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim
-	classical::test_pins_current_behaviour_a_hybrid_only_peer_is_classed_as_non_olm
+	classical::test_a_hybrid_only_peer_gets_a_claim_of_each_kind
 	dehydration::test_creating_a_dehydrated_device_is_refused
 	dehydration::test_rehydrating_is_refused_before_the_data_is_read
+	initiator::test_a_classical_only_device_gets_no_hybrid_claim
+	initiator::test_a_classical_session_is_never_chosen_for_a_hybrid_device
+	initiator::test_a_device_waiting_for_its_second_answer_is_not_claimed_again
+	initiator::test_a_failed_server_in_the_second_answer_drops_the_pair
+	initiator::test_a_first_answer_without_the_device_drops_the_pair_and_fails_the_device
+	initiator::test_a_hybrid_device_gets_a_claim_of_each_kind
+	initiator::test_a_new_call_supersedes_unanswered_claims
+	initiator::test_a_second_answer_without_the_device_fails_the_device_in_either_order
+	initiator::test_a_session_from_real_claimed_objects_in_all_four_flag_combinations
+	initiator::test_an_unanswered_first_claim_does_not_wedge_the_device
+	initiator::test_both_answers_pair_in_either_order
+	initiator::test_every_refusal_makes_no_session_and_fails_the_device
+	initiator::test_invalid_answers_make_no_session_and_fail_the_device
+	initiator::test_repeated_and_replayed_answers_change_nothing
+	initiator::test_the_claims_wait_for_a_pending_keys_query
+	initiator::test_x_kem_goes_with_every_pre_key_message_across_a_restart_and_none_after_a_reply
 	prekeys::test_the_first_upload_carries_the_signed_prekeys
 	prekeys::test_the_upload_body_has_the_shape_homeservers_accept
 	prekeys::test_counts_below_25_top_up_to_50_and_25_or_more_upload_nothing
@@ -265,6 +346,14 @@ crypto_tests() {
 	sdk_cargo test -p matrix-sdk-crypto --lib "$@" 2>&1 | tee "$out"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
+# Feature on: listed tests fail, so the run's status is not the verdict; the
+# by-name comparison below is. The run must still have reached its result.
+crypto_tests_on() {
+	local out=$1
+	shift
+	sdk_cargo test -p matrix-sdk-crypto --lib "$@" 2>&1 | tee "$out" || true
+	grep -qE '^test result: ' "$out" || die "the upstream tests did not run to a result: $out"
+}
 series_tests() {
 	local out=$1
 	shift
@@ -273,7 +362,7 @@ series_tests() {
 }
 counts() { grep -E '^test result: ' "$1" | tail -1 | sed -E 's/^test result: [a-zA-Z]+\. //; s/; finished.*//'; }
 # Every test a run reports, one "<outcome> <name>" line each, sorted.
-outcomes() { sed -nE 's/^test (.*) \.\.\. (ok|ignored)(,.*)?$/\2 \1/p' "$1" | sort; }
+outcomes() { sed -nE 's/^test (.*) \.\.\. (ok|ignored|FAILED)(,.*)?$/\2 \1/p' "$1" | sort; }
 # The same from names: outcome, then names.
 expect() {
 	local outcome=$1
@@ -287,34 +376,42 @@ $(cat "$tmp/diff")"
 }
 
 run "matrix-sdk-crypto unit tests, feature off" crypto_tests "$tmp/off.log"
-run "matrix-sdk-crypto unit tests, feature on" crypto_tests "$tmp/on.log" --features x-hybrid-olm
+run "matrix-sdk-crypto unit tests, feature on" crypto_tests_on "$tmp/on.log" --features x-hybrid-olm
 # Feature off: exactly upstream's own result at the pin.
 [ "$(counts "$tmp/off.log" | cut -d';' -f1-3)" = "$baseline_passed passed; 0 failed; 1 ignored" ] ||
 	die "feature off: expected upstream's baseline ($baseline_passed passed, 0 failed, 1 ignored), got: $(counts "$tmp/off.log")"
 [ "$(outcomes "$tmp/off.log" | grep '^ignored ')" = "ignored $baseline_ignored" ] ||
 	die "feature off: the ignored test is not upstream's own $baseline_ignored"
 # Feature on: exactly the same upstream tests, each with the same outcome,
-# except the listed ones, which are ignored. A test that vanishes, appears,
-# fails or is ignored without being listed fails here.
+# except the listed ones: those in the file named by `failing` fail, the
+# rest of the arguments are ignored. A test that vanishes, appears, fails or
+# is ignored without being listed, or a listed one that passes, fails here.
 same_but_listed() {
-	local label=$1 off=$2 on=$3 upstream_ignored=$4
-	shift 4
+	local label=$1 off=$2 on=$3 upstream_ignored=$4 failing=$5
+	shift 5
 	printf '%s\n' "$@" >"$tmp/listed"
-	local expected
-	expected=$(outcomes "$off" | awk 'NR == FNR { skip[$0] = 1; next }
-		{ if ($2 in skip) print "ignored " $2; else print }' "$tmp/listed" - | sort)
+	local expected nfail
+	nfail=$(grep -c . "$failing" || true)
+	expected=$(outcomes "$off" | awk 'FILENAME == ARGV[1] { skip[$0] = 1; next }
+		FILENAME == ARGV[2] { fail[$0] = 1; next }
+		{ if ($2 in skip) print "ignored " $2; else if ($2 in fail) print "FAILED " $2; else print }' \
+		"$tmp/listed" "$failing" - | sort)
 	same "$label" "$expected" "$(outcomes "$on")"
 	[ "$(echo "$expected" | grep -c '^ignored ')" = $((upstream_ignored + $#)) ] ||
 		die "$label: an entry of the ignored list is not an upstream test that passes with the feature off"
-	echo "$label: every upstream test accounted for; $# ignored as listed"
+	[ "$(echo "$expected" | grep -c '^FAILED ')" = "$nfail" ] ||
+		die "$label: an entry of the failing list is not an upstream test that passes with the feature off"
+	echo "$label: every upstream test accounted for; $# ignored and $nfail failing as listed"
 }
-same_but_listed "matrix-sdk-crypto, feature on" "$tmp/off.log" "$tmp/on.log" 1 "${ignored_with_feature[@]}"
+printf '%s\n' "${failing_with_feature[@]}" >"$tmp/failing"
+same_but_listed "matrix-sdk-crypto, feature on" "$tmp/off.log" "$tmp/on.log" 1 "$tmp/failing" "${ignored_with_feature[@]}"
 
 run "matrix-sdk-crypto unit tests, bindings' features, feature off" crypto_tests "$tmp/b-off.log" --features "$bindings_features"
-run "matrix-sdk-crypto unit tests, bindings' features, feature on" crypto_tests "$tmp/b-on.log" --features "$bindings_features,x-hybrid-olm"
+run "matrix-sdk-crypto unit tests, bindings' features, feature on" crypto_tests_on "$tmp/b-on.log" --features "$bindings_features,x-hybrid-olm"
 [ "$(outcomes "$tmp/b-off.log" | grep -c '^ignored ')" = 1 ] ||
 	die "bindings' features, feature off: expected only upstream's own ignored test"
-same_but_listed "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-off.log" "$tmp/b-on.log" 1 \
+printf '%s\n' "${failing_with_feature[@]}" "${failing_with_feature_bindings[@]}" >"$tmp/b-failing"
+same_but_listed "matrix-sdk-crypto, bindings' features, feature on" "$tmp/b-off.log" "$tmp/b-on.log" 1 "$tmp/b-failing" \
 	"${ignored_with_feature[@]}" "${ignored_with_feature_bindings[@]}"
 
 run "series tests, feature off" series_tests "$tmp/series-off.log"

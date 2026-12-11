@@ -1,0 +1,143 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: send on hybrid sessions, with x.kem until a reply
+
+`Session::encrypt` on a session with a hybrid record now sends: the session
+set-up crate encrypts and builds the `x.olm-mlkem768.v3` content, with the
+record's prekey id and KEM ciphertext in `x.kem` on every pre-key message
+and on no normal one, and refuses a pre-key message whose record holds no
+ciphertext before the ratchet moves (`OlmError::Hybrid`). The ciphertext is
+kept in the session record, so it survives a restart, and is forgotten once
+the session has decrypted a reply (`Session::decrypt`, or the next send).
+
+A device that lists the hybrid algorithm is only ever sent to on a session
+with a hybrid record: `get_most_recent_session` skips every other session
+for it.
+---
+ crates/matrix-sdk-crypto/src/error.rs         |  5 ++++
+ .../src/identities/device.rs                  |  8 +++++++
+ crates/matrix-sdk-crypto/src/olm/session.rs   | 24 +++++++++++++------
+ .../src/session_manager/hybrid.rs             | 15 ++++++++++++
+ .../src/session_manager/mod.rs                |  2 ++
+ 5 files changed, 47 insertions(+), 7 deletions(-)
+ create mode 100644 crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+
+diff --git a/crates/matrix-sdk-crypto/src/error.rs b/crates/matrix-sdk-crypto/src/error.rs
+index 2a9d75b..43e72c2 100644
+--- a/crates/matrix-sdk-crypto/src/error.rs
++++ b/crates/matrix-sdk-crypto/src/error.rs
+@@ -65,6 +65,11 @@ pub enum OlmError {
+     #[error("decryption failed because an Olm message from {0} with sender key {1} was replayed")]
+     ReplayedMessage(OwnedUserId, Curve25519PublicKey),
+ 
++    /// The hybrid Olm session set-up refused to send.
++    #[cfg(feature = "x-hybrid-olm")]
++    #[error("the hybrid Olm session set-up refused: {0}")]
++    Hybrid(pqolm::Error),
++
+     /// Encryption failed because the device does not have a valid Olm session
+     /// with us.
+     #[error(
+diff --git a/crates/matrix-sdk-crypto/src/identities/device.rs b/crates/matrix-sdk-crypto/src/identities/device.rs
+index caa4696..fa735da 100644
+--- a/crates/matrix-sdk-crypto/src/identities/device.rs
++++ b/crates/matrix-sdk-crypto/src/identities/device.rs
+@@ -787,6 +787,14 @@ impl DeviceData {
+                 let mut sessions = sessions.lock().await;
+                 sessions.sort_by_key(|s| s.creation_time);
+ 
++                // Never a classical session for a device that lists the
++                // hybrid algorithm.
++                #[cfg(feature = "x-hybrid-olm")]
++                return Ok(sessions
++                    .iter()
++                    .rfind(|s| crate::session_manager::hybrid::usable(self, s))
++                    .cloned());
++                #[cfg(not(feature = "x-hybrid-olm"))]
+                 Ok(sessions.last().cloned())
+             } else {
+                 Ok(None)
+diff --git a/crates/matrix-sdk-crypto/src/olm/session.rs b/crates/matrix-sdk-crypto/src/olm/session.rs
+index 49944d3..f172c6d 100644
+--- a/crates/matrix-sdk-crypto/src/olm/session.rs
++++ b/crates/matrix-sdk-crypto/src/olm/session.rs
+@@ -88,6 +88,11 @@ impl Session {
+ 
+         let plaintext = inner.decrypt(message)?;
+         debug!(session=?inner, "Decrypted an Olm message");
++        // A reply: no more pre-key messages, so no more `x.kem`.
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some(record) = &mut self.hybrid_record {
++            record.forget_kem_ciphertext_if_answered(&inner);
++        }
+ 
+         let plaintext = String::from_utf8_lossy(&plaintext).to_string();
+ 
+@@ -168,13 +173,6 @@ impl Session {
+         content: impl Serialize,
+         message_id: Option<String>,
+     ) -> OlmResult<Raw<ToDeviceEncryptedEventContent>> {
+-        // Sending on a hybrid session is not supported yet (a later patch of
+-        // the series adds it); refuse before the ratchet moves.
+-        #[cfg(feature = "x-hybrid-olm")]
+-        if self.hybrid_record.is_some() {
+-            return Err(EventError::UnsupportedAlgorithm.into());
+-        }
+-
+         #[derive(Debug)]
+         struct Content<'a> {
+             event_type: &'a str,
+@@ -231,6 +229,18 @@ impl Session {
+             serde_json::to_string(&content)?
+         };
+ 
++        // On a hybrid session: `x.kem` with every pre-key message (section 8
++        // of the session set-up's specification).
++        #[cfg(feature = "x-hybrid-olm")]
++        if let Some(record) = &mut self.hybrid_record {
++            let own = self.our_device_keys.curve25519_key().ok_or(EventError::MissingSenderKey)?;
++            let (mut session, text) = (self.inner.lock().await, plaintext.as_bytes());
++            let content = pqolm::event::encrypt(&mut session, record, own, text, message_id)
++                .map_err(crate::error::OlmError::Hybrid)?;
++            self.last_use_time = SecondsSinceUnixEpoch::now();
++            return Ok(Raw::new(&ToDeviceEncryptedEventContent::XOlmMlkem768V3(content.into()))?);
++        }
++
+         let ciphertext = self.encrypt_helper(&plaintext).await?;
+ 
+         let content = self.build_encrypted_event(ciphertext, message_id).await?;
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+new file mode 100644
+index 0000000..1db9c09
+--- /dev/null
++++ b/crates/matrix-sdk-crypto/src/session_manager/hybrid.rs
+@@ -0,0 +1,15 @@
++//! Which devices the hybrid Olm session set-up (`x-hybrid-olm`) serves, and
++//! on which sessions.
++
++use crate::{DeviceData, olm::Session};
++
++/// Whether `device` lists the hybrid session algorithm in its signed keys.
++pub(crate) fn advertises(device: &DeviceData) -> bool {
++    device.algorithms().iter().any(|a| a.as_str() == pqolm::ALGORITHM)
++}
++
++/// Whether messages to `device` may go on `session`: to a device that lists
++/// the hybrid algorithm, only on a session that carries a hybrid record.
++pub(crate) fn usable(device: &DeviceData, session: &Session) -> bool {
++    !advertises(device) || session.hybrid_record.is_some()
++}
+diff --git a/crates/matrix-sdk-crypto/src/session_manager/mod.rs b/crates/matrix-sdk-crypto/src/session_manager/mod.rs
+index 20067e2..57032ea 100644
+--- a/crates/matrix-sdk-crypto/src/session_manager/mod.rs
++++ b/crates/matrix-sdk-crypto/src/session_manager/mod.rs
+@@ -13,6 +13,8 @@
+ // limitations under the License.
+ 
+ mod group_sessions;
++#[cfg(feature = "x-hybrid-olm")]
++pub(crate) mod hybrid;
+ mod sessions;
+ 
+ pub use group_sessions::CollectStrategy;

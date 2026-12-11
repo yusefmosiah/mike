@@ -1,11 +1,9 @@
-//! PINS CURRENT BEHAVIOUR; TO BE INVERTED BY S3.4/S3.6.
+//! The classical claim path with the feature on.
 //!
-//! With the feature on, a build of this revision still claims a classical
-//! one-time key from a stock peer, and classes a peer that lists only the
-//! hybrid algorithm as a device without Olm (so it claims nothing from it
-//! and sets up no session). These tests say so, so that the packages that
-//! change it (S3.4 the initiator, S3.6 the refusals) must change these tests
-//! deliberately. Feature on only.
+//! PINS CURRENT BEHAVIOUR; TO BE INVERTED BY S3.6: a build of this revision
+//! still claims a classical one-time key from a stock peer. A peer that lists
+//! only the hybrid algorithm was classed as a device without Olm until S3.4,
+//! which inverted that pin: it now gets a claim of each kind. Feature on only.
 
 use std::{collections::BTreeMap, iter, sync::Arc};
 
@@ -16,7 +14,9 @@ use matrix_sdk_crypto::{
         CryptoStore, MemoryStore,
         types::{Changes, DeviceChanges},
     },
-    types::{DeviceKey, DeviceKeys, EventEncryptionAlgorithm, Signatures},
+    types::{
+        DeviceKey, DeviceKeys, EventEncryptionAlgorithm, Signatures, requests::AnyOutgoingRequest,
+    },
 };
 use matrix_sdk_test::async_test;
 use ruma::{
@@ -87,8 +87,8 @@ async fn machine_knowing(device: DeviceData) -> OlmMachine {
         .unwrap()
 }
 
-/// PINS CURRENT BEHAVIOUR; TO BE INVERTED BY S3.4/S3.6: a stock peer still
-/// gets a classical one-time key claim.
+/// PINS CURRENT BEHAVIOUR; TO BE INVERTED BY S3.6: a stock peer still gets
+/// a classical one-time key claim.
 #[async_test]
 async fn test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim() {
     let bob = user_id!("@bob:localhost");
@@ -106,21 +106,40 @@ async fn test_pins_current_behaviour_a_stock_peer_still_gets_a_classical_claim()
     );
 }
 
-/// PINS CURRENT BEHAVIOUR; TO BE INVERTED BY S3.4/S3.6: a peer that lists
-/// only the hybrid algorithm is classed as a device without Olm, and nothing
-/// is claimed from it.
+/// Inverted by S3.4 (it was "a hybrid-only peer is classed as non-Olm"): a
+/// peer that lists only the hybrid algorithm is one a session can be set up
+/// with, and gets a Curve25519 key claim from `get_missing_sessions` and an
+/// ML-KEM prekey claim among the outgoing requests.
 #[async_test]
-async fn test_pins_current_behaviour_a_hybrid_only_peer_is_classed_as_non_olm() {
+async fn test_a_hybrid_only_peer_gets_a_claim_of_each_kind() {
     let bob = user_id!("@bob:localhost");
     let device = hybrid_only_device(bob);
     assert_eq!(device.algorithms().len(), 2);
-    assert!(!device.supports_olm());
+    assert!(device.supports_olm());
     let machine = machine_knowing(device).await;
-    assert!(
-        machine
-            .get_missing_sessions(iter::once(bob))
-            .await
-            .unwrap()
-            .is_none()
+    let (_, claim) = machine
+        .get_missing_sessions(iter::once(bob))
+        .await
+        .unwrap()
+        .expect("a first claim for the hybrid peer");
+    assert_eq!(
+        claim.one_time_keys[bob][device_id!("HYBRID")],
+        OneTimeKeyAlgorithm::SignedCurve25519
+    );
+    let second: Vec<_> = machine
+        .outgoing_requests()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter_map(|r| match r.request() {
+            AnyOutgoingRequest::KeysClaim(c) => {
+                Some(c.one_time_keys[bob][device_id!("HYBRID")].clone())
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        second,
+        [OneTimeKeyAlgorithm::from(pqolm::KEM_KEY_ALGORITHM)]
     );
 }

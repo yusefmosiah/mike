@@ -233,7 +233,11 @@ async fn test_a_refused_send_leaves_the_session_unchanged() {
                 None,
             )
             .await;
-        assert!(matches!(result, Err(OlmError::EventError(_))));
+        // The record holds no `x.kem` for the pre-key message this would be.
+        assert!(matches!(
+            result,
+            Err(OlmError::Hybrid(pqolm::Error::MissingKem))
+        ));
     }
     // Neither the ratchet nor the last-use time moved.
     assert_eq!(
