@@ -30,10 +30,11 @@ Neither binding exposes what an application needs yet (S3.7, S3.8), and
 nothing has been audited.
 
 **Upstream's own tests run on hybrid sessions.** With the feature on,
-upstream's test helpers set up hybrid sessions (S3.5), but they do not
-cross-sign the machines they make, so every upstream test that sends
-between two helper machines now meets the trust gate. 81 of
-`matrix-sdk-crypto`'s unit tests fail with the feature on (90 with the
+upstream's test helpers set up hybrid sessions (S3.5), and the shared helper
+that introduces two machines to each other cross-signs both (S3.6's fix
+round), so the tests built on it meet the trust gate as trusted peers. Tests
+that make their machines some other way still meet it untrusted. 56 of
+`matrix-sdk-crypto`'s unit tests fail with the feature on (65 with the
 bindings' feature set), each by design and each pinned in `verify.sh` to
 its cause, in groups named by the refusal or rule (see "The series'
 tests"). All of them pass with the feature off.
@@ -69,11 +70,18 @@ panics. Each has a series test (see "The series' tests" for the map).
   Megolm v1's. An inbound group session is made only from a room key that
   arrived in a hybrid Olm session, and records it: its stored algorithm is
   the hybrid room algorithm (the existing pickled `algorithm` member, no
-  schema change). A room event decrypts only if it is labelled with the
-  hybrid room algorithm and its session records that; a stock-labelled
-  event never decrypts, in any room, and its key is reported unavailable.
-  A withheld notice for a hybrid room carries the hybrid name (recorded in
-  `packages/pqolm/SPEC.md`, section 16).
+  schema change). Two checks stand behind that: classical to-device
+  content is refused before decryption, and the handler that takes a
+  decrypted `m.room_key` takes it only if the Olm session that decrypted it
+  carries a hybrid record (otherwise no inbound group session is made at
+  all; unit test `machine::tests::test_x_hybrid_olm_a_room_key_needs_a_hybrid_olm_session`).
+  A room event decrypts only if it is labelled with the hybrid room
+  algorithm and its session records that; a stock-labelled event never
+  decrypts, in any room, and its key is reported unavailable. A withheld
+  notice for a hybrid room carries the hybrid name with Megolm v1's fields,
+  and a hybrid peer reads it: its code reaches the undecryptable event's
+  information (`MissingMegolmSession { withheld_code }`), as upstream does
+  for stock rooms (recorded in `packages/pqolm/SPEC.md`, section 16).
 - **Encryption information.** Since only hybrid room events and hybrid
   to-device events decrypt, every `EncryptionInfo` a feature-on build
   returns is for one of them; the `AlgorithmInfo` inside names Megolm v1
@@ -81,7 +89,12 @@ panics. Each has a series test (see "The series' tests" for the map).
   `matrix-sdk-common` and the bindings (S3.7, S3.8; open item 5).
 - **Key backup.** `enable_backup_v1` leaves backups disabled,
   `save_decryption_key` keeps no key, the backup key is neither asked of
-  our other devices nor accepted from them, and `export_secret` gives none.
+  our other devices nor accepted from them (neither as an `m.secret.send`
+  answer nor pushed with MSC4385's `io.element.msc4385.secret.push`, which
+  both bindings build; other pushed secrets still arrive as before), and
+  `export_secret` gives none. Both bindings' libolm migrations drop a
+  migrated backup decryption key instead of storing it (the backup
+  version is still stored; it names a backup nothing can read).
 - **Room key imports and exports, and secrets bundles.** An import
   imports nothing (`imported_count` 0), an export or export stream is
   empty, and `export_secrets_bundle` and `import_secrets_bundle` return a
@@ -90,11 +103,23 @@ panics. Each has a series test (see "The series' tests" for the map).
   key (every session is withheld as `m.history_not_shared`) and
   `receive_room_key_bundle` imports nothing.
 - **Forwarded room keys and key requests.** A forwarded room key is
-  dropped (logged) under either room algorithm's name, and no key request
-  is sent for a hybrid room event (`request_room_key` returns
-  `EventError::UnsupportedAlgorithm`). Decided for S3.6, recorded in
+  dropped (logged) under either room algorithm's name. No key request is
+  sent for any room event, whatever its label (`request_room_key` returns
+  `EventError::UnsupportedAlgorithm`), and none is served: an
+  `m.room_key_request`, even from our own verified device with a hybrid
+  session to it, gets nothing back, whether it names a hybrid session or a
+  stock one an older store or a libolm migration left (whatever
+  `set_room_key_forwarding_enabled` says). Decided for S3.6, recorded in
   `packages/pqolm/SPEC.md`, section 16: a forwarded key does not record how
   its session first arrived.
+- **The wasm binding's algorithm names.** With the feature on, the
+  binding's `EncryptionAlgorithm.MegolmV1AesSha2` stands for the hybrid
+  room algorithm both ways (its `new EncryptionSettings()` default and room
+  settings), `Unknown` maps to the stock algorithm, which sharing refuses,
+  and no algorithm value reaches `unreachable!`. A variant of its own is
+  S3.7's. The FFI binding converts with `TryFrom` and returns an error for
+  the hybrid room algorithm (room settings read back fail, nothing panics);
+  its mapping is S3.8's (open item 10).
 - **Dehydrated devices** (since S3.3): creating, rehydrating and uploading
   one return `DehydrationError::HybridOlm`.
 
@@ -110,19 +135,47 @@ The trust rule (`packages/pqolm/SPEC.md` section 1), as implemented
   session made with a device that fails it (`Device`'s session choice,
   the claim routing and the session creation each check it); a to-device
   send to it fails with `OlmError::MissingSession`.
-- **Responder side:** a hybrid message from a known device that fails it
-  is refused (`OlmError::UnverifiedSenderDevice`, undecryptable, nothing
-  sent back); a first message from an unknown device is held until its
-  devices are known (section 9.1) and checked then.
+- **Responder side:** a hybrid message from a device that fails it is not
+  taken and not lost: it is held, nothing decrypted and nothing spent, in
+  the same bounded hold as a first message from an unknown device (section
+  9.1; the caps and the 60 seconds below), and the sender's devices are
+  asked for once. A held message is processed again at each sync's start
+  once the store holds its device; while the device still fails the rule
+  it is held again, keeping its first hold time, and once it passes (its
+  signature learnt, or the identity change acknowledged) it is taken. If that
+  does not happen within the 60 seconds, it comes out undecryptable and is
+  gone: an identity change the user has not acknowledged within a minute
+  loses what that user sent meanwhile, including room keys, so their
+  messages under those keys stay unreadable on this device until the
+  sender's session rotates (upstream: 100 messages or a week, or a member
+  leaving). Series tests
+  `trust::tests::test_a_new_devices_room_key_waits_for_its_signature` (a
+  new device whose signature arrives after its room key) and
+  `trust::tests::test_a_room_key_sent_during_an_unacknowledged_change_is_taken_once_acknowledged`.
+  Nothing is sent back either way.
 - **Room keys:** the identity-based strategy is forced whatever the
   caller passes. Our own identity must be verified to share at all
   (`CrossSigningNotSetup`, `SendingFromUnverifiedDevice`); a device its
-  owner does not sign gets an `m.unverified` notice; a changed identity
+  owner does not sign gets an `m.unverified` notice; a device on the local
+  blacklist gets an `m.blacklisted` notice, signed or not, and blacklisting
+  a device the session reached rotates the session; a changed identity
   (pinned or verified) stops the share with
   `SessionRecipientCollectionError::VerifiedUserChangedIdentity`, and
   nothing is sent to or taken from that user, until the change is
   acknowledged with upstream's `pin_current_master_key` (a pinned
-  identity) or `withdraw_verification` (a verified one).
+  identity) or `withdraw_verification` (a verified one; pinning alone does
+  not lift it while the old verification stands).
+- **When trust arrives later, on the sending side:** a member device left
+  out for want of trust gets the room key at the next share once it passes
+  the rule, at the session's current index (upstream's sharing: a withheld
+  device was never counted as shared-with), so it reads from then on
+  without waiting for a rotation; a device that stops passing it is no
+  longer a recipient, which rotates the session (upstream's rotation on a
+  removed device). Series tests
+  `trust::tests::test_a_device_trusted_later_gets_the_room_key_from_where_it_stands`
+  and `trust::tests::test_a_blacklisted_device_gets_no_room_key`. The
+  sender cannot know that a receiver dropped a key it sent (the case
+  above): nothing tells it.
 - **Secrets** go only to and from our own devices that our verified
   identity signs, and only over hybrid sessions (the only Olm there is).
 
@@ -152,6 +205,66 @@ What the rule leaves open in section 1, decided here, for the audit:
 8. The unwedge dummy message (open item 28) and a reply to a refused first
    message (open item 39) are not sent: section 10 says a refusal reveals
    nothing.
+9. Sharing is always identity-based. A device that was verified only
+   locally (an interactive verification of a device not signed by its
+   owner's identity, upstream's local trust) is still refused, because the
+   rule asks for the owner's signature. The local blacklist is honoured as
+   an exclusion only: a blacklisted device gets nothing even when its owner
+   signs it, and nothing the blacklist says can let in a device the rule
+   refuses. The settings an outbound session stores and reports
+   (`EncryptionSettings::sharing_strategy`, also in its pickle) still say
+   whatever the caller passed (`AllDevices` by default) while the
+   identity-based strategy is what is applied; making them say so cost
+   upstream lines the ceiling had no room for, and nothing reads the stored
+   strategy to decide anything.
+
+The same nine, with the conservative reading of each and whether it was
+taken:
+
+| Question section 1 leaves open | Conservative reading | Taken? |
+|---|---|---|
+| Does our own identity need verifying, or is first sight enough? | Verified | Yes (upstream's local mark) |
+| What happens between an identity change and the user's acknowledgment? | Nothing sent or taken, both ways | Yes; what arrives meanwhile is held 60 s, then dropped |
+| A verified identity that changes | Blocked until the verification is withdrawn | Yes; a pin alone does not lift it |
+| Room keys already accepted from a device that later loses trust | Drop them | No: kept, as upstream keeps them; dropping loses history the user already read, and trust can come back |
+| What a kept first message carries | Checked at decryption and again when handled | Yes, for secrets |
+| A device with no identity at all | Fails the rule | Yes (no trust on first use) |
+| Withheld notices to left-out devices | Send nothing | No: sent in the clear, as section 10 allows, so the user learns why |
+| Unwedge dummies and replies to refused first messages | Send nothing | Yes |
+| Local trust and the local blacklist | Owner's signature required; blacklist excludes | Yes; the stored strategy still names the caller's |
+
+### Product consequences of the refusals
+
+What a person using a product built on this will notice, and what the
+product has to do about it:
+
+- **Signing in on a new device by QR code is not available.** That method
+  hands the new device a bundle of secrets in one go, and such bundles are
+  refused.
+- **There is no key export.** Message history cannot be moved to another
+  app, or carried across a reinstall, by exporting and importing keys.
+- **A new device starts with no message history.** It can read messages
+  sent after it was added, but nothing from before: no other device hands
+  old keys over, and there is no server-side backup to restore from.
+- **Losing every device loses all history.** With no backup, the keys
+  exist only on the devices themselves.
+- **Every account must have cross-signing set up before it can send or
+  receive anything.** The product must do this automatically at first
+  sign-in, without asking.
+- **A second device can neither send nor read until an existing device
+  has verified it.** Until then it is shut out on both sides. Verifying it
+  must be part of adding a device, not an optional step later.
+- **When someone's identity changes, the product must show it and let the
+  person accept it.** Until it is accepted, nothing is exchanged with that
+  person in either direction. What they send in the first minute is held
+  and arrives once the change is accepted; anything later is lost for that
+  device until the sender's room keys change.
+- **Blocking a device works; trusting one by hand does not.** A device
+  someone blocks gets nothing, even if its owner vouched for it. A device
+  someone marks as trusted by hand still gets nothing unless its owner's
+  identity vouches for it.
+- **Mixed rooms do not work.** Someone on an ordinary client sees nothing
+  from people using this build, and this build sees nothing from them.
 
 What the responder does now (S3.5):
 
@@ -163,7 +276,10 @@ What the responder does now (S3.5):
   `PrekeyStore` through the glue's `Prekeys::accept`).
 - **A first message not accepted yet** is not refused: one from a device
   the store does not know yet (9.1), or one that arrives while the kept
-  events are full (below). It is held in memory
+  events are full (below). Since S3.6's fix round the same hold also takes
+  any hybrid message from a device the trust rule refuses (see above); such
+  a message is held again, from its first hold time, at each retry until
+  its device passes the rule. It is held in memory
   (`hybrid_olm_glue::responder::Held`), and the sender's devices are
   queried. The hold is bounded per user, per server name and in all: at
   most 256 messages and 1 MiB per user, 512 and 4 MiB per server, 1,024
@@ -429,18 +545,21 @@ What must land before a feature-on build is a client at all:
 | sdk 0014 crypto: test helpers set up hybrid sessions with the feature on | 110 | `build_session_for_pair`, `create_session`, `get_prepared_machine_test_helper` and `Account::create_session_for_test_helper` claim a hybrid pair and set up a hybrid session; `encrypt_plaintext` builds whichever content a session sends; two upstream tests take it |
 | sdk 0015 crypto, stores: keep a first message's contents until its write committed | 600 | What a first message carries and the later events of its write ride in the account's pickle (`PickledAccount::hybrid_kept`) and are handled after the write, then forgotten (`OlmMachine::hybrid_release`); the hold bounded, asked once, retried on a stored device, changed on commit (`hybrid_start`, `hybrid_hold`, `hybrid_commit`); up to 3 passes, with a reload of a moved account; the lineage compare-and-swap in the three stores; the prekeys' mark (set and read where every machine is opened, `OlmMachine::from_builder`); sessions cached once stored. Moves the test helpers' prekey pairing and the session record check into the glue (`hybrid_olm_glue::testing`, `record_fits`) and trims 0013's and 0014's code: the counter goes from 1,320 to 1,358 |
 | wasm 0001 build against the sibling patched matrix-rust-sdk checkout | 8 | `[patch]` to `../matrix-rust-sdk` |
-| wasm 0002 forward the x-hybrid-olm feature | 3 | |
+| wasm 0002 forward the x-hybrid-olm feature | 3 | Off by default; on, the build is hybrid-only |
 | wasm 0003 libolm migration: migrated sessions carry no hybrid record | 3 | Compiles against the new `PickledSession` field |
 | wasm 0004 libolm migration: migrated accounts carry no hybrid prekeys | 3 | Compiles against the new `PickledAccount` field |
 | sdk 0016 crypto: release a kept first message once, and bound what is kept and held | 220 (counter ±0) | A kept content is handled in a save of its own with a handled mark (`OlmMessageHash` under another sender name) and released once per process (`Held::to_release`, `attempted`, `unforgotten`); a failing one is given up as undecryptable; a refused forget no longer fails the sync. `Account::hybrid_accept` holds a first message while the kept events are full (`Prekeys::kept_full`; `OlmError::HybridUnknownDevice` becomes `HybridNotYet`); a sender's later events of a sync are kept after a kept one (`hybrid_keep`, the glue's `Pass`); the hold asks once per user; a store whose prekeys a build without the feature dropped gets new ones at the load (no restore state). Moves the restore, the pass state and the release bookkeeping into the glue and trims 0015's code: the counter stays at 1,358 |
 | wasm 0005 libolm migration: migrated accounts keep nothing beside their prekeys | 2 | Compiles against `PickledAccount::hybrid_kept` |
 | sdk 0017 crypto: refuse classical Olm in and out | 50 | `decrypt_to_device_event` refuses anything but the hybrid content first; `create_outbound_session` refuses a device without the hybrid algorithm; `Session::encrypt` refuses a session without a record; `supports_olm` is the hybrid algorithm only; the session choice never takes a classical session and the claim routing (`hybrid::take`) leaves no classical claim |
-| sdk 0018 crypto: encrypt and decrypt hybrid rooms only | 87 | Outbound group sessions for the hybrid room algorithm only (the default `EncryptionSettings` and an accepted room setting); its events carry its name; inbound sessions from `m.room_key` record it as their algorithm; a room event decrypts only under the hybrid name with such a session (`decrypt_room_event`, `is_room_key_available`, `get_room_event_encryption_info`); withheld notices under the hybrid name; `own_encryption_info` describes a hybrid event as Megolm v1's |
-| sdk 0019 crypto: refuse key backup, imports, exports, history and forwarded keys | 52 | `enable_backup_v1` and `save_decryption_key` keep nothing; the gossip machine drops a backup key and every forwarded room key, and the backup key is not asked for; `export_secret` gives no backup key; room key imports import nothing and exports are empty; `export_secrets_bundle` and `import_secrets_bundle` are refused; history bundles carry no key and none is taken |
-| sdk 0020 crypto: send to and accept from trusted devices only | 104 | `hybrid::trusted` (SPEC section 1) gates the session choice (`get_most_recent_session`), the claim routing and session creation, and every hybrid message received (`decrypt_hybrid`); the identity-based strategy is forced, and a pin or verification violation stops a share (`VerifiedUserChangedIdentity`); `CryptoStoreWrapper::user_id` becomes crate-visible |
+| sdk 0018 crypto: encrypt and decrypt hybrid rooms only | 120 | Outbound group sessions for the hybrid room algorithm only (the default `EncryptionSettings` and an accepted room setting); its events carry its name; inbound sessions from `m.room_key` record it as their algorithm; a room event decrypts only under the hybrid name with such a session (`decrypt_room_event`, `is_room_key_available`, `get_room_event_encryption_info`); withheld notices sent under the hybrid name and read as Megolm v1's (`hybrid_olm_glue::withheld_as_megolm_v1`); a room key is taken only from a hybrid Olm session; `own_encryption_info` describes a hybrid event as Megolm v1's |
+| sdk 0019 crypto: refuse key backup, imports, exports, history and forwarded keys | 68 | `enable_backup_v1` and `save_decryption_key` keep nothing; the gossip machine drops a backup key (asked for or pushed) and every forwarded room key, asks for none (`request_key` refuses) and serves no key request, and the backup key is not asked for; the FFI's libolm migration keeps no backup key; `export_secret` gives no backup key; room key imports import nothing and exports are empty; `export_secrets_bundle` and `import_secrets_bundle` are refused; history bundles carry no key and none is taken |
+| sdk 0020 crypto: send to and accept from trusted devices only | 140 | `hybrid::trusted` (SPEC section 1) gates the session choice (`get_most_recent_session`), the claim routing and session creation, and every hybrid message received (`decrypt_hybrid`: an untrusted sender's message is held, `OlmError::HybridNotYet`); the identity-based strategy is forced, the local blacklist still excludes, and a pin or verification violation stops a share (`VerifiedUserChangedIdentity`); `CryptoStoreWrapper::user_id` becomes crate-visible; the shared test helper `store_each_others_device_data` cross-signs two users' machines |
+| wasm 0006 encryption settings: the hybrid room algorithm both ways | 13 | `EncryptionSettings`' algorithm maps to and from the hybrid room algorithm, so the default settings share a room key instead of reaching `unreachable!` |
+| wasm 0007 libolm migration: keep no backup decryption key | 4 | The migrated backup key is dropped, as in the FFI |
 
-Lines are added plus removed inside upstream files. S3.6's four patches
-count 293 lines between them; the counter rose by 227, because 0017 and
+Lines are added plus removed inside upstream files. S3.6's four sdk patches
+count 378 lines between them after its fix round (293 before), and wasm 0006
+and 0007 17; the counter rose by 319 (227, then 92), because 0017 and
 0020 rewrite lines of 0010, 0011 and 0016 (`session_manager/hybrid.rs`,
 `supports_olm`). Every name comes from the
 `pqolm` constants (`ALGORITHM`, `ROOM_ALGORITHM`, `KEM_CONTENT_FIELD`,
@@ -680,7 +799,7 @@ files: tests inside upstream test modules count against the containment
 limit and are the part of a rebase most likely to conflict. It tests
 matrix-sdk-crypto through its public API and `testing` helpers, with the
 feature off (4 tests: upstream's device algorithms; hybrid content and room
-events are unknown; a relabelled room event does not decrypt) and on (104
+events are unknown; a relabelled room event does not decrypt) and on (111
 tests, and the 3 ordered `offon` steps run on their own: the device algorithms, checked by the session set-up crate's own
 device check; to-device content byte for byte against `pqolm::event`; the
 session record through JSON, named MessagePack and the memory store, old
@@ -799,25 +918,33 @@ and inverted `classical.rs`:
   one-time keys, both come out undecryptable with the stored session
   untouched and no session made; a hybrid peer gets a claim of each kind
   only when its owner's identity signs it.
-- `hybrid_room.rs` (4): two machines in a hybrid room, both ways, in all
+- `hybrid_room.rs` (5): two machines in a hybrid room, both ways, in all
   four `LR`/`FB` combinations, each inbound session recording the hybrid
   algorithm and encryption information for the hybrid event only; a
   stock-labelled copy of a hybrid event never decrypting, even with its
   key; a third device joining later getting the same session from where it
   stands (nothing from before), and a leave rotating it (the leaver reads
   nothing after); a device its owner does not sign getting no claim, an
-  `m.unverified` notice under the hybrid name and no key, and its own
-  room key refused.
-- `refusals.rs` (5): backup, the backup key never asked of our own
-  devices, room key exports and imports (under both names), secrets
+  `m.unverified` notice under the hybrid name, read back as the withheld
+  code of the undecryptable event, and no key, and its own room key held;
+  a new device of a member, once trusted, getting the session from where
+  it stands.
+- `refusals.rs` (6): backup, the backup key never asked of our own
+  devices nor taken when pushed (MSC4385), room key exports and imports (under both names), secrets
   bundles, and history bundles both ways.
-- `trust.rs` (4, `trust::tests`): a pinned identity that changes blocks
+- `trust.rs` (9, `trust::tests`): a pinned identity that changes blocks
   sends and receipt both ways (room keys and to-device) until
-  `pin_current_master_key`; a verified one that changes blocks until
-  `withdraw_verification`; our own second device sends nothing to, and
-  takes nothing from, the first until it has verified our identity; an
-  own device our identity does not sign gets no claim, no room key and no
-  secret.
+  `pin_current_master_key`, what it sent meanwhile held and then taken; a
+  verified one that changes blocks until `withdraw_verification`; our own
+  second device sends nothing to, and takes nothing from, the first until
+  it has verified our identity, its messages held until then; an own
+  device our identity does not sign gets no claim, no room key and no
+  secret; a room key sent during an unacknowledged change taken once it is
+  acknowledged, and later messages read; a new device's room key held
+  until its owner signs it, and later messages read; a device trusted
+  later getting the room key from where it stands; a claim answered after
+  trust is lost making no session; a blacklisted device getting no room
+  key, and the session rotated.
 
 How `packages/pqolm/SPEC.md` section 12 maps to tests (each refusal is a
 typed error or an unavailable outcome; none panics):
@@ -826,8 +953,9 @@ typed error or an unavailable outcome; none panics):
 | --- | --- |
 | No room key or other secret in, or from, a classical Olm session | `classical::test_a_classical_message_is_refused_before_any_session_is_looked_up`, `classical::test_a_stock_peer_gets_no_claim_no_session_and_no_room_key`, `initiator::test_a_classical_only_device_gets_no_claim_of_either_kind`, `session_record::test_a_refused_send_leaves_the_session_unchanged` |
 | The same wherever a room key travels: the first sharing | `hybrid_room::test_two_machines_talk_in_a_hybrid_room_in_all_four_flag_combinations`, `hybrid_room::test_a_stock_labelled_event_never_decrypts_even_with_its_hybrid_room_key`, `room::hybrid::test_a_stock_labelled_event_does_not_decrypt_with_a_hybrid_session` |
-| ... a re-request, and a forwarded key | `responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices` |
-| No server-side key backup | `refusals::test_a_backup_is_never_enabled_and_its_key_never_kept`, `refusals::test_the_backup_key_is_never_asked_of_our_other_devices` |
+| ... a re-request (neither sent nor served), and a forwarded key | `responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices` |
+| ... and only from a hybrid Olm session | upstream-tree unit test `machine::tests::test_x_hybrid_olm_a_room_key_needs_a_hybrid_olm_session` (sdk 0018) |
+| No server-side key backup | `refusals::test_a_backup_is_never_enabled_and_its_key_never_kept`, `refusals::test_the_backup_key_is_never_asked_of_our_other_devices`, `refusals::test_a_pushed_backup_key_is_dropped` |
 | History for a new device only from our own devices over this protocol (here: none) | `refusals::test_no_history_bundle_is_built_or_taken`, `refusals::test_room_keys_are_neither_exported_nor_imported`, `refusals::test_no_secrets_bundle_is_exported_or_imported`, and the forwarded-key test above |
 | Secrets between our own devices only over this protocol | `responder::test_an_event_and_a_secret_in_first_messages_survive_every_crash_and_writer` (and `_on_sqlite`), `initiator::test_a_secret_request_from_our_own_hybrid_device_gets_one_pair_and_its_secret`, `trust::tests::test_own_devices_need_our_verified_identity`, `trust::tests::test_an_own_device_our_identity_does_not_sign_gets_nothing` |
 | No dehydrated devices | `dehydration::test_creating_a_dehydrated_device_is_refused`, `dehydration::test_rehydrating_is_refused_before_the_data_is_read` |
@@ -844,6 +972,9 @@ tests:
 | Another user's identity pinned at first sight, a change shown (blocked until acknowledged) | `trust::tests::test_a_changed_identity_blocks_both_ways_until_it_is_pinned` |
 | A verified identity that changes | `trust::tests::test_a_verified_identity_that_changes_blocks_until_withdrawn` |
 | An unknown sender's first message held until its device is known, then checked | `responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys` |
+| A message from a known but untrusted device held until it is trusted (60 seconds) | `trust::tests::test_a_new_devices_room_key_waits_for_its_signature`, `trust::tests::test_a_room_key_sent_during_an_unacknowledged_change_is_taken_once_acknowledged` |
+| Trust checked again when a claimed session is made | `trust::tests::test_a_claim_answered_after_trust_is_lost_makes_no_session` |
+| A device that becomes trusted gets the current room key; a blacklisted one none | `trust::tests::test_a_device_trusted_later_gets_the_room_key_from_where_it_stands`, `hybrid_room::test_a_new_device_of_a_member_gets_the_key_from_where_it_stands`, `trust::tests::test_a_blacklisted_device_gets_no_room_key` |
 
 How `packages/pqolm/SPEC.md` section 10's responder rows map to tests:
 
@@ -931,42 +1062,48 @@ when its owner's identity signs it.
   `test_resend_session_after_unwedging` (in
   `session_manager/group_sessions/mod.rs`) also take a hybrid pair; they
   count as production lines because of their files' names.
-- **81 upstream tests fail with the feature on (90 with the bindings'
+- **56 upstream tests fail with the feature on (65 with the bindings'
   features), by design, and `verify.sh` lists each with its cause**
   (`failing_with_feature`, `failing_with_feature_bindings`: "name | cause",
   the cause a stable part of the test's output, which must appear in it once
   whitespace is collapsed; a listed test that passes or fails for another
   reason fails the check). Before S3.6 there were 2 (3); before S3.5, 43
-  (50). They are grouped in `verify.sh` by the rule that makes them fail,
+  (50); before S3.6's fix round made the shared helper cross-sign, 81 (90). They are grouped in `verify.sh` by the rule that makes them fail,
   each group naming the series tests that check the rule itself:
 
   | Group | Default | Bindings' features | Why |
   | --- | --- | --- | --- |
-  | trust | 48 | 52 | Upstream's helpers do not cross-sign their machines: no session is used or made, nothing is sent (`MissingSession`), and a share stops at `CrossSigningNotSetup` (section 1) |
-  | strategy | 12 | 12 | The identity-based strategy is forced, and a pin or verification violation stops a share (section 1) |
-  | backup | 6 | 6 | No key backup, its key neither kept nor asked for (section 12) |
+  | trust | 13 | 16 | These tests make their machines without the shared helper that cross-signs two users (two devices of one user, other helpers, fixtures): no session is used or made, nothing is sent (`MissingSession`), and a share stops at `CrossSigningNotSetup` (section 1) |
+  | strategy | 11 | 11 | The identity-based strategy is forced, and a pin or verification violation stops a share (section 1) |
+  | backup | 7 | 7 | No key backup, its key neither kept nor asked for (section 12) |
   | export | 8 | 8 | Room key exports and imports, and secrets bundles, refused (section 12, decision) |
   | history | 1 | 1 | No history bundle taken (section 12) |
-  | requests | 1 | 3 | No key requests, no forwarded keys (section 12, decision) |
+  | requests | 1 | 4 | No key requests, sent or served, no forwarded keys (section 12, decision) |
   | stock | 1 | 4 | Classical sessions and stock rooms refused (section 12) |
+  | signed | 5 | 5 | The shared helper cross-signs, so a test expecting an unsigned device, or signing it later itself, finds it signed (section 1) |
+  | write | 1 | 1 | A first message's room key is saved in the write that accepts it, so a test that saves it again sees a second update (section 9.1) |
+  | name | 2 | 2 | Ruma's own event types do not know the hybrid room algorithm's name, so reading a room event or withheld notice as stock content fails |
   | snapshot | 3 | 3 | The hybrid room algorithm is the default and is recorded on inbound sessions, which changes three snapshots |
-  | held | 1 | 1 | An unknown sender's first message is held (section 9.1) |
-  | **all** | **81** | **90** | |
+  | held | 3 | 3 | A message from a device that is unknown or not trusted is held (sections 9.1 and 1) |
+  | **all** | **56** | **65** | |
 
-  Of the S3.5 failures, `test_encrypted_to_device_from_deleted_device` now
-  meets the trust gate first, `test_key_share_cycle_without_session`
-  (bindings) a stock room's refusal, and
+  Of the S3.5 failures, `test_encrypted_to_device_from_deleted_device` is
+  now held as from an untrusted device, `test_key_share_cycle_without_session`
+  (bindings) meets a stock room's refusal, and
   `test_receive_custom_encrypted_to_device_with_no_sender_device_keys_fails_if_device_unknown`
-  is still held. Making upstream's helpers cross-sign their machines would
-  bring most of the trust and strategy groups back, at 30 or more upstream
-  lines the counter does not have (open item 40).
+  is still held. The shared helper cross-signs two users' machines (22
+  lines), which brought 25 tests back; what is left of the trust group is
+  set up some other way (open item 40).
 
 ## Open items for later packages
 
 1. ~~Withheld notices for a hybrid room.~~ Done in S3.6: a notice for a
-   hybrid room names the hybrid room algorithm, with Megolm v1's fields;
-   one received under that name is ignored. Recorded as an implementation
-   note in `packages/pqolm/SPEC.md`, section 16.
+   hybrid room names the hybrid room algorithm, with Megolm v1's fields,
+   and one received under that name is read as Megolm v1's, so its code
+   reaches the undecryptable event's information (S3.6's fix round; the
+   first round ignored it, which leaked the notice's metadata for nothing).
+   Recorded as an implementation note in `packages/pqolm/SPEC.md`, section
+   16.
 2. ~~A mismatched session record.~~ Done in S3.5: the stores skip that one
    session with a warning (`Session::from_stored`), and a bad record is
    refused when saved.
@@ -1002,7 +1139,15 @@ when its owner's identity signs it.
 10. **The bindings' surface** (S3.7, S3.8): `hybrid_retire_after_restore`,
     `hybrid_prekey_health` and the prekey counts are not exposed
     by the wasm or ffi bindings, so an application cannot yet retire a
-    restored device's keys or read what the upkeep could not do.
+    restored device's keys or read what the upkeep could not do. The
+    algorithm names: the wasm binding maps its `MegolmV1AesSha2` to the
+    hybrid room algorithm and back with the feature on (S3.6's fix round,
+    so that its default settings share instead of aborting), and S3.7
+    should give the hybrid room algorithm a variant of its own, with a test
+    that calls the binding (none does yet: `verify.sh` only compiles it).
+    The FFI binding's `EventEncryptionAlgorithm` has no hybrid value and its
+    `TryFrom` returns an error for the hybrid room algorithm (so a hybrid
+    room's settings cannot be read back through it); S3.8 maps it.
 11. **Rotation runs only when key counts arrive.** With no sync, no tick
     runs; section 11's hour after use and the 14-day erasure are met at the
     next upload response or sync. A client timer at
@@ -1117,8 +1262,8 @@ when its owner's identity signs it.
     S3.5's third round (patch 0016: release once, the handled mark, the
     give-up, the kept bound, per-sender order, the fair hold, replacement
     after a downgrade) netted to zero: 1,358 again, by moving the restore,
-    the pass state and the release bookkeeping into the glue (now 2,215
-    lines). Both reviewers of S3.5 estimate about 1,850 to 2,450 lines in
+    the pass state and the release bookkeeping into the glue (then 2,215
+    lines; 2,257 after S3.6's fix round). Both reviewers of S3.5 estimate about 1,850 to 2,450 lines in
     all if S3.7 and S3.8 patch the bindings in place. Reviewer A's route,
     which S3.7 and S3.8 must take unless the owner raises the limit
     (mission decision D-CONTAINMENT; its default holds the limit at
@@ -1127,13 +1272,22 @@ when its owner's identity signs it.
     and the npm package, with only a hidden accessor to the inner
     `OlmMachine` added upstream. S3.6 then added 227 lines
     (estimated 200 to 350), for 1,585 in all: 415 left under the tripwire.
+    S3.6's fix round had a ceiling of 1,680 and ended at 1,677
+    (1,551 production, 126 test): +92 (46 production, 46 test), of which
+    22 restore upstream's coverage (the shared helper cross-signs) and 24 are
+    the unit test of the room key provenance check; the hold, the
+    notice parsing and the algorithm mapping helper live in the glue.
 20. **Lost upstream coverage.** With the feature on,
     `test_dehydrated_device_pickle_key_cache` is ignored with the other
     dehydration tests, which drops coverage of the pickle-key cache; the
-    cache itself does not depend on the feature and still works. 81 (90)
+    cache itself does not depend on the feature and still works. 56 (65)
     upstream tests fail by design with the feature on (see "The series'
-    tests"); most of them because upstream's helpers do not cross-sign
-    (open item 40).
+    tests"), down from 81 (90) after S3.6's first round; the trust group is
+    still the largest (open item 40). Of the pinned causes, 38 are a bare
+    `MissingSession`, `CrossSigningNotSetup` or `None` unwrap with no
+    location: a test that starts failing for another reason with the same
+    message would not be told apart. Pinning each to its panicking line is
+    left for whoever next touches the list.
 21. **The first room-key share after a new hybrid device appears can miss
     it** (narrowed in S3.5; must close before any real use: S3.7, S3.8).
     `get_missing_sessions` now returns a pending second claim before
@@ -1202,8 +1356,9 @@ when its owner's identity signs it.
     remaining failures are pinned to specific causes, and the feature-off
     count under the bindings' features is pinned (498 passed, 0 failed, 1
     ignored).
-31. **The hold is in memory only** (S3.5). A first message held for its
-    sender's device (or while the kept events are full) is lost if the
+31. **The hold is in memory only** (S3.5). A message held for its
+    sender's device, for its device to pass the trust rule (S3.6's fix
+    round), or while the kept events are full, is lost if the
     process stops within its 60 seconds, and with it anything it carried,
     including a room key: the messages sent under that key stay
     undecryptable for this device unless a key request recovers them.
@@ -1278,7 +1433,8 @@ when its owner's identity signs it.
     re-export `matrix_sdk_crypto::hybrid_olm_glue`. The memory store's error
     type becomes `CryptoStoreError` (its account write can be refused).
     S3.6 adds no public item. It changes what public calls do with the
-    feature on: `EncryptionSettings::default().algorithm` is the hybrid
+    feature on: `OlmError::HybridNotYet` now also stands for a message held
+    for its device's trust (it is still never returned to a caller); `EncryptionSettings::default().algorithm` is the hybrid
     room algorithm; `DeviceData::supports_olm` is the hybrid algorithm
     only; `share_room_key` uses the identity-based strategy whatever it is
     given and errors on a changed identity; room key exports return
@@ -1312,20 +1468,38 @@ when its owner's identity signs it.
     sent back (section 10: a refusal reveals nothing). The sender's session
     is replaced when it is found wedged, or when a later message from us
     opens a new one.
-40. **Upstream's test helpers do not cross-sign** (S3.6). With the trust
-    gate, every upstream unit test that sends between two helper machines
-    fails (`MissingSession`, `CrossSigningNotSetup`): 48 of the 81 (52 of
-    the 90), and the strategy group's 12 are partly the same. Cross-signing
-    the machines in `machine/test_helpers.rs` and the share-strategy tests'
-    set-up would bring them back at about 30 or more upstream test lines;
-    S3.6 had about 25 left under its ceiling and kept them. The rules
-    themselves are tested in `series-tests/`.
+40. **Upstream's test helpers cross-sign only two different users**
+    (S3.6, narrowed in its fix round). `store_each_others_device_data` in
+    `machine/test_helpers.rs` now cross-signs both machines with the
+    feature on (22 lines), which brought back 25 tests: the trust group went
+    from 48 to 13 (52 to 16 with the bindings' features), and 10 more now
+    get past the trust gate and fail on a later rule (the signed, held,
+    write, name and requests groups). What is left fails for set-ups that helper does not cover:
+    two machines of one user (the reviewer's 38-line version signed those
+    too, and was not taken), machines made by other helpers or by hand,
+    and the share-strategy tests' own fixtures. The rules themselves are
+    tested in `series-tests/`.
 41. **For the audit** (S3.6): trust is checked when a session is chosen,
     made or used and when a message is decrypted; room keys accepted from a
     device that later loses trust stay usable, as upstream keeps them. And a
     changed identity blocks both directions until acknowledged, which a
     client must surface (see "What a feature-on build refuses", the
-    ambiguities).
+    ambiguities, and "Product consequences of the refusals").
+42. **`encrypt_room_event` panics after a failed share** (S3.7, S3.8).
+    Upstream's contract is that `share_room_key` succeeds before
+    `encrypt_room_event` is called; called after a failed share with no
+    outbound session, it panics. With the feature on, every share for a
+    stock room fails (and so does a share during an unacknowledged identity
+    change), so the bindings' callers must handle the share's error and
+    not encrypt.
+43. **A message refused for trust is held, then dropped** (S3.6's fix
+    round). The hold covers a signature that arrives within a minute (a new
+    device) and an identity change acknowledged within a minute. Past that,
+    room keys sent meanwhile are lost for this device until the sender's
+    session rotates: nothing tells the sender, and key requests are
+    refused. Persisting the hold (open item 31), or a longer hold for
+    trust alone, would narrow this; a receiver-driven re-share would close
+    it but needs a message SPEC section 12 does not have.
 
 ## Pins
 
@@ -1454,7 +1628,7 @@ exits non-zero. Re-running is safe:
    failed, 11 ignored).
 8. **The series' tests.** It runs `series-tests/` with the feature off and
    on and requires exactly the tests named in `series_tests_off` and
-   `series_tests_on` to run and pass (4 and 91 at this revision), and the
+   `series_tests_on` to run and pass (4 and 111 at this revision), and the
    three `offon` steps to be ignored there. It then runs those steps in
    order, each alone in its own build (feature on, off, on) on one SQLite
    store in a temporary directory. A further step runs the glue crate's
@@ -1523,10 +1697,13 @@ tripwires means the series is **not contained**, and the work must escalate
 - The account, session and replay state cannot be committed in one atomic
   transaction on IndexedDB.
 
-The current series changes 1,585 lines inside upstream files: 1,566 in
-matrix-rust-sdk and 19 in matrix-sdk-crypto-wasm; 1,505 production lines and
-80 test lines. Another 2,215 lines live in `glue/src` outside the upstream
-tree. S3.6 added 227 (all production, 0017 to 0020; its ceiling was 1,610),
+The current series changes 1,677 lines inside upstream files: 1,641 in
+matrix-rust-sdk and 36 in matrix-sdk-crypto-wasm; 1,551 production lines and
+126 test lines. Another 2,257 lines live in `glue/src` outside the upstream
+tree. S3.6's fix round added 92 (46 production, 46 test; its ceiling was
+1,680), from 1,585 (1,505 production, 80 test): 22 for the shared helper's
+cross-signing and 24 for the room key provenance unit test, the rest the
+refusals' call sites and wasm 0006 and 0007 (see open item 19). S3.6 added 227 (all production, 0017 to 0020; its ceiling was 1,610),
 from 1,358 (1,278 production, 80 test); nothing of it went into the glue,
 since every refusal is a call site on upstream's private types. S3.5's third round added none net (0016; see open item 19). S3.5's
 second round added 38 net (0015 and wasm 0005; see open item
