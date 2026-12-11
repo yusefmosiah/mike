@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] crypto: add the off-by-default x-hybrid-olm feature
+
+The feature links the hybrid Olm session set-up crate as an optional
+dependency of matrix-sdk-crypto, declared once in the workspace. Nothing
+uses the crate yet: the only reference is a unit test that calls into it
+to prove it is compiled and linked. Behaviour with the feature off or on
+is unchanged.
+---
+ Cargo.toml                          |  4 ++++
+ crates/matrix-sdk-crypto/Cargo.toml |  4 ++++
+ crates/matrix-sdk-crypto/src/lib.rs | 13 +++++++++++++
+ 3 files changed, 21 insertions(+)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index c31ebe7..24bbeb6 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -61,6 +61,10 @@ once_cell = { version = "1.21.4", default-features = false, features = ["std"] }
+ pbkdf2 = { version = "0.13.0", default-features = false }
+ pin-project-lite = { version = "0.2.18", default-features = false }
+ proc-macro2 = { version = "1.0.107", default-features = false }
++# Hybrid Olm session set-up, behind matrix-sdk-crypto's off-by-default
++# `x-hybrid-olm` feature. Not published: the path is the crate's place next to
++# this checkout in the repository that carries the patch series.
++pqolm = { path = "../../../pqolm" }
+ proptest = { version = "1.12.0", default-features = false, features = ["std"] }
+ quote = { version = "1.0.47", default-features = false }
+ rand = "0.10.4"
+diff --git a/crates/matrix-sdk-crypto/Cargo.toml b/crates/matrix-sdk-crypto/Cargo.toml
+index 52bd2b2..024fa16 100644
+--- a/crates/matrix-sdk-crypto/Cargo.toml
++++ b/crates/matrix-sdk-crypto/Cargo.toml
+@@ -37,6 +37,9 @@ experimental-encrypted-state-events = [
+ js = ["ruma/js", "vodozemac/wasm_js", "matrix-sdk-common/js"]
+ qrcode = ["dep:matrix-sdk-qrcode"]
+ experimental-algorithms = []
++# Experimental hybrid Olm session set-up. Off by default; it links the session
++# set-up crate and changes no behaviour yet.
++x-hybrid-olm = ["dep:pqolm"]
+ uniffi = ["dep:uniffi"]
+ _disable-minimum-rotation-period-ms = []
+ 
+@@ -82,6 +85,7 @@ matrix-sdk-qrcode = { workspace = true, optional = true }
+ matrix-sdk-test = { workspace = true, optional = true }  # feature = testing only
+ pbkdf2.workspace = true
+ pkcs1 = { version = "0.7.5", default-features = false, optional = true }
++pqolm = { workspace = true, optional = true }
+ rand.workspace = true
+ ring = { version = "0.17.14", optional = true, features = ["wasm32_unknown_unknown_js"] }
+ rmp-serde.workspace = true
+diff --git a/crates/matrix-sdk-crypto/src/lib.rs b/crates/matrix-sdk-crypto/src/lib.rs
+index 8225553..b765684 100644
+--- a/crates/matrix-sdk-crypto/src/lib.rs
++++ b/crates/matrix-sdk-crypto/src/lib.rs
+@@ -19,6 +19,11 @@
+ #![cfg_attr(target_family = "wasm", allow(clippy::arc_with_non_send_sync))]
+ #![recursion_limit = "256"]
+ 
++// The hybrid session set-up crate is linked under `x-hybrid-olm`; nothing uses
++// it yet.
++#[cfg(feature = "x-hybrid-olm")]
++use pqolm as _;
++
+ pub mod backups;
+ mod ciphers;
+ #[cfg(feature = "unstable-msc3814")]
+@@ -1142,6 +1147,14 @@ mod test {
+         assert_json_snapshot!(TrustRequirement::CrossSigned);
+     }
+ 
++    #[cfg(feature = "x-hybrid-olm")]
++    #[test]
++    fn hybrid_olm_crate_links() {
++        // Calls into the linked crate to prove it is compiled in; no behaviour.
++        let canonical = pqolm::signing_bytes(&serde_json::json!({ "b": 1, "a": 2 })).unwrap();
++        assert_eq!(canonical, r#"{"a":2,"b":1}"#);
++    }
++
+     #[test]
+     fn snapshot_decryption_settings() {
+         assert_json_snapshot!(DecryptionSettings {

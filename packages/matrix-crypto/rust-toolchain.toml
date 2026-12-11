@@ -1,0 +1,8 @@
+# The toolchain for the patched upstream checkouts in .upstream/ (rustup finds
+# this file from any directory below this one). Upstream's own minimum is
+# 1.96; packages/pqolm needs 1.99, so this matches packages/pqolm.
+[toolchain]
+channel = "1.99.1"
+components = ["rustfmt", "clippy"]
+targets = ["wasm32-unknown-unknown"]
+profile = "minimal"

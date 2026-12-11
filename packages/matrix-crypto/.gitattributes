@@ -1,0 +1,6 @@
+# git format-patch output: a blank context line is a single space, which is
+# part of the patch, not stray whitespace. Never let tools strip it.
+patches/**/*.patch -whitespace
+# Generated lockfiles: merge as binary so a concurrent change surfaces as a
+# conflict (resolve by re-running regen.sh), as with the root lockfiles.
+locks/*.Cargo.lock merge=binary

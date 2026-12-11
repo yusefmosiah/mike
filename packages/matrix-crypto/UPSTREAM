@@ -1,0 +1,14 @@
+# The upstream commits the patch series in patches/ applies to. apply.sh reads
+# this file as shell assignments; keep it to plain NAME=value lines.
+#
+# matrix-rust-sdk: the exact commit matrix-sdk-crypto-wasm v19.2.0 locks
+# (2026-12-03). Its workspace requires vodozemac 0.12.0.
+SDK_URL=https://github.com/matrix-org/matrix-rust-sdk.git
+SDK_SHA=615b381dbf0e39a0302d94133309b65dabf25f8d
+SDK_DIR=matrix-rust-sdk
+
+# matrix-sdk-crypto-wasm: "Merge pull request #383 from
+# matrix-org/release-v19.2.0" (2026-12-07), the release merge on main.
+WASM_URL=https://github.com/matrix-org/matrix-sdk-crypto-wasm.git
+WASM_SHA=d1d03afa9895abe70075a575f0b50dc6302e5442
+WASM_DIR=matrix-sdk-crypto-wasm

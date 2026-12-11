@@ -1,0 +1,55 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] stores, crypto-ffi: forward the x-hybrid-olm feature
+
+matrix-sdk-indexeddb (with e2e-encryption), matrix-sdk-sqlite (with
+crypto-store) and matrix-sdk-crypto-ffi gain an x-hybrid-olm feature that
+turns on matrix-sdk-crypto's. All three are off by default; no code
+changes.
+---
+ bindings/matrix-sdk-crypto-ffi/Cargo.toml | 3 +++
+ crates/matrix-sdk-indexeddb/Cargo.toml    | 2 ++
+ crates/matrix-sdk-sqlite/Cargo.toml       | 2 ++
+ 3 files changed, 7 insertions(+)
+
+diff --git a/bindings/matrix-sdk-crypto-ffi/Cargo.toml b/bindings/matrix-sdk-crypto-ffi/Cargo.toml
+index 0e80060..7fd857c 100644
+--- a/bindings/matrix-sdk-crypto-ffi/Cargo.toml
++++ b/bindings/matrix-sdk-crypto-ffi/Cargo.toml
+@@ -29,6 +29,9 @@ experimental-encrypted-state-events = [
+     "matrix-sdk-crypto/experimental-encrypted-state-events",
+ ]
+ 
++# Forwards matrix-sdk-crypto's experimental `x-hybrid-olm` feature.
++x-hybrid-olm = ["matrix-sdk-crypto/x-hybrid-olm", "matrix-sdk-sqlite/x-hybrid-olm"]
++
+ [dependencies]
+ anyhow.workspace = true
+ futures-util.workspace = true
+diff --git a/crates/matrix-sdk-indexeddb/Cargo.toml b/crates/matrix-sdk-indexeddb/Cargo.toml
+index e9ac8a5..cdd7656 100644
+--- a/crates/matrix-sdk-indexeddb/Cargo.toml
++++ b/crates/matrix-sdk-indexeddb/Cargo.toml
+@@ -31,6 +31,8 @@ experimental-encrypted-state-events = [
+ experimental-push-secrets = [
+     "matrix-sdk-crypto?/experimental-push-secrets"
+ ]
++# Forwards matrix-sdk-crypto's experimental `x-hybrid-olm` feature.
++x-hybrid-olm = ["e2e-encryption", "matrix-sdk-crypto/x-hybrid-olm"]
+ 
+ [dependencies]
+ async-trait.workspace = true
+diff --git a/crates/matrix-sdk-sqlite/Cargo.toml b/crates/matrix-sdk-sqlite/Cargo.toml
+index 2c7b61e..adbfd64 100644
+--- a/crates/matrix-sdk-sqlite/Cargo.toml
++++ b/crates/matrix-sdk-sqlite/Cargo.toml
+@@ -27,6 +27,8 @@ experimental-encrypted-state-events = [
+ experimental-push-secrets = [
+     "matrix-sdk-crypto?/experimental-push-secrets"
+ ]
++# Forwards matrix-sdk-crypto's experimental `x-hybrid-olm` feature.
++x-hybrid-olm = ["crypto-store", "matrix-sdk-crypto/x-hybrid-olm"]
+ 
+ [dependencies]
+ as_variant.workspace = true

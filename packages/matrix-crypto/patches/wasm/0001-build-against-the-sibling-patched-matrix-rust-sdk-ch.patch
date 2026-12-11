@@ -1,0 +1,28 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] build against the sibling patched matrix-rust-sdk checkout
+
+A [patch] section replaces the matrix-rust-sdk git dependencies with path
+dependencies on ../matrix-rust-sdk, the checkout of the same pinned commit
+that carries the patch series.
+---
+ Cargo.toml | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index 59eccde..cda3254 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -107,3 +107,11 @@ git = "https://github.com/matrix-org/matrix-rust-sdk"
+ # Workaround for https://github.com/rustwasm/wasm-bindgen/issues/4283, while we work up the courage to upgrade
+ # wasm-bindgen
+ unexpected_cfgs = { level = "warn", check-cfg = ['cfg(wasm_bindgen_unstable_test_coverage)'] }
++
++# Build against the patched matrix-rust-sdk checkout that sits next to this one
++# (same pinned commit as Cargo.lock's git source, plus the patch series).
++[patch."https://github.com/matrix-org/matrix-rust-sdk"]
++matrix-sdk-common = { path = "../matrix-rust-sdk/crates/matrix-sdk-common" }
++matrix-sdk-crypto = { path = "../matrix-rust-sdk/crates/matrix-sdk-crypto" }
++matrix-sdk-indexeddb = { path = "../matrix-rust-sdk/crates/matrix-sdk-indexeddb" }
++matrix-sdk-qrcode = { path = "../matrix-rust-sdk/crates/matrix-sdk-qrcode" }
