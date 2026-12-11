@@ -24,6 +24,7 @@ import {
 import {
   MAX_APPROVAL_RESULT_CHARS,
   runApprovedConnectorActions,
+  FENCED_APPROVAL_RESULT,
 } from "../tools/connectorApprovals";
 
 const gmailItem: ConnectorApprovalItem = {
@@ -242,6 +243,50 @@ describe("runApprovedConnectorActions", () => {
       status: "error",
       error: "This tool could not complete its request.",
     });
+  });
+
+  it("refuses an approved connector action when the turn is shared or a guest's", async () => {
+    const { db, row } = messageDb([askEvent]);
+    await appendAskInputsResponseToAssistantMessage(
+      db,
+      "chat-1",
+      {
+        assistant_message_id: "assistant-1",
+        ask_event_id: "ask-1",
+        responses: [
+          { id: "approve-gmail", kind: "approval", decision: "approve" },
+          { id: "approve-slack", kind: "approval", decision: "approve" },
+        ],
+      },
+      "user-1",
+    );
+
+    const events = await runApprovedConnectorActions({
+      db,
+      chatId: "chat-1",
+      messageId: "assistant-1",
+      askEventId: "ask-1",
+      userId: "user-1",
+      personalToolsFenced: true,
+    });
+
+    expect(mocks.google).not.toHaveBeenCalled();
+    expect(mocks.mcp).not.toHaveBeenCalled();
+    expect(events.map((event) => event.approval_id)).toEqual([
+      "approve-gmail",
+      "approve-slack",
+    ]);
+    for (const event of events) {
+      expect(event).toMatchObject({
+        status: "error",
+        error: "This tool could not complete its request.",
+        result: FENCED_APPROVAL_RESULT,
+      });
+    }
+    expect(row.content.slice(-2)).toMatchObject([
+      { approval_id: "approve-gmail", status: "error" },
+      { approval_id: "approve-slack", status: "error" },
+    ]);
   });
 
   it("runs nothing when there is no recorded decision", async () => {

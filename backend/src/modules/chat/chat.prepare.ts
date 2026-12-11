@@ -466,6 +466,11 @@ async function prepareAdmittedChatStream(
             messageId: args.askInputsResponse.assistant_message_id,
             askEventId: args.askInputsResponse.ask_event_id,
             userId,
+            // Shared since the approval was asked, or a guest's: refuse, as
+            // the turn itself would (streaming.ts, personalToolsFenced).
+            personalToolsFenced:
+                memorySharedAudience ||
+                (workstationUserId !== null && workstationUserId !== userId),
         });
     } else if (lastUser) {
         // The new user turn hangs off the caller's ACTIVE LEAF, not the

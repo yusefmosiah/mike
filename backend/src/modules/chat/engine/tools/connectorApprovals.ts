@@ -57,6 +57,10 @@ export async function planConnectorToolCall(
 export const APPROVAL_UNAVAILABLE_MESSAGE =
   'This connector asks for permission before write actions, and approvals are only available in the assistant chat. Tell the user to run this from the assistant chat, or to turn off "Ask for permission for write actions" for this connector in Settings → Connectors.';
 
+/** What the model reads for an approved action a shared or guest turn refuses. */
+export const FENCED_APPROVAL_RESULT =
+  "This action was not run. Other people can see this thread, so the sender's own connectors are not available in it.";
+
 function isApprovalItem(
   item: AskInputsEvent["items"][number],
 ): item is ConnectorApprovalItem {
@@ -74,6 +78,13 @@ export async function runApprovedConnectorActions(args: {
   messageId: string;
   askEventId: string;
   userId: string;
+  /**
+   * The turn is one other people can see, or a guest's (streaming.ts,
+   * `personalToolsFenced`). An approval asked for while the thread was
+   * private must not run the sender's connector into it once it is shared:
+   * the item is answered with a refusal instead of being executed.
+   */
+  personalToolsFenced?: boolean;
 }): Promise<McpToolEvent[]> {
   const { db, chatId, messageId, askEventId, userId } = args;
   const row = await loadAssistantMessage(db, chatId, messageId);
@@ -98,6 +109,23 @@ export async function runApprovedConnectorActions(args: {
   const events: McpToolEvent[] = [];
   for (const item of ask.items.filter(isApprovalItem)) {
     if (!approved.has(item.id)) continue;
+    if (args.personalToolsFenced && item.binding.type !== "vault") {
+      events.push({
+        type: "mcp_tool_call",
+        connector_id:
+          item.binding.type === "mcp"
+            ? item.binding.connector_id
+            : item.binding.provider,
+        connector_name: item.connector_name,
+        tool_name: item.tool_name,
+        openai_tool_name: item.tool_name,
+        status: "error",
+        error: TOOL_ERROR_MESSAGE,
+        approval_id: item.id,
+        result: FENCED_APPROVAL_RESULT,
+      });
+      continue;
+    }
     const { content: result, event } =
       item.binding.type === "vault"
         ? await executeApprovedVaultLease(db, userId, item)
