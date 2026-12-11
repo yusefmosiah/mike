@@ -26,8 +26,12 @@ crate-type = ["cdylib"]
 matrix-sdk-crypto-wasm = { path = "../.upstream/matrix-sdk-crypto-wasm", features = ["x-hybrid-olm"] }
 # The same crate the binding builds (patched below), for the types the
 # additions name; its features are the binding's.
-matrix-sdk-crypto = { git = "https://github.com/matrix-org/matrix-rust-sdk", default-features = false, features = ["js"] }
-futures-util = "0.3.27"
+# experimental-encrypted-state-events: named because src/lib.rs writes the
+# field it adds to RoomSettings; the binding turns it on anyway.
+matrix-sdk-crypto = { git = "https://github.com/matrix-org/matrix-rust-sdk", default-features = false, features = ["js", "experimental-encrypted-state-events"] }
+# The panic hook upstream's start function installs, called first so that
+# ours wraps it (src/lib.rs, "A panic").
+console_error_panic_hook = "0.1.7"
 js-sys = "0.3.105"
 ruma = "0.18.0"
 serde_json = "1.0.151"

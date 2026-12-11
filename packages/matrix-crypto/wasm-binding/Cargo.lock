@@ -960,7 +960,7 @@ dependencies = [
 name = "hybrid-crypto-wasm"
 version = "0.0.0"
 dependencies = [
- "futures-util",
+ "console_error_panic_hook",
  "js-sys",
  "matrix-sdk-crypto",
  "matrix-sdk-crypto-wasm",
