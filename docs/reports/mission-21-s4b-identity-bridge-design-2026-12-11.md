@@ -40,6 +40,33 @@ Written 2026-12-11 against local `main` at `dab05a0b`, with the S3.6 branch
 | Verification messages | `m.key.verification.*` are not Olm-encrypted upstream (no `encrypt` in `verification/`). So the trust gate does not block verifying a new device. | [inferred from source grep] |
 | Secret gossip | S3.6: secrets go "only to and from our own devices that our verified identity signs, and only over hybrid sessions". The backup key is refused. `export_cross_signing_keys` and `import_cross_signing_keys` are **not** refused. | [doc] S3.6 README; [source] patches `0019`, `0020` |
 
+> **Correction, 2026-12-11.** These corrections come from the harness sign-in
+> proof (`infra/matrix-local/signin.mjs`, README "What the holder of the login
+> signing key can and cannot do") and from building WP2 and WP3 (branch
+> `feat/chat-identity-bridge`). The table above is left as written; read these
+> rows with it.
+>
+> - **Token login always creates an account for an unknown subject.**
+>   Synapse 1.167 hard-codes `create_non_existent_users=True` for JWT login.
+>   No setting stops it, and `enable_registration: false` does not apply.
+>   [probe] [source]
+> - **The login signing key signs in as any local account, a server admin
+>   included.** It therefore reaches the admin API, unless that API cannot be
+>   reached from where the key's tokens are used. It is as sensitive as the
+>   admin token. [probe]
+> - **Synapse cannot require `exp` and does not track `jti`.** A token with
+>   no `exp` never expires. A copied token signs in again, each time as a new
+>   unverified device, until `exp` plus 120 s of skew, about three minutes for
+>   a 60 s token. [probe]
+> - **Deactivation with erase does not end an account against the operator.**
+>   An admin can reactivate an erased account, and token login then works
+>   again. An admin "login as user" token made before the erase survives it.
+>   [probe]
+> - **The re-authentication password is the only key to replacing an
+>   identity** under `only_for_reauth`. No admin or user route can set or
+>   change it. An account that JWT login created has no password, so after
+>   its first identity nothing can authorise a replacement. [probe]
+
 ---
 
 ## 1. Identity mapping
@@ -123,6 +150,24 @@ grant select, insert, update, delete on public.matrix_accounts to service_role;
 ```
 
 The grants follow `computer_devices`: only the backend (service role) touches the table.
+
+> **Implementation note, 2026-12-11 (WP2).** The migration that landed is
+> `backend/migrations/20261211_01_matrix_accounts.sql`. It differs from the
+> sketch above in these ways:
+>
+> - The encrypted password is stored as `reauth_secret_ciphertext`,
+>   `reauth_secret_iv` and `reauth_secret_tag`, the layout `user_api_keys`
+>   uses, with a check that all three or none are set. There is no key-id
+>   prefix.
+> - The state machine has one more state, `conflict` (§2.3 correction).
+> - It adds `provisioning_attempts` and `provisioning_lease_until` for the
+>   lease, and `updated_at`, `conflict_detected_at` and
+>   `deactivation_requested_at`. The deletion columns are state only; nothing
+>   writes them yet.
+> - A trigger refuses any change to `owner_user_id`, `server_name`,
+>   `localpart` or `kind`.
+> - The unique index's prefix serves owner lookups, so there is no separate
+>   owner index.
 Nothing else is stored. There are no devices, keys, rooms or contacts, because the homeserver
 and the client hold those. If the server name changes, the old rows stay and the user is
 provisioned again on the new home. A server name is permanent in practice, because the
@@ -164,6 +209,28 @@ signing key and federation identity depend on it.
   S8's text, as one plain sentence: "Your chat account is closed and your name is removed.
   Messages you already sent stay with the people who received them, and other servers keep
   their encrypted copies."
+
+> **Correction, 2026-12-11.** Deactivation with erase is **not final against
+> the operator**. The harness proof shows that the admin API can reactivate an
+> erased account (`PUT /_synapse/admin/v2/users/<id> {deactivated: false}`).
+> After that:
+>
+> - token login works again for it;
+> - its old cross-signing identity is still published;
+> - with its password cleared, nothing can authorise replacing that identity.
+>
+> The proof also shows that an admin "login as user" token made before the
+> erase survives it and still acts as the erased user. So the deletion step
+> (WP4) and S8's text must not claim that the account is gone for good from
+> the server's side. They can truthfully say that the person's sessions end
+> and that their name is removed. Two rules follow:
+>
+> - The bridge never creates an admin "login as user" token for a person.
+>   WP2's homeserver client has no method for that route.
+> - Account deletion does not rely on erase alone to end an account. Whether
+>   the localpart's row is kept as a tombstone, to stop a later
+>   reactivation-and-mint, is WP4's decision. Today the row cascades with the
+>   auth user.
 - **Legal hold** (deletion policy, proposed rule 2). The bridge does not deal with holds today.
   A hold that must cover chat cannot be met for content anyway: the homeserver holds only
   ciphertext. Record this as a question for the deletion-policy legal review [inferred].
@@ -253,6 +320,59 @@ Tuwunel supports shared-secret registration (the harness uses it) and JWT login.
 home's JWT settings allow auto-creation, step 3 is still used, so the display name and password
 are set explicitly.
 
+> **Correction, 2026-12-11.** The harness proof and the WP3 build change §2.2
+> and §2.3 as follows.
+>
+> - **§2.2 overstated what a leaked key yields.** "A leak then yields only new,
+>   unverified devices" is wrong. The key signs in as **any** local account,
+>   including a server admin, and creates an account for any free localpart.
+>   It cannot replace an identity on its own, because Synapse does not accept a
+>   login token as the interactive-auth stage. But it reaches the admin API
+>   through an admin account. Consequences:
+>   - The signing key gets the same secret handling as the admin token.
+>   - **The homeserver's admin API must not be reachable from where clients
+>     connect.** It is only on an internal address the backend uses
+>     (`MATRIX_HOMESERVER_URL`), never on the public one
+>     (`MATRIX_HOMESERVER_PUBLIC_URL`). This is a deployment requirement,
+>     written in `docs/matrix-identity.md` and `docs/deployment.md`.
+>   - The local harness does *not* separate them. Its plain client listener and
+>     its TLS federation listener both serve `/_synapse/admin`. That is
+>     acceptable only because every port binds 127.0.0.1 and the stack is
+>     thrown away.
+> - **Mint only for a recorded localpart.** The bridge mints only for the
+>   localpart it has itself recorded as an `active` person row for the
+>   signed-in caller. The minter refuses anything that does not match
+>   `^p[a-z2-7]{20}$`. No request field is read.
+> - **Every token has `exp`.** The bridge always sets `exp = iat + 60`, because
+>   Synapse cannot require it. A copy can be replayed for about three minutes,
+>   so the token goes only to the authenticated account, in a no-store
+>   response, over TLS in production. It is never logged, and minting is
+>   rate-limited per account (10 a minute).
+> - **Provisioning still goes through shared-secret registration first.** It
+>   is no longer a safety boundary, since token login would create the account
+>   anyway. Its purpose now is to create the account with the bridge's chosen
+>   properties (not an admin, a random re-authentication-only password) before
+>   any token is minted.
+> - **Step 3's rule "on `M_USER_IN_USE` … continue" is replaced.** Continuing
+>   blindly could adopt an account that token login or an admin created. The
+>   bridge adopts only an account that can only be the one its own interrupted
+>   attempt made, which means all of these hold:
+>   - not an admin, deactivated, erased, locked, shadow-banned, a guest, an
+>     application-service user or a typed user;
+>   - created no earlier than the row, allowing 5 s of clock difference
+>     (Synapse reports `creation_ts` in seconds);
+>   - at most one device, which it deletes.
+>
+>   Otherwise the row goes to a new state, **`conflict`**: the bridge refuses
+>   the account, never adopts it, and never mints for it. It logs an alert with
+>   ids only, and an operator resolves it. The password is sealed into the row
+>   at insert, so a retry after a crash registers with the same password.
+> - **Races.** A unique index on (owner, server name) and compare-and-set
+>   writes (state, attempt counter, lease expiry) mean two first calls end
+>   with one row and one registration. A request that finds another one
+>   provisioning waits up to 5 s, then answers `409 chat_identity_busy`.
+>   `docs/matrix-identity.md` has the whole state machine.
+
 ### 2.4 Devices, logout and refresh
 
 - **A new browser** calls `POST /matrix/session`, gets a JWT, and does `/login` with no
@@ -285,6 +405,29 @@ are set explicitly.
 Whoever runs the backend holds the JWT signing key, the shared secret, the admin token and the
 reauth-secret key. Whoever runs the homeserver holds its database. Today they are the same
 operator. Between them they can:
+
+> **Correction, 2026-12-11.** Holding the JWT signing key **alone** is enough
+> to do all of the following:
+>
+> - sign in as any local account, server admins included;
+> - create an account for any free localpart;
+> - sign in again as an account that the admin API reactivated after erasure.
+>
+> Through an admin account it reaches the admin API, unless that API is
+> unreachable from where tokens are used (the §2.3 correction). The key
+> **cannot** replace a person's identity on Synapse. That needs the
+> re-authentication password, which under `D-IDENTITY-RESET`'s default
+> ("allowed") the backend stores encrypted:
+>
+> - AES-256-GCM under a scrypt-derived key from
+>   `MATRIX_REAUTH_ENCRYPTION_SECRET`, the scheme the backend already uses for
+>   stored secrets;
+> - bound to its row as associated data;
+> - released only by the reset flow (WP4).
+>
+> So a full backend compromise can replace identities, loudly. With
+> `MATRIX_IDENTITY_RESET=off` the password is generated, used for registration
+> and discarded, and that power is gone.
 
 - **Sign in as the user and create a new device.** The device can upload its own hybrid keys,
   but it is **not signed by the user's self-signing key**, because that key lives only on the
@@ -614,6 +757,45 @@ in API responses, never `NEXT_PUBLIC_*`.
 The feature is **on only when all required settings are present**. Otherwise every route
 except `GET /matrix/account` answers `503 {code:"chat_unavailable"}`. It joins the dormant
 features in `docs/ci.md` until S5 ships.
+
+> **Implementation note, 2026-12-11 (WP3).** The build departs from §7 in
+> these ways.
+>
+> **Configuration** (`backend/src/lib/matrixIdentityConfig.ts`):
+>
+> - It is off unless `MATRIX_IDENTITY_ENABLED=true`.
+> - When on, a missing or invalid setting stops startup
+>   (`validateRuntimeConfiguration`). The routes stay inert in any case.
+> - `MATRIX_REAUTH_ENCRYPTION_KEY` became `MATRIX_REAUTH_ENCRYPTION_SECRET`, at
+>   least 32 characters, following `AUTH_HANDOFF_ENCRYPTION_SECRET`.
+> - `MATRIX_IDENTITY_RESET=allowed|off` selects R1 or R2.
+> - `MATRIX_HOMESERVER_TIMEOUT_MS` is optional.
+> - The issuer is refused if it contains the product name.
+>
+> **Answers from the routes:**
+>
+> - Bridge off or incomplete: `404 chat_identity_unavailable`, not 503, as
+>   for other switched-off features.
+> - Homeserver failures go through `sendInternalError` as the generic 500.
+>   The repository sanitises every 5xx body anyway, so a coded 503 could not
+>   reach the client.
+> - Busy: `409 chat_identity_busy`. Blocked: `409 chat_identity_blocked`.
+> - An unconfirmed email: `403 email_unconfirmed`.
+>
+> **The session response** is `{homeserver_base_url, server_name, user_id,
+> login_token, expires_in}`. There is no `new_account`; per §4.1 the client
+> reads that from the homeserver.
+>
+> **Where the code lives:**
+>
+> - The homeserver client stays inside the module
+>   (`matrixIdentity.homeserver.ts`), since no other module calls it.
+> - The rate limit is a router-level limiter after `requireAuth`, keyed by
+>   user id, like `computers`.
+> - It is not a dormant *test* group: its unit and route tests run in CI. The
+>   *feature* is off by default.
+>
+> **The opt-in harness suite** is `npm run test:matrix --prefix backend`.
 
 ### 7.4 Rate limits, errors and logging
 
