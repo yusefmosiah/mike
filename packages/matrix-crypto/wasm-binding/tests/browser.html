@@ -2,4 +2,7 @@
 <meta charset="utf-8" />
 <link rel="icon" href="data:," />
 <title>Binding test</title>
-<script type="module" src="/tests/browser-flow.mjs"></script>
+<!-- No ?case: the flow with its reload (browser-flow.mjs); ?case=<name>: one of browser-cases.mjs. -->
+<script type="module">
+    await import(new URLSearchParams(location.search).has("case") ? "/tests/browser-cases.mjs" : "/tests/browser-flow.mjs");
+</script>

@@ -226,11 +226,16 @@ export class Client {
         return { type: "m.room.encrypted", event_id: eventId, sender: this.user, origin_server_ts: 1_800_000_000_000, room_id: roomId, content: JSON.parse(content) };
     }
 
-    /** Decrypts a room event; resolves to the plaintext body and sender device. */
+    /**
+     * Decrypts a room event with the checked call, which also reports the
+     * algorithm (always the hybrid room algorithm, or it rejects); resolves
+     * to the plaintext body and sender device.
+     */
     async decrypt(roomId, event) {
-        const { DecryptionSettings, TrustRequirement, RoomId } = this.b;
-        const d = await this.m.decryptRoomEvent(JSON.stringify(event), new RoomId(roomId), new DecryptionSettings(TrustRequirement.Untrusted));
-        return { body: JSON.parse(d.event).content.body, senderDevice: d.senderDevice?.toString() };
+        const { DecryptionSettings, TrustRequirement } = this.b;
+        const r = await this.b.decryptRoomEventChecked(this.m, JSON.stringify(event), roomId, new DecryptionSettings(TrustRequirement.Untrusted));
+        if (r.algorithm !== this.b.hybridRoomAlgorithm()) throw new Error(`decrypted under ${r.algorithm}`);
+        return { body: JSON.parse(r.decrypted.event).content.body, senderDevice: r.decrypted.senderDevice?.toString() };
     }
 }
 

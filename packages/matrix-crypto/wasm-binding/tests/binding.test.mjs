@@ -8,15 +8,13 @@
 // The machines use the in-memory store here; IndexedDB is run in Chrome by
 // browser.mjs. verify.sh runs both.
 //
-// What is NOT run here, on purpose: upstream's raw `encryptRoomEvent` (and
-// `encryptStateEvent`) in a room with no usable outbound session. The crypto
-// crate panics there ("Session wasn't created nor shared", open item 42, or
-// "Session expired"), which on WebAssembly is `RuntimeError: unreachable`:
-// the instance is dead, and every later call on any machine of the module
-// fails until it is loaded again (the binding design's probe killed its Node
-// process). The raw calls are not part of the surface a caller may use; the
-// checked variants below are, and the tests show they reject instead.
+// Traps are run only in child processes (trap-child.mjs): a panic traps the
+// WebAssembly instance, and in Node a trap inside a promise ends the
+// process. Those tests show the checked calls refuse what used to trap, the
+// module is marked stopped after a trap, and the raw encryptRoomEvent with
+// no room key (open item 42) ends a Node process.
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { test, before } from "node:test";
 import { fileURLToPath } from "node:url";
 import { Client, Homeserver, keysOf, pair } from "./harness.mjs";
@@ -54,6 +52,7 @@ async function rejectsNotShared(promise, message) {
 
 /** The module is alive: a call on a machine still answers. */
 async function alive(client) {
+    assert.equal(b.hybridModuleHealthy(), true);
     assert.equal((await client.m.identityKeys).ed25519.toBase64().length > 0, true);
     assert.ok(Array.isArray(await client.m.outgoingRequests()));
 }
@@ -123,20 +122,63 @@ test("two machines: cross-signing, the claim loop (two rounds), share, checked e
     assert.deepEqual(await A.decrypt(ROOM, answer), { body: "hello back", senderDevice: BOB.device });
 });
 
-test("a decrypted room event is reported as protected by the hybrid room algorithm", async () => {
+/** decryptRoomEventChecked with no trust requirement. */
+const decryptChecked = (client, event, room = ROOM) =>
+    b.decryptRoomEventChecked(client.m, JSON.stringify(event), room, new b.DecryptionSettings(b.TrustRequirement.Untrusted));
+
+test("decryptRoomEventChecked: the plaintext, the hybrid algorithm and upstream's shield state together", async () => {
     const { A, B } = await talking();
     const event = await A.encrypt(ROOM, "which algorithm", "$3");
-    await B.decrypt(ROOM, event);
-    assert.equal(await b.hybridRoomEventAlgorithm(B.m, JSON.stringify(event), ROOM), b.hybridRoomAlgorithm());
-    // A stock-labelled copy is not (and does not decrypt).
+    const r = await decryptChecked(B, event);
+    assert.deepEqual(keysOf(r), ["algorithm", "decrypted"]);
+    assert.equal(r.algorithm, b.hybridRoomAlgorithm());
+    assert.equal(JSON.parse(r.decrypted.event).content.body, "which algorithm");
+    assert.equal(r.decrypted.sender.toString(), ALICE.user);
+    assert.equal(r.decrypted.senderDevice.toString(), ALICE.device);
+    // Alice's device is signed by Alice, whose identity Bob pinned: no warning.
+    assert.equal(r.decrypted.shieldState(false).color, b.ShieldColor.None);
+    await alive(B);
+});
+
+test("decryptRoomEventChecked refuses what did not decrypt and what is not hybrid", async () => {
+    const { A, B } = await talking();
+    const event = await A.encrypt(ROOM, "original", "$4");
+    const decryptionError = (e) => {
+        assert.equal(e.constructor?.name, "MegolmDecryptionError", `${e?.constructor?.name}: ${e?.description ?? e?.message}`);
+        return true;
+    };
+    // Garbage ciphertext under a held room key: a decryption error, no label.
+    const garbage = structuredClone(event);
+    garbage.content.ciphertext = "AwgAEgAAAAAA";
+    await assert.rejects(decryptChecked(B, garbage), decryptionError);
+    // A room key not held.
+    const unknown = structuredClone(event);
+    unknown.content.session_id = "A".repeat(43);
+    await assert.rejects(decryptChecked(B, unknown), decryptionError);
+    // A stock-labelled copy: refused before any decryption.
     const stock = structuredClone(event);
     stock.content.algorithm = "m.megolm.v1.aes-sha2";
-    await assert.rejects(b.hybridRoomEventAlgorithm(B.m, JSON.stringify(stock), ROOM), /not a hybrid room event/);
-    await assert.rejects(B.decrypt(ROOM, stock));
-    // An event under a room key not held: rejected, not guessed.
-    const unknown = structuredClone(event);
-    unknown.content.session_id = "AAAA";
-    await assert.rejects(b.hybridRoomEventAlgorithm(B.m, JSON.stringify(unknown), ROOM), /not held/);
+    await assert.rejects(decryptChecked(B, stock), (e) => e.name === "NotHybridError" && /not a hybrid room event/.test(e.message));
+    // Not JSON, or not a room id: a TypeError.
+    await assert.rejects(b.decryptRoomEventChecked(B.m, "not json", ROOM, new b.DecryptionSettings(b.TrustRequirement.Untrusted)), TypeError);
+    await assert.rejects(decryptChecked(B, event, "not a room"), TypeError);
+    await alive(B);
+});
+
+test("decryptRoomEventChecked on a spoofed sender: it decrypts, and the shield state says so", async () => {
+    const { A, B } = await talking();
+    const event = await A.encrypt(ROOM, "who sent this", "$5");
+    // The outer event claims another sender; the room key is Alice's.
+    const spoofed = structuredClone(event);
+    spoofed.sender = "@mallory:evil.test";
+    const r = await decryptChecked(B, spoofed);
+    assert.equal(r.algorithm, b.hybridRoomAlgorithm(), "the room key is hybrid, so the label stands");
+    assert.equal(r.decrypted.sender.toString(), "@mallory:evil.test", "upstream reports the claimed sender");
+    // ...but no device of that sender holds the room key: warned, both ways.
+    for (const strict of [false, true]) {
+        const shield = r.decrypted.shieldState(strict);
+        assert.equal(shield.color, b.ShieldColor.Red, `strict ${strict}: ${shield.message}`);
+    }
     await alive(B);
 });
 
@@ -145,8 +187,8 @@ test("encryptRoomEventChecked and encryptStateEventChecked reject with no share,
     const { A } = await pair(b, hs, ALICE, BOB);
     await rejectsNotShared(b.encryptRoomEventChecked(A.m, "!none:a.test", "m.room.message", "{}"), /share first/);
     await rejectsNotShared(b.encryptStateEventChecked(A.m, "!none:a.test", "m.room.topic", "", "{}"), /share first/);
-    // Malformed input is an ordinary error, thrown before anything runs.
-    assert.throws(() => b.encryptRoomEventChecked(A.m, "not a room id", "m.room.message", "{}"), /invalid room id/);
+    // Malformed input is an ordinary rejection (a TypeError), before anything runs.
+    await assert.rejects(b.encryptRoomEventChecked(A.m, "not a room id", "m.room.message", "{}"), (e) => e instanceof TypeError && /invalid room id/.test(e.message));
     await alive(A);
 });
 
@@ -192,28 +234,110 @@ test("a share before our identity is set up is refused, and encrypting after it 
     await alive(A);
 });
 
-test("room settings: Olm is refused, a hybrid room cannot be changed, a stock setting shares nothing", async () => {
+test("room settings through upstream's calls: what they accept and report", async () => {
     const hs = new Homeserver();
-    const { A } = await pair(b, hs, ALICE, BOB);
+    const { A, B } = await pair(b, hs, ALICE, BOB);
+    const id = (r) => new b.RoomId(r);
     const olm = new b.RoomSettings();
     olm.algorithm = b.EncryptionAlgorithm.OlmV1Curve25519AesSha2;
-    await assert.rejects(A.m.setRoomSettings(new b.RoomId("!olm:a.test"), olm));
+    await assert.rejects(A.m.setRoomSettings(id("!olm:a.test"), olm));
+    // A hybrid room set through upstream's call reads back as Megolm v1 (the
+    // binding's enum has no member for it); ours names it.
     const hybrid = new b.RoomSettings();
     hybrid.algorithm = b.hybridEncryptionAlgorithm();
-    await A.m.setRoomSettings(new b.RoomId(ROOM), hybrid);
+    await A.m.setRoomSettings(id(ROOM), hybrid);
+    assert.equal((await A.m.getRoomSettings(id(ROOM))).algorithm, b.EncryptionAlgorithm.MegolmV1AesSha2);
+    assert.equal((await b.hybridGetRoomEncryption(A.m, ROOM)).algorithm, b.hybridRoomAlgorithm());
+    // Stock Megolm on a new room: upstream accepts it, and refuses a later
+    // change to hybrid as a downgrade.
     const stock = new b.RoomSettings();
     stock.algorithm = b.EncryptionAlgorithm.Unknown;
-    await assert.rejects(A.m.setRoomSettings(new b.RoomId(ROOM), stock), "a hybrid room is not changed to stock");
-    // Upstream accepts stock Megolm as a new room's setting (it stores what
-    // the room's state says); nothing can be shared under it.
-    await A.m.setRoomSettings(new b.RoomId("!stock:a.test"), stock);
-    assert.equal((await A.m.getRoomSettings(new b.RoomId("!stock:a.test"))).algorithm, b.EncryptionAlgorithm.Unknown);
-    const settings = new b.EncryptionSettings();
-    settings.algorithm = (await A.m.getRoomSettings(new b.RoomId("!stock:a.test"))).algorithm;
-    await A.claimSessions([BOB.user]);
-    await assert.rejects(A.m.shareRoomKey(new b.RoomId("!stock:a.test"), [A.userId(BOB.user)], settings));
-    await rejectsNotShared(b.encryptRoomEventChecked(A.m, "!stock:a.test", "m.room.message", "{}"));
+    await A.m.setRoomSettings(id("!stock:a.test"), stock);
+    assert.equal((await b.hybridGetRoomEncryption(A.m, "!stock:a.test")).algorithm, "m.megolm.v1.aes-sha2");
+    await assert.rejects(b.hybridSetRoomEncryption(A.m, "!stock:a.test", {}), /downgrade/i);
+    // shareRoomKey does not read stored settings: a hybrid share in that
+    // "stock" room succeeds...
+    await A.share("!stock:a.test", [BOB.user]);
+    // ...but the checked encryption refuses to send into it.
+    await assert.rejects(
+        b.encryptRoomEventChecked(A.m, "!stock:a.test", "m.room.message", "{}"),
+        (e) => e.name === "NotHybridError" && /another algorithm/.test(e.message),
+    );
+    await assert.rejects(
+        b.encryptStateEventChecked(A.m, "!stock:a.test", "m.room.topic", "", "{}"),
+        (e) => e.name === "NotHybridError",
+    );
     await alive(A);
+    void B;
+});
+
+test("hybridSetRoomEncryption writes only the hybrid algorithm, once; hybridGetRoomEncryption reads it truthfully", async () => {
+    const hs = new Homeserver();
+    const { A, B } = await pair(b, hs, ALICE, BOB);
+    assert.equal(await b.hybridGetRoomEncryption(A.m, ROOM), undefined, "nothing stored yet");
+    const options = { onlyAllowTrustedDevices: false, sessionRotationPeriodMs: 604_800_000, sessionRotationPeriodMessages: 100 };
+    await b.hybridSetRoomEncryption(A.m, ROOM, options);
+    assert.deepEqual(await b.hybridGetRoomEncryption(A.m, ROOM), {
+        algorithm: b.hybridRoomAlgorithm(),
+        onlyAllowTrustedDevices: false,
+        encryptStateEvents: false,
+        sessionRotationPeriodMs: 604_800_000,
+        sessionRotationPeriodMessages: 100,
+    });
+    // The same settings again: accepted (nothing changes).
+    await b.hybridSetRoomEncryption(A.m, ROOM, options);
+    // Any change is refused by upstream's rule, even a tighter one.
+    await assert.rejects(b.hybridSetRoomEncryption(A.m, ROOM, { ...options, onlyAllowTrustedDevices: true }), /downgrade/i);
+    await assert.rejects(b.hybridSetRoomEncryption(A.m, ROOM, { ...options, sessionRotationPeriodMessages: 10 }), /downgrade/i);
+    // Upstream's call cannot change it to stock either.
+    const stock = new b.RoomSettings();
+    stock.algorithm = b.EncryptionAlgorithm.Unknown;
+    await assert.rejects(A.m.setRoomSettings(new b.RoomId(ROOM), stock), /downgrade/i);
+    // Defaults, and malformed options.
+    await b.hybridSetRoomEncryption(A.m, "!defaults:a.test");
+    assert.deepEqual(await b.hybridGetRoomEncryption(A.m, "!defaults:a.test"), {
+        algorithm: b.hybridRoomAlgorithm(),
+        onlyAllowTrustedDevices: false,
+        encryptStateEvents: false,
+        sessionRotationPeriodMs: null,
+        sessionRotationPeriodMessages: null,
+    });
+    for (const bad of [{ sessionRotationPeriodMs: -1 }, { sessionRotationPeriodMs: NaN }, { sessionRotationPeriodMessages: 1.5 }, { onlyAllowTrustedDevices: "yes" }, "x"]) {
+        await assert.rejects(b.hybridSetRoomEncryption(A.m, "!bad:a.test", bad), TypeError);
+    }
+    assert.equal(await b.hybridGetRoomEncryption(A.m, "!bad:a.test"), undefined, "nothing was written");
+    // The hybrid room works: share, checked encrypt, decrypt.
+    await A.share(ROOM, [BOB.user]);
+    const event = await A.encrypt(ROOM, "in a set room", "$s");
+    await B.sync([ALICE.user]);
+    assert.equal((await B.decrypt(ROOM, event)).body, "in a set room");
+});
+
+/** Runs one trap-child.mjs case in its own Node process. */
+function child(which) {
+    const script = fileURLToPath(new URL("./trap-child.mjs", import.meta.url));
+    return spawnSync(process.execPath, [script, which, pkg], { encoding: "utf8", timeout: 300_000 });
+}
+
+test("content that is JSON but not an object is refused before the lock, and the next encryption works (child process)", () => {
+    const r = child("content");
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^ok content$/m);
+});
+
+test("after a trap the module is marked stopped and every addition fails with ModuleStoppedError (child process)", () => {
+    const r = child("stopped");
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /^ok stopped$/m);
+    assert.match(r.stderr, /panicked at/, "upstream's console hook still runs, after ours");
+});
+
+test("the raw encryptRoomEvent with no room key panics, and in Node the trap ends the process (child process)", () => {
+    const r = child("future-trap");
+    assert.notEqual(r.status, 0);
+    assert.doesNotMatch(r.stdout, /still running/);
+    assert.match(r.stderr, /Session wasn't created nor shared/);
+    assert.match(r.stderr, /RuntimeError: unreachable/);
 });
 
 test("concurrent checked encryptions at a session's message limit reject the one past it", async () => {

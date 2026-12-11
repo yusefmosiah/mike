@@ -1,8 +1,15 @@
-// The built binding in headless Chrome: serves the package and the page
-// (browser.html, browser-flow.mjs, harness.mjs) on 127.0.0.1, starts Chrome
-// with a fresh profile, loads the page, reloads it, and checks what the page
-// reports each time. Driven over the DevTools protocol with Node's own
-// WebSocket: no dependencies.
+// The built binding in headless Chrome: serves the package and the pages
+// (browser.html, browser-flow.mjs, browser-cases.mjs, harness.mjs) on
+// 127.0.0.1, starts Chrome with a fresh profile, loads the flow page,
+// reloads it, then loads each case of browser-cases.mjs in a fresh page (a
+// case may stop its module), and checks what each page reports. Driven
+// over the DevTools protocol with Node's own WebSocket: no dependencies.
+//
+// Chrome runs sandboxed. Only in CI (CI=true), and only if a sandboxed
+// start fails (GitHub's ubuntu-24.04 runners restrict the unprivileged user
+// namespaces Chrome's sandbox needs), it is started again with
+// --no-sandbox; the page then still runs only our own files from
+// 127.0.0.1.
 //
 //   node tests/browser.mjs [package dir]     (default: the release build)
 //
@@ -18,6 +25,7 @@ import { fileURLToPath } from "node:url";
 const tests = fileURLToPath(new URL(".", import.meta.url));
 const pkg = process.argv[2] ?? fileURLToPath(new URL("../../target/binding-pkg/release", import.meta.url));
 const TIMEOUT_MS = Number(process.env.HYBRID_BROWSER_TIMEOUT_MS ?? 600_000);
+const CASES = ["content", "stranded", "future-trap", "store-failure"];
 
 function findChrome() {
     if (process.env.CHROME) return process.env.CHROME;
@@ -85,49 +93,68 @@ async function devtools(url) {
     };
 }
 
+/** Starts Chrome; resolves to the process and its DevTools URL. */
+function launch(profile, extra) {
+    const chrome = spawn(
+        findChrome(),
+        ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", ...extra, "about:blank"],
+        { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    const url = new Promise((resolve, reject) => {
+        let err = "";
+        chrome.stderr.on("data", (d) => {
+            err += d;
+            const m = err.match(/DevTools listening on (ws:\/\/\S+)/);
+            if (m) resolve(m[1]);
+        });
+        chrome.on("exit", (code) => reject(new Error(`Chrome exited (${code}): ${err}`)));
+    });
+    return { chrome, url };
+}
+
 async function main() {
     const server = await serve();
     const origin = `http://127.0.0.1:${server.address().port}`;
     const profile = mkdtempSync(join(tmpdir(), "hybrid-binding-chrome-"));
-    const chrome = spawn(
-        findChrome(),
-        ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${profile}`, "--no-first-run", "--no-default-browser-check", "--disable-gpu", "about:blank"],
-        { stdio: ["ignore", "ignore", "pipe"] },
-    );
+    let { chrome, url } = launch(profile, []);
     const timer = setTimeout(() => {
         console.error(`✗ the browser test did not finish within ${TIMEOUT_MS / 1000} s`);
         chrome.kill("SIGKILL");
         process.exit(1);
     }, TIMEOUT_MS);
     try {
-        const wsUrl = await new Promise((resolve, reject) => {
-            let err = "";
-            chrome.stderr.on("data", (d) => {
-                err += d;
-                const m = err.match(/DevTools listening on (ws:\/\/\S+)/);
-                if (m) resolve(m[1]);
-            });
-            chrome.on("exit", (code) => reject(new Error(`Chrome exited (${code}): ${err}`)));
-        });
+        let wsUrl;
+        try {
+            wsUrl = await url;
+        } catch (e) {
+            if (process.env.CI !== "true") throw e;
+            console.log(`  Chrome did not start sandboxed (${String(e.message).split("\n")[0]}); in CI, starting it with --no-sandbox`);
+            ({ chrome, url } = launch(profile, ["--no-sandbox"]));
+            wsUrl = await url;
+        }
         const cdp = await devtools(wsUrl);
         const { targetId } = await cdp.send("Target.createTarget", { url: "about:blank" });
         const { sessionId } = await cdp.send("Target.attachToTarget", { targetId, flatten: true });
         const page = (method, params) => cdp.send(method, params, sessionId);
         let loaded = () => {};
+        // What each page logs (some cases panic on purpose, and the panic
+        // hook logs at length): printed only for a page that fails.
+        let pageLog = [];
         cdp.on((msg) => {
             if (msg.sessionId !== sessionId) return;
             if (msg.method === "Page.loadEventFired") loaded();
             if (msg.method === "Runtime.consoleAPICalled") {
-                console.log(`  [page ${msg.params.type}] ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
+                pageLog.push(`  [page ${msg.params.type}] ${msg.params.args.map((a) => a.value ?? a.description).join(" ")}`);
             }
-            if (msg.method === "Log.entryAdded") console.log(`  [page log ${msg.params.entry.level}] ${msg.params.entry.text} ${msg.params.entry.url ?? ""}`);
-            if (msg.method === "Runtime.exceptionThrown") console.log(`  [page exception] ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`);
+            if (msg.method === "Log.entryAdded") pageLog.push(`  [page log ${msg.params.entry.level}] ${msg.params.entry.text} ${msg.params.entry.url ?? ""}`);
+            if (msg.method === "Runtime.exceptionThrown") pageLog.push(`  [page exception] ${msg.params.exceptionDetails.exception?.description ?? msg.params.exceptionDetails.text}`);
         });
         await page("Page.enable");
         await page("Runtime.enable");
         await page("Log.enable");
 
         const load = async (action) => {
+            pageLog = [];
             const done = new Promise((resolve) => (loaded = resolve));
             await action();
             await done;
@@ -140,21 +167,34 @@ async function main() {
             return result.value;
         };
         let failed = false;
+        let checks = 0;
         const report = (r) => {
             if (!r || r.error) {
+                for (const line of pageLog) console.log(line);
                 console.error(`✗ ${r?.error ?? "the page reported nothing"}`);
                 failed = true;
                 return;
             }
             console.log(`${r.phase}:`);
             for (const p of r.passed) console.log(`  ✓ ${p}`);
+            checks += r.passed.length;
         };
         const t0 = Date.now();
         report(await load(() => page("Page.navigate", { url: `${origin}/tests/browser.html` })));
         if (!failed) report(await load(() => page("Page.reload", { ignoreCache: true })));
+        // Each case in a page of its own: a new document, a new module instance.
+        for (const c of CASES) {
+            if (failed) break;
+            report(await load(() => page("Page.navigate", { url: `${origin}/tests/browser.html?case=${c}` })));
+        }
         cdp.close();
         if (failed) process.exitCode = 1;
-        else console.log(`✓ the binding in headless Chrome: two machines on IndexedDB, the flow, and a reload from the stores (${((Date.now() - t0) / 1000).toFixed(1)} s)`);
+        else {
+            console.log(
+                `✓ the binding in headless Chrome: two machines on IndexedDB, the flow and a reload from the stores, ` +
+                    `then ${CASES.join(", ")} (${checks} checks, ${((Date.now() - t0) / 1000).toFixed(1)} s)`,
+            );
+        }
     } finally {
         clearTimeout(timer);
         chrome.kill();

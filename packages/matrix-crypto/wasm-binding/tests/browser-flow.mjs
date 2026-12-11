@@ -35,7 +35,8 @@ async function firstLoad() {
     await B.sync([ALICE.user]);
     const read = await B.decrypt(ROOM, first);
     passed.push(check(read.body === "before the reload" && read.senderDevice === ALICE.device, "Bob decrypted Alice's message"));
-    passed.push(check((await b.hybridRoomEventAlgorithm(B.m, JSON.stringify(first), ROOM)) === b.hybridRoomAlgorithm(), "it is reported as hybrid"));
+    const checked = await b.decryptRoomEventChecked(B.m, JSON.stringify(first), ROOM, new b.DecryptionSettings(b.TrustRequirement.Untrusted));
+    passed.push(check(checked.algorithm === b.hybridRoomAlgorithm(), "it is reported as hybrid, with the decrypted event"));
     await B.share(ROOM, [ALICE.user]);
     const reply = await B.encrypt(ROOM, "a reply", "$2");
     await A.sync([BOB.user]);
