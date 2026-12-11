@@ -253,12 +253,18 @@ Matrix homeserver and mints 60-second login tokens for it
 ([docs/matrix-identity.md](matrix-identity.md)). It stays off unless
 `MATRIX_IDENTITY_ENABLED=true`.
 
-> **Do not enable it for real users until the account-deletion step (WP4)
-> lands.** Until then, deleting a person's account here removes their
-> `matrix_accounts` row and leaves their Matrix account live on the
-> homeserver, with its signed-in devices, keys, rooms and messages. Nothing
-> records which account it was, so it cannot be closed from here afterwards.
-> An enabled bridge logs this warning once at startup.
+Deleting a person's account here closes their chat account first: every
+device is removed and the Matrix account is deactivated with erase. The
+database refuses to delete the account while its chat account is open, so a
+homeserver outage delays account deletion rather than skipping the chat
+account; a deletion that still cannot close it after the job's retries
+(about eight hours) fails and is reported as an error for an operator. See
+"Account deletion" in the linked page for what erase does and does not do.
+
+Identity reset (the default, `MATRIX_IDENTITY_RESET=allowed`) sends an email
+notice before it authorises a reset, and no email sender for that notice is
+wired in this repository yet, so every reset is refused for now. An enabled
+bridge with reset allowed logs this once at startup.
 
 When it is switched on, the backend refuses to start unless all of these are
 set:
@@ -294,7 +300,8 @@ Keep the database's and the homeserver's clocks in sync: crash recovery
 compares their timestamps with 5 seconds of tolerance and refuses the account
 when they disagree by more.
 
-Apply `20261211_01_matrix_accounts.sql` first.
+Apply `20261211_01_matrix_accounts.sql` and
+`20261211_02_matrix_account_lifecycle.sql` first.
 
 Two deployment requirements come with it:
 

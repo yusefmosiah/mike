@@ -8,6 +8,11 @@ The browser signs in to the homeserver with that token itself.
 The bridge never relays a sign-in or any chat traffic. It never holds a
 person's Matrix access token, devices or end-to-end keys.
 
+It also lets the signed-in person see and remove their own devices, authorises
+an identity reset when every device is lost, finds the chat ids of colleagues
+in an organisation the person belongs to, and closes the person's chat account
+when their account here is deleted.
+
 It is **off by default** and stays off until the web chat client ships
 (Mission 21, S5). The design, with its evidence, is
 `docs/reports/mission-21-s4b-identity-bridge-design-2026-12-11.md`. The local
@@ -15,17 +20,48 @@ two-home harness that proves the sign-in is `infra/matrix-local/`.
 
 Code: `backend/src/modules/matrix-identity/`. Configuration reader:
 `backend/src/lib/matrixIdentityConfig.ts`. Table: `public.matrix_accounts`
-(`backend/migrations/20261211_01_matrix_accounts.sql`).
+(`backend/migrations/20261211_01_matrix_accounts.sql` and
+`20261211_02_matrix_account_lifecycle.sql`). The recent-sign-in check:
+`backend/src/middleware/recentSignIn.ts`.
 
 ## Routes
 
-Both routes are mounted at `/matrix`. Both require a signed-in caller. A cookie
-request from an untrusted origin is refused, as everywhere else.
+Every route is mounted at `/matrix` and requires a signed-in caller. A cookie
+request from an untrusted origin is refused, as everywhere else. Nothing in a
+request names the account a route acts on: it is always the caller's own,
+found from the session. The wire types are in `packages/contracts`
+(`Matrix*`).
 
 | Route | What it does |
 |---|---|
 | `GET /matrix/account` | Returns `{enabled: false}` when the bridge is off. Otherwise returns `{enabled: true, server_name, homeserver_base_url, user_id, state}`, where `state` is `none`, `provisioning`, `active` or `unavailable`. It never creates an account and never mints a token. |
 | `POST /matrix/session` | Makes sure the caller's Matrix account exists, then returns `{homeserver_base_url, server_name, user_id, login_token, expires_in}`. The browser posts `{"type": "org.matrix.login.jwt", "token": login_token}` to `${homeserver_base_url}/_matrix/client/v3/login`. |
+| `GET /matrix/devices` | The caller's own devices: `{devices: [{device_id, display_name, last_seen_at}]}`, from the homeserver's admin API. Never another account's. |
+| `DELETE /matrix/devices/:deviceId` | Removes one of the caller's own devices (204). A device id that is not the caller's answers `404 chat_device_not_found` and touches nothing. |
+| `POST /matrix/devices/remove-all` | "Sign out of chat everywhere": removes every device of the caller's account, `{removed}`. |
+| `POST /matrix/identity-reset` | Body `{session}`. Completes the password stage of the caller's own identity-reset challenge, server to server (see "Identity reset"). `{status: "authorized"}`. |
+| `POST /matrix/contacts/resolve` | Body `{org_id, member_user_id?, query?, cursor?, limit?}`. Chat ids of colleagues in one organisation the caller belongs to (see "Finding colleagues"). `{contacts: [{display_name, user_id}], next_cursor}`. |
+
+Every route but `GET /matrix/account` needs MFA when the person has enrolled
+it and is limited per account; the limiter runs before the MFA check, so
+requests that stop there count too. Every response is `Cache-Control:
+no-store`.
+
+| Route | Limit per account | Also needs |
+|---|---|---|
+| `POST /matrix/session` | 10 a minute (`RATE_LIMIT_MATRIX_SESSION_MAX`) | a confirmed email |
+| `GET /matrix/devices` | 30 a minute | |
+| `DELETE /matrix/devices/:deviceId`, `POST /matrix/devices/remove-all` | 20 an hour, together | a sign-in in the last five minutes |
+| `POST /matrix/identity-reset` | 10 an hour, and 3 resets in any 24 hours (kept on the row, so it holds across processes and restarts) | a sign-in in the last five minutes, a confirmed email |
+| `POST /matrix/contacts/resolve` | 30 a minute | a confirmed email |
+
+"A sign-in in the last five minutes" is read from the `amr` claim of the
+person's access token here: GoTrue records there when the session signed in
+(password, one-time code, OAuth) and when it last passed MFA, and a refresh
+keeps those times. Removing devices and resetting an identity cannot be
+undone, so a session cookie alone is not enough for them. Otherwise the route
+answers `403 recent_sign_in_required` and the client asks the person to sign
+in again.
 
 `POST /matrix/session` also has these rules:
 
@@ -34,7 +70,7 @@ request from an untrusted origin is refused, as everywhere else.
 - It is limited to 10 requests a minute per account
   (`RATE_LIMIT_MATRIX_SESSION_MAX`). The limit is counted before the MFA
   check, so requests that stop there count too.
-- Both routes answer `Cache-Control: no-store`.
+- Like every route here, it answers `Cache-Control: no-store`.
 - Nothing in the request names the account. The body, the query and headers
   other than the session are not read. The token always names the localpart
   recorded for the caller.
@@ -46,20 +82,32 @@ request from an untrusted origin is refused, as everywhere else.
 | `403 mfa_verification_required` | The caller enrolled MFA and has not completed it in this session. |
 | `409 chat_identity_busy` | Another request is creating this person's account right now. Try again in a moment. |
 | `409 chat_identity_blocked` | The homeserver already holds an account under this person's localpart, and the bridge did not create it. An operator must look (see below). |
-| `403 chat_account_closed` | The account is being deactivated or has been deactivated. Nothing sets these states yet; account deletion will. |
+| `403 chat_account_closed` | The account is being deactivated or has been deactivated: the person's account here is being deleted (see "Account deletion"). |
 | `429` | The rate limit was reached. |
 | `500 internal_error` | The homeserver failed or could not be reached, or the database failed. The body is the standard generic one. Neither the client nor the log sees the homeserver's error text. |
 
+The other routes answer `404 chat_identity_unavailable` while the bridge is
+off, `404 chat_account_not_found` when the caller has no active chat account
+yet (they never create one), `409 chat_identity_blocked` and `403
+chat_account_closed` as above, `403 recent_sign_in_required`, `429`, and the
+generic `500` for a homeserver or database failure. The identity reset's own
+answers are under "Identity reset".
+
 ## Switching it on
 
-> **Do not switch the bridge on for real users until account deletion closes
-> the chat account (the next work package, WP4).** Until then, deleting a
-> person's account here deletes their `matrix_accounts` row (the foreign key
-> cascades) and does nothing on the homeserver. Their Matrix account stays
-> live, with every device it has signed in, its keys, rooms and messages, and
-> those devices keep working until they are signed out. Nothing records which
-> account it was, so nobody can later deactivate it from here. An enabled
-> bridge logs this warning once at startup.
+Account deletion closes the person's chat account first (see "Account
+deletion"), and the database will not delete an account whose chat account is
+still open.
+
+> **Identity reset is refused until an email sender is wired.** Each reset
+> sends an email notice to the account's address before it is authorised, so
+> that a reset the person did not start does not go unnoticed. The repository
+> has no outbound email yet (GoTrue sends only its own sign-in messages), so
+> under the default `MATRIX_IDENTITY_RESET=allowed` every reset answers
+> `409 identity_reset_not_configured`, and an enabled bridge logs that once
+> at startup. Choosing the sender (provider and sender address) is an owner
+> decision; it plugs in at
+> `backend/src/modules/matrix-identity/matrixIdentity.notice.ts`.
 
 Every setting is read by the backend from the deployment secret store, like
 `AUTH_HANDOFF_ENCRYPTION_SECRET`. Only the server name and the public
@@ -176,7 +224,8 @@ So:
    route.
 6. Deactivation with erase does not finish an account against the operator.
    An admin can reactivate an erased account, after which token login works
-   again. Account deletion (a later package) must say so truthfully.
+   again. Account deletion says so (see "Account deletion"), and the bridge
+   never mints a token for a closed row.
 
 ## How an account is created
 
@@ -188,10 +237,14 @@ The table holds one row per person per home:
 - the server name;
 - a state;
 - the encrypted re-authentication password, or none;
-- timestamps, including the ones account deletion will use later.
+- timestamps, including when deactivation was requested and done;
+- how many identity resets the current 24-hour window has used.
 
 The table is reachable only by the backend's service role. A trigger refuses
-any change to a row's owner, home, kind or localpart.
+any change to a row's home, kind or localpart, and any change to its owner
+except the one account deletion makes (see "Account deletion"). Rows in
+`active`, `deactivating` or `deactivated` cannot be deleted, and a closing or
+closed row cannot be reopened.
 
 `POST /matrix/session` moves a row through these states:
 
@@ -279,9 +332,8 @@ can change it, admins included. It is the only thing that can authorise
 replacing the person's cross-signing identity.
 
 - **`MATRIX_IDENTITY_RESET=allowed`** (the default, decision
-  `D-IDENTITY-RESET`). The password is stored encrypted, for the
-  identity-reset flow that a later package builds. That flow releases it after
-  a fresh sign-in.
+  `D-IDENTITY-RESET`). The password is stored encrypted, for identity reset
+  (below). The backend uses it itself, server to server; no route returns it.
   - Encryption follows the scheme the backend already uses for stored secrets
     (user API keys, connector credentials, auth hand-off tickets): AES-256-GCM
     under a key derived with scrypt from `MATRIX_REAUTH_ENCRYPTION_SECRET`,
@@ -334,10 +386,208 @@ There is no re-encryption tool yet. After a rotation:
 Rotate only when the old secret has leaked, and expect to purge the stored
 passwords with the SQL above.
 
+## Devices
+
+Signing out in a browser removes that browser's chat device, and the client
+does that itself, with its own access token (`POST /_matrix/client/v3/logout`),
+before it clears its store (decision D-S4-SIGNOUT). The backend cannot: it
+never holds a person's Matrix access token.
+
+What only the backend can do is remove devices the person cannot reach any
+more: a lost laptop, a browser on a shared computer, a device they do not
+recognise. Matrix's own device deletion asks for the account's password in
+user-interactive auth, and the person has no password they know, so the
+bridge uses the admin API (`delete_devices`), scoped to the caller's own user
+id. On Synapse 1.167 that also revokes each device's access and refresh tokens
+and deletes its device keys (shown on the harness). Every removal is written
+to the audit log as `chat.device.removed` or `chat.devices.removed_all`, with
+the account's row id, the count and the caller's network coarsened to a /24
+(IPv4) or /48 (IPv6).
+
+`GET /matrix/devices` shows the person every device signed in to their chat
+account, with its name and last activity. A device the person does not
+recognise is the visible trace of a sign-in they did not make; by the trust
+rule it gets no messages, and the person can remove it.
+
+Signing out everywhere here (`POST /auth/logout` with `scope: global`, or a
+password change that signs out) does **not** remove chat devices today. The
+client can call `remove-all` when the person asks for that.
+
+## Identity reset
+
+When a person has lost every device, a new device replaces their
+cross-signing identity. The keys are made on that device; the backend never
+sees them. Synapse accepts a replacement only after the `m.login.password`
+stage of user-interactive auth, with the account's re-authentication
+password, which only the backend holds.
+
+The backend does not give the password to the browser. Instead:
+
+1. The client uploads its new keys
+   (`POST /_matrix/client/v3/keys/device_signing/upload`) and gets the
+   homeserver's 401 challenge with a `session` id.
+2. It sends only that id: `POST /matrix/identity-reset {session}`.
+3. The backend reads the session without a password, with the admin service
+   account's own token, on the same route. It must be an open session on the
+   signing-key route; otherwise `400 identity_reset_session_invalid`.
+4. It takes one of the account's three resets for the day, writes
+   `chat.identity_reset.authorized` to the audit log (the row id and the
+   coarse network), and hands the notice to the email sender. If either fails,
+   nothing is released.
+5. It completes the password stage of that session for the caller's own
+   account, then reads the session again to confirm.
+6. The client repeats its upload with `auth: {session}` and the replacement
+   succeeds.
+
+This works because Synapse 1.167 binds an interactive-auth session to its
+route and method only, not to the access token that opened it, and records a
+completed stage before it compares the authenticated user with the requester
+(the admin request itself is then refused as "another user", which the
+backend expects). The harness shows each property:
+
+- the client's own retry succeeds only after the backend's step;
+- a session opened on another route (account deactivation, device deletion)
+  is refused before the password is checked, and the backend never sends the
+  password to one: it reads the session first;
+- a session completed for one account does not authorise another account.
+
+For its request to reach that check, the admin service account needs a
+published master key of its own. The bridge uploads a throwaway one the first
+time (a first upload needs no interactive auth) and discards the private
+half. The admin account is never in a room.
+
+Limits and what remains:
+
+- **The session stays usable.** Synapse keeps a session for 48 hours after it
+  was opened and does not close it when it is used. Within that time, whoever
+  holds both the session id and an access token of the person can replace
+  the identity again without the backend. The id travels only between the
+  person's client, the backend and the homeserver; the backend never logs
+  it.
+- **The password does not change.** Under `only_for_reauth` no route can set
+  or change it (admin and user password changes are refused), so the same
+  password authorises the next reset.
+- **It depends on Synapse's behaviour.** If a later Synapse binds sessions to
+  their requester, step 5 stops working and resets fail closed (`500`); the
+  harness suite would show it. Rerun `npm run test:matrix --prefix backend`
+  on every Synapse upgrade.
+
+| Answer | When |
+|---|---|
+| `200 {status: "authorized"}` | The stage is complete (also when it already was: nothing is sent again). |
+| `409 identity_reset_unavailable` | `MATRIX_IDENTITY_RESET=off`, or this account keeps no password (it was adopted after a crash, created while reset was off, or its password no longer decrypts). A new chat account is the only way. |
+| `409 identity_reset_not_configured` | No email sender for the notice is configured (today, always). |
+| `400 identity_reset_session_invalid` | The session id is malformed, unknown, or belongs to another route. |
+| `429 identity_reset_rate_limited` | Three resets in the last 24 hours. |
+| `403 recent_sign_in_required`, `403 mfa_verification_required`, `403 email_unconfirmed` | As for the other routes. |
+| `500 internal_error` | The homeserver failed, the audit row could not be written, the notice was not accepted, or the homeserver refused the stored password (logged as `ALERT stored re-authentication password was refused`, with the row id only). |
+
+Every reset is loud to the person's contacts: each one who had seen the old
+identity is stopped by a warning until they accept the new one.
+
+## Account deletion
+
+When a person deletes their account here, the `account.delete` job closes
+their chat account first, before any other data is deleted:
+
+1. The row moves to `deactivating` (a compare-and-set; a row still being
+   provisioned waits for its lease to run out).
+2. Every device of the Matrix account is deleted, which revokes their access
+   and refresh tokens and deletes their device keys.
+3. The account is deactivated with erase on the homeserver.
+4. The row moves to `deactivated`, with the time, and its stored
+   re-authentication password is dropped.
+
+Each step can be repeated, so a crash between steps is repaired by the next
+attempt. The job then deletes the rest of the account's data and, last, the
+auth user.
+
+**The order is enforced by the database**, not only by the job. The row's
+foreign key to the auth user is `on delete set null`, and the trigger refuses
+to clear the owner unless the row is already `deactivated`, so deleting an
+auth user whose chat account is open fails. A homeserver outage therefore
+delays the deletion and never skips the chat account. The job retries on the
+queue's backoff (20 attempts, about eight hours). After that it lands in
+`failed` and is reported as an error (`[dbq] job permanently failed`, with
+`chat account not closed: step=... kind=...`). The person's sessions were
+already revoked when they asked, and none of their data has been deleted at
+that point. An operator fixes the homeserver and sets the job back to
+`pending`.
+
+If the bridge has been switched off while chat accounts exist, those
+accounts cannot be closed and their owners' deletions wait the same way
+(`chat_identity_unconfigured`). Switch the bridge back on, or close each
+account on the homeserver by hand and mark its row `deactivated`. With the
+bridge off and no chat account, deletion behaves as it did before.
+
+A row in `conflict` (an account at its localpart that the bridge did not
+create, never used by the person) is closed **without** touching the
+homeserver: erasing it would destroy what the operator needs to investigate.
+The backend logs `ALERT closed a conflict row without touching the homeserver
+account at its localpart`; the operator still resolves it as described above.
+
+**What stays, the tombstone.** After the auth user is gone, the row stays with
+no owner and no secret: only the random localpart, the server name, the state
+and the timestamps. Nothing links it to the person any more. It keeps the
+localpart reserved, so no later row can be given the erased account's
+localpart and be minted tokens for it.
+
+**What deactivation with erase does on this install's homeserver** (Synapse
+1.167): it ends every session (puppet tokens included) and deletes every
+device and its keys; clears the password; erases the display name and avatar;
+rejects pending invites and leaves every room; purges account data; and
+marks the account erased. Token login for it is refused, and its localpart
+can never be registered again.
+
+**What it does not do:**
+
+- Messages already delivered stay readable on the recipients' devices, which
+  hold the keys.
+- Other homes keep their copies of the encrypted events and of the room
+  state, including old membership events with the display name.
+- This home keeps the encrypted event rows. Attachments the person uploaded
+  (encrypted) stay in its media store: the deletion does not purge media.
+- **It is not final against the operator.** Anyone with the homeserver's
+  admin access can reactivate an erased account, after which token login works
+  for it again. Its old cross-signing identity is still published, and with
+  its password cleared nothing can replace it. The bridge never mints a token
+  for a closed row, and never creates the admin "log in as user" token that
+  would survive an erase.
+
+The plain sentence for the person: "Your chat account is closed and your name
+is removed. Messages you already sent stay with the people who received them,
+and other servers keep their encrypted copies."
+
+Organisation offboarding (S9) does not close a person's chat account; their
+account and direct messages are theirs. `closeMatrixAccountsForUser` in the
+module's facade is the step any later caller would use.
+
+## Finding colleagues
+
+There is no public directory (decision `D-ORG-POLICY`).
+`POST /matrix/contacts/resolve` names **one** organisation the caller belongs
+to and answers with the display name and chat id of each member who already
+has an active chat account on this install.
+
+- It is authorised exactly as the member roster is (`GET
+  /orgs/:orgId/members`, `getOrgRole`): a caller outside the organisation gets
+  the roster's `404 Organization not found`, whether it exists or not.
+- Its answer is a subset of what that roster already shows the caller. The
+  one new fact is whether a colleague has opened chat. A member without a
+  chat account is simply absent.
+- It never creates an account for anyone, the caller included.
+- `member_user_id` narrows it to one member; `query` matches the start of a
+  member's display name, of a word in it, or of their email address, only
+  within the roster, so it answers nothing about an arbitrary address.
+- Pages hold up to `limit` (default 50, at most 100), in a stable order;
+  `next_cursor` continues.
+- People on other homes are found by entering their exact chat id in the
+  client. There is no lookup for them here.
+
 ## Tests
 
 | Command | What it covers |
 |---|---|
-| `npm test --prefix backend -- src/modules/matrix-identity src/lib/__tests__/matrixIdentityConfig.test.ts src/__tests__/integration/matrixIdentity.routes.test.ts` | Localparts, tokens, secrets, the homeserver client against a stub server, the state machine (races, crash recovery, collisions), configuration, and the routes. These run in the default suite. |
-| `npm run test:stack --prefix backend` | `matrixIdentity.stack.test.ts`: the unique keys, the compare-and-set lease, the immutability trigger, the format check, the deny-all grants and the cascade, on real Postgres. Use `STACK_TEST_FRESH=1` after a schema change. |
-| `npm run test:matrix --prefix backend` | Opt-in. It brings up `infra/matrix-local` with its own scripts and runs `matrixIdentity.harness.test.ts` against real Synapse, then always takes the harness down. The tests check that: <ul><li>a session's token signs in as a device that uploads keys;</li><li>a second session reuses the account;</li><li>home B refuses home A's token;</li><li>the stored password authorises an identity replacement;</li><li>a crash is recovered, and the stored password is dropped;</li><li>a token-login account created <em>before</em> the row, and an admin account, are refused;</li><li>a token-login account created <em>after</em> the row is refused when it has uploaded device keys or a cross-signing identity;</li><li>such an account with no keys <em>is</em> adopted (the residual risk above): the intruder's device and token are revoked and no password is kept.</li></ul> |
+| `npm test --prefix backend -- src/modules/matrix-identity src/lib/__tests__/matrixIdentityConfig.test.ts src/middleware/recentSignIn.test.ts src/__tests__/integration/matrixIdentity.routes.test.ts src/__tests__/integration/matrixIdentity.lifecycle.routes.test.ts src/lib/dbq/__tests__/handlers.test.ts` | Localparts, tokens, secrets, the homeserver client against a stub server, the state machine (races, crash recovery, collisions), devices, identity reset (session checks, order of audit, notice and release, the durable limit), closing an account (every step failing and resuming), colleague lookup scope, the recent-sign-in check, configuration, the routes, and the place of the chat step in the account-deletion job. These run in the default suite. |
+| `npm run test:stack --prefix backend` | `matrixIdentity.stack.test.ts`: the unique keys, the compare-and-set lease, the immutability trigger, the format check, the deny-all grants; that an auth user cannot be deleted while their chat account is open, the tombstone afterwards, the delete and reopen guards, the deactivation and reset-slot compare-and-sets; and the `amr` claim a real GoTrue sign-in carries. Use `STACK_TEST_FRESH=1` after a schema change. |
+| `npm run test:matrix --prefix backend` | Opt-in. It brings up `infra/matrix-local` with its own scripts and runs `matrixIdentity.harness.test.ts` against real Synapse, then always takes the harness down. The tests check that: <ul><li>a session's token signs in as a device that uploads keys;</li><li>a second session reuses the account;</li><li>home B refuses home A's token;</li><li>the stored password authorises an identity replacement;</li><li>a crash is recovered, and the stored password is dropped;</li><li>a token-login account created <em>before</em> the row, and an admin account, are refused;</li><li>a token-login account created <em>after</em> the row is refused when it has uploaded device keys or a cross-signing identity;</li><li>such an account with no keys <em>is</em> adopted (the residual risk above): the intruder's device and token are revoked and no password is kept;</li><li>the device list matches the homeserver's; removing one device, or all, revokes their access and refresh tokens;</li><li>a client replaces its master key only after the bridge completes its session's password stage, a session on another route is never completed, and an account without a stored password gets the typed refusal;</li><li>closing an account erases it: its tokens die, token login is refused (`M_USER_DEACTIVATED`), the bridge mints nothing more, and the localpart cannot be registered again.</li></ul> |

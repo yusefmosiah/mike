@@ -36,6 +36,13 @@ Several copies remain.
 | Exports and job records | Short-lived copies | Expire on their own (24 hours to 30 days) |
 | Backups | Database copies | **No.** Kept until the backup is pruned. |
 | Model providers | Prompts sent to them | Governed by each provider's own policy |
+| Person-to-person chat account on this install's homeserver (only when the chat bridge is on) | The person's devices and their keys, display name, avatar, room memberships, account data, sessions | **Yes, on account deletion**, before anything else is deleted: every device is removed and the account is deactivated with erase. If that fails, the account deletion waits and retries; it never goes ahead with the chat account open. A row with no owner and no secret stays, to keep the erased account's random id from being reused. |
+| Person-to-person messages and attachments | End-to-end encrypted events and files | **No.** Recipients' devices keep what they received and can read it. Other homes keep their encrypted copies and old room state. This home keeps the encrypted event rows and uploaded files. |
+
+Erasing a chat account on the homeserver is not final against its operator:
+anyone with the homeserver's admin access can reactivate it, after which a
+sign-in to it works again (it cannot replace the account's published
+identity). See `docs/matrix-identity.md` ("Account deletion").
 
 The privacy settings page and the account deletion dialog say "permanently
 delete". **For the model's conversation store, that is not true today.** We
@@ -198,6 +205,11 @@ a record of what happened that holds no content.
    chat, be retained and erased?
 10. What should clients be told, under ABA Opinion 512, about what Mike
     keeps, for how long, and who can see it?
+11. Person-to-person chat is end-to-end encrypted, so the operator holds only
+    ciphertext, and account deletion erases the chat account at once. Does a
+    hold need the chat account kept open (deletion refused while held), and is
+    keeping the encrypted rows and media on the homeserver acceptable when the
+    account is deleted without a hold?
 
 ## Plan once decided
 
