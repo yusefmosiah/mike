@@ -7,6 +7,7 @@ import { NonRetryableJobError } from "../../lib/dbq/runner";
 import { deleteFile } from "../../lib/storage";
 import { type Db, type DbJob } from "../../lib/dbq/types";
 import { authAdmin } from "../../lib/gotrue";
+import { closeMatrixAccountsForUser, describeCloseFailure } from "../matrix-identity/matrixIdentity.service";
 
 export async function handleAccountDelete(db: Db, job: DbJob): Promise<void> {
     const userId = job.payload.userId as string | undefined;
@@ -30,6 +31,19 @@ export async function handleAccountDelete(db: Db, job: DbJob): Promise<void> {
                 .join(", ")}`,
         );
     }
+
+    // CHAT ACCOUNT FIRST. The person's Matrix account on this install's
+    // homeserver is closed before anything else is destroyed: every device
+    // deleted, the account deactivated with erase, the row recorded as
+    // closed. The database will not delete the auth user while the row is
+    // anything else (20261211_02_matrix_account_lifecycle.sql), so this step
+    // cannot be skipped, only delayed: a homeserver that is down fails the
+    // job, which retries on the queue's backoff (maxAttempts 20, about eight
+    // hours) and then lands in `failed`, reported as an error, for an
+    // operator. Nothing below has run by then. With the bridge off and no
+    // chat account this does nothing.
+    const chat = await closeMatrixAccountsForUser(db, userId);
+    if (!chat.ok) throw new Error(describeCloseFailure(chat));
 
     // The whole cascade is deletes — idempotent by nature, so a crash midway
     // simply re-runs. The user's sessions were revoked by the route, so no new

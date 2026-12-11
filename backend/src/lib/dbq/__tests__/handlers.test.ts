@@ -40,6 +40,18 @@ vi.mock("../../../modules/user/user.dataCleanup", () => ({
     listOrgsBlockingAccountDeletion: () => listOrgsBlockingAccountDeletion(),
 }));
 
+// The chat account step of account deletion (modules/matrix-identity). Its
+// own behaviour is tested in that module; here only its place in the order.
+type CloseResult = { ok: true; data: { closed: number; alreadyClosed: number } } | { ok: false; kind: "error"; error: unknown };
+const closeMatrixAccountsForUser = vi.fn<(db: Db, userId: string) => Promise<CloseResult>>(async () => ({
+    ok: true,
+    data: { closed: 0, alreadyClosed: 0 },
+}));
+vi.mock("../../../modules/matrix-identity/matrixIdentity.service", async (importOriginal) => ({
+    ...(await importOriginal<typeof import("../../../modules/matrix-identity/matrixIdentity.service")>()),
+    closeMatrixAccountsForUser: (db: Db, userId: string) => closeMatrixAccountsForUser(db, userId),
+}));
+
 const buildUserAccountExport =
     vi.fn<
         (
@@ -229,6 +241,7 @@ beforeEach(() => {
     insertAuditEvent.mockReset().mockResolvedValue(undefined);
     recordAudit.mockReset().mockResolvedValue(undefined);
     deleteUserAccountData.mockReset().mockResolvedValue(undefined);
+    closeMatrixAccountsForUser.mockReset().mockResolvedValue({ ok: true, data: { closed: 0, alreadyClosed: 0 } });
     buildUserAccountExport.mockReset().mockResolvedValue({ hello: "world" });
     uploadFile.mockReset().mockResolvedValue(undefined);
     deleteFile.mockReset().mockResolvedValue(undefined);
@@ -304,6 +317,53 @@ describe("handleAccountDelete", () => {
         expect(deleteUserAccountData).not.toHaveBeenCalled();
         expect(db.auth.admin.deleteUser).not.toHaveBeenCalled();
         expect(db.deletes).toHaveLength(0);
+    });
+
+    it("closes the chat account FIRST, before the data cascade and the auth user", async () => {
+        const db = makeDb([]);
+        closeMatrixAccountsForUser.mockImplementationOnce(async (_db, userId) => {
+            db.trace.push(`chat:${userId}`);
+            return { ok: true, data: { closed: 1, alreadyClosed: 0 } };
+        });
+        deleteUserAccountData.mockImplementationOnce(async () => {
+            db.trace.push("cascade");
+        });
+        await handleAccountDelete(
+            db as never,
+            JOB("account.delete", { userId: "u1", userEmail: "u@x.test" }),
+        );
+        expect(db.trace[0]).toBe("chat:u1");
+        expect(db.trace[1]).toBe("cascade");
+        expect(db.trace.at(-1)).toBe("auth.deleteUser");
+    });
+
+    it("destroys nothing and throws (so the job retries) when the chat account cannot be closed", async () => {
+        const db = makeDb([]);
+        closeMatrixAccountsForUser.mockResolvedValueOnce({
+            ok: false,
+            kind: "error",
+            error: new Error("chat account not closed: step=deactivate kind=unreachable reason=timeout"),
+        });
+        await expect(
+            handleAccountDelete(
+                db as never,
+                JOB("account.delete", { userId: "u1", userEmail: "u@x.test" }),
+            ),
+        ).rejects.toThrow("chat account not closed: step=deactivate kind=unreachable reason=timeout");
+        expect(deleteUserAccountData).not.toHaveBeenCalled();
+        expect(db.deletes).toHaveLength(0);
+        expect(db.auth.admin.deleteUser).not.toHaveBeenCalled();
+    });
+
+    it("does not reach the chat step for an account an organization still blocks", async () => {
+        const db = makeDb([]);
+        listOrgsBlockingAccountDeletion.mockResolvedValueOnce([
+            { org_id: "o1", name: "Org A", reason: "members" },
+        ]);
+        await expect(
+            handleAccountDelete(db as never, JOB("account.delete", { userId: "u1" })),
+        ).rejects.toThrow(NonRetryableJobError);
+        expect(closeMatrixAccountsForUser).not.toHaveBeenCalled();
     });
 
     it("runs the cascade and purges the user's other queue rows (not itself)", async () => {

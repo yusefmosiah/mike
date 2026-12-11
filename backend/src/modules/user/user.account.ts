@@ -17,6 +17,7 @@ import {
 } from "./user.dataCleanup";
 import { type Db, errorMessage } from "./user.shared";
 import { authAdmin } from "../../lib/gotrue";
+import { closeMatrixAccountsForUser, describeCloseFailure } from "../matrix-identity/matrixIdentity.service";
 
 /**
  * Turn the sole-admin blockers into instructions the user can actually act
@@ -103,6 +104,9 @@ export async function deleteUserAccount(
                 "[user/account] DB job runner disabled; deleting inline",
                 { userId },
             );
+            // The chat account is closed first here too (see the job).
+            const chat = await closeMatrixAccountsForUser(db, userId);
+            if (!chat.ok) return { ok: false, error: new Error(describeCloseFailure(chat)) };
             await deleteUserAccountData(db, userId, userEmail);
             const { error } = await authAdmin().admin.deleteUser(userId);
             if (error) return { ok: false, error };

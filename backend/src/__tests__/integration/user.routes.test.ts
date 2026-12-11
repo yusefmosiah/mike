@@ -1308,6 +1308,26 @@ describe("user.routes", () => {
             expect(dbState.inserts.db_jobs ?? []).toHaveLength(0);
         });
 
+        it("DELETE /user/account inline closes the chat account first, and stops before any data when it cannot", async () => {
+            // A chat account left from when the bridge was on, with the
+            // bridge now off: it cannot be closed, so nothing is deleted and
+            // the auth user stays (the database would refuse it anyway).
+            dbJobsEnabled.mockReturnValue(false);
+            dbState.tables.matrix_accounts = {
+                data: [{ id: "m1", kind: "person", owner_user_id: "u1", server_name: "home-a.test", localpart: "pabcdefghijklmnopqrst", state: "active" }],
+                error: null,
+            };
+
+            const res = await request(app)
+                .delete("/user/account")
+                .set(...AUTH);
+
+            expect(res.status).toBe(500);
+            expect(res.body.detail).toBe("Something went wrong. Please try again.");
+            expect(deleteUserAccountData).not.toHaveBeenCalled();
+            expect(adminDeleteUser).not.toHaveBeenCalled();
+        });
+
         it("DELETE /user/account returns 500 when the inline auth-user delete errors", async () => {
             dbJobsEnabled.mockReturnValue(false);
             dbState.adminDeleteUser = { error: { message: "auth boom" } };
