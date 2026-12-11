@@ -19,7 +19,8 @@ session:
   shared" notices; a received bundle is not imported;
 - forwarded room keys are refused: a forwarded key cannot show that its
   key travelled only on hybrid Olm sessions; so are key requests, both
-  ways: none is sent for any room event, and none is answered;
+  ways: none is sent for any room event (nor one an older build stored
+  unsent), and none is answered;
 - secrets bundles (`export_secrets_bundle`, `import_secrets_bundle`) are
   refused with a store error.
 
@@ -28,10 +29,10 @@ to work with, or a typed error.
 ---
  bindings/matrix-sdk-crypto-ffi/src/lib.rs     |  4 ++-
  crates/matrix-sdk-crypto/src/backups/mod.rs   |  8 ++++-
- .../src/gossiping/machine.rs                  | 20 ++++++++++++
+ .../src/gossiping/machine.rs                  | 22 +++++++++++++
  crates/matrix-sdk-crypto/src/machine/mod.rs   |  5 ++-
  crates/matrix-sdk-crypto/src/store/mod.rs     | 31 ++++++++++++++++++-
- 5 files changed, 64 insertions(+), 4 deletions(-)
+ 5 files changed, 66 insertions(+), 4 deletions(-)
 
 diff --git a/bindings/matrix-sdk-crypto-ffi/src/lib.rs b/bindings/matrix-sdk-crypto-ffi/src/lib.rs
 index 85f2e62..023ae0c 100644
@@ -75,10 +76,19 @@ index d3b602e..9232fc0 100644
              Changes { backup_decryption_key, backup_version: version, ..Default::default() };
          self.store.save_changes(changes).await
 diff --git a/crates/matrix-sdk-crypto/src/gossiping/machine.rs b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
-index 940e0da..60cb390 100644
+index 940e0da..b9a65b9 100644
 --- a/crates/matrix-sdk-crypto/src/gossiping/machine.rs
 +++ b/crates/matrix-sdk-crypto/src/gossiping/machine.rs
-@@ -387,6 +387,10 @@ impl GossipMachine {
+@@ -157,6 +157,8 @@ impl GossipMachine {
+             .await?
+             .into_iter()
+             .filter(|i| !i.sent_out)
++            // Never sent with the hybrid set-up, though left by an older build.
++            .filter(|i| !cfg!(feature = "x-hybrid-olm") || i.request_type() != "m.room_key_request")
+             .map(|info| info.to_request(self.device_id()))
+             .collect())
+     }
+@@ -387,6 +389,10 @@ impl GossipMachine {
              warn!(?sender, device_id = ?device.device_id(), "Received secret push from unverified device");
              return Ok(());
          }
@@ -89,7 +99,7 @@ index 940e0da..60cb390 100644
          changes.secrets.push(event.content.clone().into());
          Ok(())
      }
-@@ -604,6 +608,10 @@ impl GossipMachine {
+@@ -604,6 +610,10 @@ impl GossipMachine {
      ) -> OlmResult<Option<Session>> {
          use crate::types::events::room_key_request::{Action, RequestedKeyInfo};
  
@@ -100,7 +110,7 @@ index 940e0da..60cb390 100644
          if self.inner.room_key_forwarding_enabled.load(Ordering::SeqCst) {
              match &event.content.action {
                  Action::Request(info) => match info {
-@@ -840,6 +848,10 @@ impl GossipMachine {
+@@ -840,6 +850,10 @@ impl GossipMachine {
          room_id: &RoomId,
          event: &EncryptedEvent,
      ) -> Result<(Option<OutgoingRequest>, OutgoingRequest), MegolmError> {
@@ -111,7 +121,7 @@ index 940e0da..60cb390 100644
          let secret_info =
              event.room_key_info(room_id).ok_or(EventError::UnsupportedAlgorithm)?.into();
  
-@@ -1010,6 +1022,8 @@ impl GossipMachine {
+@@ -1010,6 +1024,8 @@ impl GossipMachine {
                      );
                  }
              }
@@ -120,7 +130,7 @@ index 940e0da..60cb390 100644
          } else {
              // We would need to fire out a request to figure out if this backup
              // decryption key is the one that is used for the current backup and
-@@ -1190,6 +1204,12 @@ impl GossipMachine {
+@@ -1190,6 +1206,12 @@ impl GossipMachine {
          sender_key: Curve25519PublicKey,
          event: &DecryptedForwardedRoomKeyEvent,
      ) -> Result<Option<InboundGroupSession>, CryptoStoreError> {

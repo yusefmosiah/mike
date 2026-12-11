@@ -29,10 +29,10 @@ With x-hybrid-olm, the hybrid room algorithm is the only room algorithm:
 ---
  crates/matrix-sdk-crypto/src/machine/mod.rs   | 47 +++++++++++++++----
  .../src/machine/tests/mod.rs                  | 24 ++++++++++
- .../src/olm/group_sessions/inbound.rs         | 18 +++++--
+ .../src/olm/group_sessions/inbound.rs         | 22 +++++++--
  .../src/olm/group_sessions/outbound.rs        | 22 +++++++++
  .../src/types/events/room_key_withheld.rs     |  9 ++--
- 5 files changed, 105 insertions(+), 15 deletions(-)
+ 5 files changed, 108 insertions(+), 16 deletions(-)
 
 diff --git a/crates/matrix-sdk-crypto/src/machine/mod.rs b/crates/matrix-sdk-crypto/src/machine/mod.rs
 index 0b69a17..7900d2d 100644
@@ -198,10 +198,21 @@ index fd1b8a8..cf4494f 100644
  async fn test_megolm_encryption() {
      let (alice, bob) =
 diff --git a/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs b/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs
-index 6cc5381..ce0efd2 100644
+index 6cc5381..faacb53 100644
 --- a/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs
 +++ b/crates/matrix-sdk-crypto/src/olm/group_sessions/inbound.rs
-@@ -332,6 +332,11 @@ impl InboundGroupSession {
+@@ -313,7 +313,9 @@ impl InboundGroupSession {
+     /// The `m.room_key` event **must** have been encrypted using the
+     /// `m.olm.v1.curve25519-aes-sha2` algorithm and the `sender_key` **must**
+     /// be the long-term [`Curve25519PublicKey`] that was used to establish the
+-    /// 1-to-1 Olm session.
++    /// 1-to-1 Olm session. With `x-hybrid-olm` it must be the hybrid Olm
++    /// session algorithm instead: the session is labelled with the hybrid room
++    /// algorithm on the caller's word.
+     ///
+     /// The `signing_key` **must** be the [`Ed25519PublicKey`] contained in the
+     /// `keys` field of the [decrypted payload].
+@@ -332,6 +334,11 @@ impl InboundGroupSession {
              ..
          } = content;
  
@@ -213,7 +224,7 @@ index 6cc5381..ce0efd2 100644
          Self::new(
              sender_key,
              signing_key,
-@@ -339,7 +344,7 @@ impl InboundGroupSession {
+@@ -339,7 +346,7 @@ impl InboundGroupSession {
              session_key,
              SenderData::unknown(),
              None,
@@ -222,7 +233,7 @@ index 6cc5381..ce0efd2 100644
              None,
              *shared_history,
          )
-@@ -606,6 +611,13 @@ impl InboundGroupSession {
+@@ -606,6 +613,13 @@ impl InboundGroupSession {
      ///
      /// * `event` - The event that should be decrypted.
      pub async fn decrypt(&self, event: &EncryptedEvent) -> MegolmResult<(JsonObject, u32)> {
@@ -236,7 +247,7 @@ index 6cc5381..ce0efd2 100644
          let decrypted = match &event.content.scheme {
              RoomEventEncryptionScheme::MegolmV1AesSha2(c) => {
                  self.decrypt_helper(&c.ciphertext).await?
-@@ -615,8 +627,8 @@ impl InboundGroupSession {
+@@ -615,8 +629,8 @@ impl InboundGroupSession {
                  self.decrypt_helper(&c.ciphertext).await?
              }
              #[cfg(feature = "x-hybrid-olm")]

@@ -231,7 +231,8 @@ failing_with_feature=(
 	'session_manager::group_sessions::tests::test_sharing | called `Option::unwrap()` on a `None` value'
 	'session_manager::group_sessions::tests::test_sharing_withheld_only_trusted | called `Option::unwrap()` on a `None` value'
 	'store::crypto_store_wrapper::test::test_cache_cleared_after_device_update | called `Result::unwrap()` on an `Err` value: MissingSession'
-	# strategy (11): SPEC 1: identity-based sharing is forced whatever strategy the test asks for, and a pin violation stops the share (VerifiedUserChangedIdentity) until acknowledged. Series tests trust::*.
+	# strategy (12): SPEC 1: identity-based sharing is forced whatever strategy the test asks for (so a device the test expects withheld from, cross-signed by the shared helper, gets the room key), and a pin violation stops the share (VerifiedUserChangedIdentity) until acknowledged. Series tests trust::*.
+	'machine::tests::test_withheld_unverified | Deserialize should work: Error("missing field `code`", line: 1, column: 3507)'
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_all_devices_strategy_should_not_share_with_dehydrated_device_of_verification_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_all_devices_strategy_should_share_with_verified_device_of_pin_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
 	'session_manager::group_sessions::share_strategy::tests::dehydrated_device::test_error_on_verification_problem_strategy_should_share_with_verified_device_of_pin_violation_user | called `Result::unwrap()` on an `Err` value: SessionRecipientCollectionError(VerifiedUserChangedIdentity(["@bo'
@@ -262,7 +263,7 @@ failing_with_feature=(
 	'store::tests::test_import_room_keys_notifies_stream | We should have received an update of room key infos'
 	# history (1): SPEC 12: no history bundles (MSC4268); every session is withheld as history not shared. Series tests refusals::*history*.
 	'store::tests::test_receive_room_key_bundle | assertion `left == right` failed left: 0 right: 1'
-	# requests (1): SPEC 12 (decision): no room key requests, sent or answered, and no forwarded room keys. Series test responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices.
+	# requests (1): SPEC 12 (decision): no room key requests, sent (even one stored unsent) or answered, and no forwarded room keys. Series tests responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices, responder::test_a_room_key_request_left_unsent_by_an_older_build_is_not_sent.
 	'gossiping::machine::tests::test_re_request_keys | called `Result::unwrap()` on an `Err` value: EventError(UnsupportedAlgorithm)'
 	# stock (1): SPEC 12: classical Olm sessions and stock Megolm rooms are refused. Series tests classical::*, room::*.
 	'olm::session::tests::test_encryption_and_decryption | called `Result::unwrap()` on an `Err` value: EventError(UnsupportedAlgorithm)'
@@ -274,11 +275,10 @@ failing_with_feature=(
 	'machine::tests::test_session_encryption_info_can_be_fetched | assertion `left == right` failed left: Unverified(UnverifiedIdentity) right: Unverified(UnsignedDevice)'
 	# write (1): SPEC 9.1: a hybrid first message's room key is saved in the write that accepts it, so a test that saves it again sees a second update. Series tests responder::*.
 	'machine::tests::test_megolm_encryption | Session stream unexpectedly returned update: Some(Ok([RoomKeyInfo { algorithm:'
-	# name (2): Ruma's own event types do not know the hybrid room algorithm's name, so a test that reads a room event or withheld notice as stock content fails.
+	# name (1): Ruma's own event types do not know the hybrid room algorithm's name, so a test that parses a hybrid room event with them fails (README open item on ruma's types).
 	'machine::tests::test_unsigned_decryption | assertion `left matches right` failed left: Err(Error("unknown variant `x.megolm.v1.aes-sha2.olm-mlkem768`,'
-	'machine::tests::test_withheld_unverified | Deserialize should work: Error("missing field `code`", line: 1, column: 3507)'
 	# snapshot (3): The hybrid room algorithm is the default and is recorded on inbound sessions, which changes these snapshots.
-	$'olm::group_sessions::inbound::tests::test_pickle_snapshot | snapshot assertion for \'InboundGroupSession__test_pickle_snapshot__regression\' failed in line 993'
+	$'olm::group_sessions::inbound::tests::test_pickle_snapshot | snapshot assertion for \'InboundGroupSession__test_pickle_snapshot__regression\' failed in line 995'
 	$'session_manager::group_sessions::share_strategy::tests::test_serialize_device_based_strategy | snapshot assertion for \'serialize_device_based_strategy\' failed in line 1291'
 	$'store::tests::test_build_room_key_bundle | snapshot assertion for \'build_room_key_bundle\' failed in line 2498'
 	# held (3): SPEC 9.1 and 1: a message from a device the store does not know, or does not trust, is held, not decrypted. Series tests responder::test_a_first_message_from_an_unknown_device_waits_for_its_keys, trust::tests::test_a_new_devices_room_key_waits_for_its_signature.
@@ -292,7 +292,7 @@ failing_with_feature_bindings=(
 	'gossiping::machine::tests::test_secret_push_receive | called `Result::unwrap()` on an `Err` value: MissingSession'
 	'gossiping::machine::tests::test_secret_push_receive_untrusted | called `Result::unwrap()` on an `Err` value: MissingSession'
 	'gossiping::machine::tests::test_secret_pushing | called `Result::unwrap()` on an `Err` value: MissingSession'
-	# requests (3): SPEC 12 (decision): no room key requests, sent or answered, and no forwarded room keys. Series test responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices.
+	# requests (3): SPEC 12 (decision): no room key requests, sent (even one stored unsent) or answered, and no forwarded room keys. Series tests responder::test_no_room_key_is_requested_or_accepted_forwarded_between_own_devices, responder::test_a_room_key_request_left_unsent_by_an_older_build_is_not_sent.
 	'gossiping::machine::tests::test_create_key_request | assertion failed: !machine.outgoing_to_device_requests().await.unwrap().is_empty()'
 	'gossiping::machine::tests::test_receive_forwarded_key | index out of bounds: the len is 0 but the index is 0'
 	'machine::tests::test_query_ratcheted_key | assertion `left == right` failed left: 1 right: 0'
@@ -396,6 +396,7 @@ series_tests_on=(
 	responder::test_a_kept_message_whose_save_always_fails_is_given_up_and_the_syncs_go_on
 	responder::test_a_new_session_is_not_in_the_cache_before_its_write_lands
 	responder::test_a_repeated_first_message_is_refused_later_after_a_restart_and_in_the_same_sync
+	responder::test_a_room_key_request_left_unsent_by_an_older_build_is_not_sent
 	responder::test_a_senders_events_come_out_in_the_order_they_arrived
 	responder::test_an_event_and_a_secret_in_first_messages_survive_every_crash_and_writer
 	responder::test_an_event_and_a_secret_in_first_messages_survive_every_crash_and_writer_on_sqlite

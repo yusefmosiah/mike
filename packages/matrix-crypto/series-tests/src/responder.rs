@@ -714,6 +714,30 @@ async fn test_a_first_message_from_an_unknown_device_waits_for_its_keys() {
 
 // ---- no room key requested or forwarded ----------------------------------------------
 
+/// A room key request an older build stored and never sent is not sent with
+/// the feature; a stored secret request still is.
+#[async_test]
+async fn test_a_room_key_request_left_unsent_by_an_older_build_is_not_sent() {
+    let bob = Dev::new(bob_ids()).await;
+    let stored = |id: &str, info: Value| {
+        let request = json!({"request_recipient": bob_ids().0, "request_id": id, "info": info, "sent_out": false});
+        serde_json::from_value(request).unwrap()
+    };
+    let key = json!({"KeyRequest": {"algorithm": "m.megolm.v1.aes-sha2", "room_id": room(),
+        "sender_key": bob.curve25519(), "session_id": "SESSIONID"}});
+    let secret = json!({"SecretRequest": "m.cross_signing.self_signing"});
+    let mut changes = Changes::default();
+    changes.key_requests = vec![stored("OLDKEY", key), stored("OLDSECRET", secret)];
+    bob.machine.store().save_changes(changes).await.unwrap();
+    let sent: Vec<_> = (bob.machine.outgoing_requests().await.unwrap().iter())
+        .filter_map(|r| match r.request() {
+            AnyOutgoingRequest::ToDeviceRequest(t) => Some(t.event_type.to_string()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(sent, ["m.secret.request"]);
+}
+
 /// SPEC 12 lets history reach a new device only from our own devices over
 /// hybrid sessions, and does not require it; a forwarded key carries no
 /// record of the session it came over, so none is accepted (README item
