@@ -20,6 +20,9 @@
 - [Unified activity log and observability (proposal)](reports/unified-observability-2026-10-25.md) —
   one event model for user activity, data sources, agent traces and model
   calls: a tamper-evident ledger plus operational telemetry
+- [Group chat between people: handoff](reports/group-chat-handoff-2026-12-10.md) —
+  the research and design for encrypted direct messages and group chat, the
+  owner's rulings, what was run, and where to start in this repository
 - [Troubleshooting](troubleshooting.md) — common local and production problems
 - [Safe local testing](safe-local-testing.md) — disposable resources, synthetic
   documents, and secret handling
