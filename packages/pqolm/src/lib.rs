@@ -33,10 +33,10 @@ use schedule::{schedule, Transcript};
 pub use schedule::Party;
 pub use store::{
     fallback_keys, is_fallback_key, supply_shortfall, unpickle_device, unpickle_device_with_replay,
-    DevicePickle, FallbackKeys, PrekeyStore, PrekeyStorePickle, ReplayEntry, ReusableKeys,
-    RotationReason, DEVICE_PICKLE_VERSION, MAX_COUNTER, MAX_ONE_TIME_PREKEYS, MAX_TIME,
-    PREKEY_STORE_PICKLE_VERSION, REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS, ROTATE_AFTER_USE_SECS,
-    SUPPLY_LOW_WATER, SUPPLY_TARGET, WRITE_HISTORY,
+    DevicePickle, FallbackKeys, PickleHead, PrekeyStore, PrekeyStorePickle, ReplayEntry,
+    ReusableKeys, RotationReason, DEVICE_PICKLE_VERSION, MAX_COUNTER, MAX_ONE_TIME_PREKEYS,
+    MAX_TIME, PREKEY_STORE_PICKLE_VERSION, REUSABLE_GRACE_SECS, REUSABLE_MAX_AGE_SECS,
+    ROTATE_AFTER_USE_SECS, SUPPLY_LOW_WATER, SUPPLY_TARGET, WRITE_HISTORY,
 };
 #[cfg(feature = "kat")]
 pub use store::{pickle_device, pickle_device_without_replay};

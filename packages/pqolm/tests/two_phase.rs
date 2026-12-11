@@ -1438,3 +1438,44 @@ fn a_copy_in_memory_keeps_the_generation_and_only_one_of_two_writes_lands() {
     assert_eq!(disk.write_batch(&from_one, &one), Err(GenerationMoved));
     assert_eq!(disk.room_keys, [a.text()]);
 }
+
+/// The stores' compare-and-swap follows the write ids, not the counter
+/// alone: a write follows only the stored state it was prepared from, and
+/// a state whose counter started again at the same generation (a build
+/// that dropped the store, a restore) is not that state.
+#[test]
+fn a_write_follows_only_the_stored_state_it_was_prepared_from() {
+    let bob = Dev::new("@b:y", "B");
+    let head = |p: &PrekeyStorePickle| -> PickleHead {
+        serde_json::from_str(&p.to_json().unwrap()).unwrap()
+    };
+    let write = |store: &PrekeyStore| {
+        PreparedBatch::new(&bob.acct, store)
+            .unwrap()
+            .prekey_store_pickle(store)
+            .unwrap()
+    };
+    let w1 = write(&bob.store);
+    assert!(w1.follows(None), "the first write, over no prekeys");
+    let loaded = PrekeyStorePickle::from_json(&w1.to_json().unwrap()).unwrap();
+    let s1 = PrekeyStore::from_pickle(loaded, &bob.acct).unwrap();
+    let w2 = write(&s1);
+    assert!(w2.follows(Some(&head(&w1))));
+    assert_eq!(head(&w2).generation(), 2);
+    assert!(!w2.follows(None) && !w1.follows(Some(&head(&w1))));
+    // Another state from nothing: the same generations, other write ids.
+    let o1 = write(&PrekeyStore::new(&bob.acct));
+    assert_eq!(o1.generation(), w1.generation());
+    assert!(
+        !w2.follows(Some(&head(&o1))),
+        "same generation, another state"
+    );
+}
+
+#[test]
+fn a_store_can_be_put_into_the_needs_retirement_state() {
+    let mut bob = Dev::new("@b:y", "B");
+    assert!(!bob.store.needs_retirement());
+    bob.store.require_retirement();
+    assert!(bob.store.needs_retirement() && bob.store.has_unwritten_changes());
+}

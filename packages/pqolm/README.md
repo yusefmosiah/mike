@@ -136,6 +136,7 @@ impl PrekeyStore<K> {
     fn copy_beside(&self, account: &Account) -> Result<Self, Error>  // a copy in memory: same generation, writes and unwritten changes; a new instance
     fn replay_rows_to_delete(&self) -> &[String]  // leftover rows found at load (see "Replay rows")
     fn needs_retirement(&self) -> bool          // fallback keys moved behind the store's back
+    fn require_retirement(&mut self)            // the caller knows the stored state went back: needs_retirement until retire_after_restore
     fn generate_one_time_prekey(&mut self, now: u64) -> Result<(String, Vec<u8>), Error>
     fn rotate_reusable_keys(&mut self, account: &mut Account, now: u64) -> Result<ReusableKeys, Error>
     fn erase_expired_reusable_keys(&mut self, account: &mut Account, now: u64) -> Result<Option<String>, Error>
@@ -163,6 +164,8 @@ fn unpickle_device<K: Kem>(pickle: DevicePickle) -> Result<(Account, PrekeyStore
 fn unpickle_device_with_replay<K: Kem>(pickle: DevicePickle, entries: impl IntoIterator<Item = ReplayEntry>) -> Result<(Account, PrekeyStore<K>), Error>
 // `kat` builds only (snapshots): fn pickle_device, fn pickle_device_without_replay
 PrekeyStorePickle::{to_json(&self) -> Result<Zeroizing<String>, Error>, from_json(&str) -> Result<Self, Error>, generation(&self) -> u64}
+PrekeyStorePickle::follows(&self, stored: Option<&PickleHead>) -> bool  // the next generation, prepared from the state whose last write `stored` names
+PickleHead::generation(&self) -> u64  // PickleHead: a stored pickle's generation and write ids, deserialized without the rest
 DevicePickle::{to_json, from_json, generation}  // the same
 fn fallback_keys(account: &Account) -> Result<FallbackKeys, Error>  // { current, previous }, read from the account
 fn is_fallback_key(account: &Account, key: &Curve25519PublicKey) -> Result<bool, Error>

@@ -594,6 +594,17 @@ impl<K: Kem> PrekeyStore<K> {
         self.needs_retirement
     }
 
+    /// Puts the store into the [`PrekeyStore::needs_retirement`] state, for
+    /// a caller that knows the stored state went back (a restore, or a build
+    /// without this store rewriting the account): nothing rotates until
+    /// [`PrekeyStore::retire_after_restore`].
+    pub fn require_retirement(&mut self) {
+        if !self.needs_retirement {
+            self.needs_retirement = true;
+            self.touch();
+        }
+    }
+
     fn check_identity(&self, account: &Account) -> Result<(), Error> {
         if account.curve25519_key() == self.identity {
             Ok(())
@@ -1554,6 +1565,41 @@ impl PrekeyStorePickle {
         self.generation
     }
 
+    /// Whether this pickle is the write that follows the stored state
+    /// `stored` (`None`: no prekeys stored, generation 0 and no writes): it
+    /// stores the next generation, and it was prepared from the state
+    /// whose last write `stored` names. A write prepared from another state
+    /// at the same generation (a copy whose counter started again, a
+    /// process that slept through other writes) does not follow it.
+    pub fn follows(&self, stored: Option<&PickleHead>) -> bool {
+        let (generation, last) = stored.map_or((0, None), |h| (h.generation, h.writes.last()));
+        let Some((_, before)) = self.writes.split_last() else {
+            return false;
+        };
+        generation.checked_add(1) == Some(self.generation) && before.last() == last
+    }
+}
+
+/// The head of a stored [`PrekeyStorePickle`]: its generation and the ids of
+/// its last writes, read from its JSON without the rest (other members are
+/// skipped, not checked), for a compare-and-swap inside a store
+/// transaction ([`PrekeyStorePickle::follows`]).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PickleHead {
+    #[serde(default)]
+    generation: u64,
+    #[serde(default, deserialize_with = "pickle::write_ids::deserialize")]
+    writes: Vec<[u8; 16]>,
+}
+
+impl PickleHead {
+    /// The stored generation.
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+}
+
+impl PrekeyStorePickle {
     /// The pickle as JSON, in a buffer that is erased on drop.
     pub fn to_json(&self) -> Result<zeroize::Zeroizing<String>, Error> {
         pickle::to_secret_json(self)
