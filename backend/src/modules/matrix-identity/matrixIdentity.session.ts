@@ -101,9 +101,15 @@ export async function createMatrixSession(
   }
 
   // The token names the localpart recorded for THIS caller's row, and
-  // nothing a request carried. The row's owner is re-checked here as well.
+  // nothing a request carried. The row's owner and kind are re-checked here
+  // as well: no login token is ever minted for the reset sink.
   const row = provisioned.data;
-  if (row.owner_user_id !== args.userId || row.server_name !== config.serverName || !isPersonLocalpart(row.localpart)) {
+  if (
+    row.kind !== "person" ||
+    row.owner_user_id !== args.userId ||
+    row.server_name !== config.serverName ||
+    !isPersonLocalpart(row.localpart)
+  ) {
     return internalFailure(new Error("matrix account row does not belong to the caller"));
   }
   const { token } = mintLoginToken({

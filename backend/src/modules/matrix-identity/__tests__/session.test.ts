@@ -112,6 +112,18 @@ describe("createMatrixSession", () => {
     expect(result).toMatchObject({ ok: false, kind: "error" });
   });
 
+  it("never mints for the reset sink, even if a lookup returned its row", async () => {
+    const store = memoryAccountStore([row({})]);
+    const original = store.store.findPerson;
+    store.store.findPerson = async (...args) => {
+      const found = await original(...args);
+      return found.ok && found.data ? { ok: true, data: { ...found.data, kind: "reset_sink" } } : found;
+    };
+    const result = await run(store);
+    expect(result).toMatchObject({ ok: false, kind: "error" });
+    expect(JSON.stringify(result)).not.toContain("login_token");
+  });
+
   it("refuses an unconfirmed email", async () => {
     const result = await run(memoryAccountStore(), undefined, false);
     expect(result).toMatchObject({ ok: false, kind: "forbidden", code: "email_unconfirmed" });

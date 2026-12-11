@@ -17,8 +17,12 @@
 // sealed as it keeps a person's, and no device (its registration device is
 // logged out at once). Its row has kind `reset_sink` and no owner; the
 // database keeps it to one per home, refuses it an owner, a reset history or
-// a reset session, and minting looks rows up by owner, so no token is ever
-// minted for it.
+// a reset session. The bridge never mints a login token for it (minting looks
+// rows up by owner and refuses any row that is not a person's). Whoever holds
+// the login signing key can mint one regardless and sign in as the sink;
+// that lets them upload the sink's own cross-signing keys, nobody else's,
+// and later resets still work (docs/matrix-identity.md, "Closing the
+// session").
 import { randomUUID } from "node:crypto";
 import { internalFailure, ok, type ServiceResult } from "../../lib/serviceResult";
 import { homeserverFailure, type Bridge } from "./matrixIdentity.context";

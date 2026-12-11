@@ -680,9 +680,18 @@ the **reset sink**: an ordinary non-admin account it registers on first use,
 with a random localpart of the same form as a person's, a password sealed
 like theirs, no device, and no owner. Its row has kind `reset_sink`; the
 database keeps it to one per home and refuses it an owner, a reset history or
-a reset session, and no token is ever minted for it (minting looks rows up by
-owner). To close a session, the backend completes its password stage once
-more, for the sink. From then on the stage belongs to the sink, and the
+a reset session. The bridge never mints a login token for it: minting looks
+rows up by owner and refuses any row that is not a person's. Whoever holds
+the login signing key could still mint one themselves, since the sink's
+localpart has the same form as a person's, and sign in as the sink. That
+gains little: the sink can upload its own cross-signing keys, with a closed
+session or without one, but not anyone else's, and later resets still work,
+because closing only needs the sink's password, which signing in does not
+change. The signing-key holder can do far more by signing in as a person
+(see "A compromised backend can reset anyone" below).
+
+To close a session, the backend completes its password stage once more, for
+the sink. From then on the stage belongs to the sink, and the
 person's own upload with the session is refused ("Invalid auth"), as is
 anyone else's. On the harness: after closing, the person's retry with other
 keys is refused from the device that started the reset and from another
