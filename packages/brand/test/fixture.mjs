@@ -7,7 +7,7 @@ import path from "node:path";
 export const BRAND = {
     name: "Acme",
     slug: "acme",
-    formerNames: ["Bolt"],
+    formerNames: ["Zed"],
     title: "a title",
     description: "A description.",
     website: "https://example.com",

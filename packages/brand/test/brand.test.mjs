@@ -4,9 +4,9 @@ import path from "node:path";
 import { after, test } from "node:test";
 
 import { brandProblems, BrandError, guardedNames, parseBrand } from "../brand.mjs";
-import { rewriteComments, rewriteMarkdown } from "../prose.mjs";
+import { commentRanges, rewriteComments, rewriteMarkdown } from "../prose.mjs";
 import { rename, RenameError, renamedBrand } from "../rename.mjs";
-import { syncSurfaces } from "../sync.mjs";
+import { syncBrand, syncSurfaces } from "../sync.mjs";
 import { BRAND, FILES, makeTree, snapshot } from "./fixture.mjs";
 
 const trees = [];
@@ -31,13 +31,14 @@ test("a valid brand has no problems; each invalid field is named", () => {
 });
 
 test("guarded names are the current and former names", () => {
-    assert.deepEqual(guardedNames(BRAND), ["Acme", "Bolt"]);
+    assert.deepEqual(guardedNames(BRAND), ["Acme", "Zed"]);
 });
 
 test("a rename records the old name and drops the new one from formerNames, sorted", () => {
     const next = renamedBrand(BRAND, { name: "Bolt", slug: "bolt" });
     assert.equal(next.name, "Bolt");
-    assert.deepEqual(next.formerNames, ["Acme"]);
+    assert.deepEqual(next.formerNames, ["Acme", "Zed"]);
+    assert.deepEqual(renamedBrand(next, { name: "Zed", slug: "zed" }).formerNames, ["Acme", "Bolt"], "renaming back to a former name takes it off the list");
     assert.equal(next.emailSenderName, "Bolt", "the sender follows the name when it was the name");
     assert.equal(next.urlScheme, "acme", "the scheme changes only when asked");
     const custom = renamedBrand({ ...BRAND, emailSenderName: "Acme Sign-in" }, { name: "Bolt", slug: "bolt" });
@@ -93,7 +94,7 @@ test("a rename updates the brand, the surfaces and class-C prose, and nothing el
     const brand = JSON.parse(read(root, "packages/brand/brand.json"));
     assert.equal(brand.name, "Bolt");
     assert.equal(brand.urlScheme, "bolt");
-    assert.deepEqual(brand.formerNames, ["Acme"]);
+    assert.deepEqual(brand.formerNames, ["Acme", "Zed"]);
     assert.equal(brand.mobile.appId, "com.example.app", "identifiers are never renamed");
     assert.equal(brand.desktop.dataDirName, "Acme", "the data folder keeps its name");
 
@@ -122,13 +123,40 @@ test("a rename updates the brand, the surfaces and class-C prose, and nothing el
     assert.deepEqual(JSON.parse(read(root, "desktop/src/brand.json")).name, "Bolt");
 });
 
-test("a rename there and back is byte-identical", () => {
+test("a rename there and back restores every file but keeps the trial name guarded", () => {
+    // Bolt is not a former name before the trial. Renaming back takes Acme off
+    // formerNames and leaves Bolt on it: a name that was in the tree stays
+    // guarded. A trial that never shipped is undone exactly with git instead.
     const root = tree();
     const before = snapshot(root);
     rename(root, { name: "Bolt", slug: "bolt", urlScheme: "bolt" });
     assert.notDeepEqual(snapshot(root), before);
     rename(root, { name: "Acme", slug: "acme", urlScheme: "acme" });
-    assert.deepEqual(snapshot(root), before);
+    const after = snapshot(root);
+    const changed = Object.keys(after).filter((rel) => after[rel] !== before[rel]);
+    assert.deepEqual(changed, ["packages/brand/brand.json"]);
+    assert.deepEqual(JSON.parse(after["packages/brand/brand.json"]), { ...BRAND, formerNames: ["Bolt", "Zed"] });
+});
+
+test("prose that arrives with a former name fails the check, and sync brings it up to date", () => {
+    const root = tree();
+    writeFileSync(path.join(root, "docs/merged.md"), "Zed and `Zed` again.\n");
+    writeFileSync(path.join(root, "frontend/src/merged.ts"), '// Zed did this.\nconst x = "Zed";\n');
+    const check = syncBrand(root, { check: true });
+    assert.deepEqual(check.changed, []);
+    assert.deepEqual(check.prose.map(({ rel }) => rel).sort(), ["docs/merged.md", "frontend/src/merged.ts"]);
+    assert.equal(read(root, "docs/merged.md"), "Zed and `Zed` again.\n", "check writes nothing");
+    syncBrand(root);
+    assert.equal(read(root, "docs/merged.md"), "Acme and `Zed` again.\n");
+    assert.equal(read(root, "frontend/src/merged.ts"), '// Acme did this.\nconst x = "Zed";\n');
+    assert.deepEqual(syncBrand(root, { check: true }).prose, []);
+});
+
+test("a rename also catches up prose that still carries an older former name", () => {
+    const root = tree();
+    writeFileSync(path.join(root, "docs/merged.md"), "Zed and Acme.\n");
+    rename(root, { name: "Bolt", slug: "bolt" });
+    assert.equal(read(root, "docs/merged.md"), "Bolt and Bolt.\n");
 });
 
 test("a rename run twice changes nothing the second time", () => {
@@ -161,6 +189,22 @@ test("an invalid slug, scheme or name is refused and nothing changes", () => {
     assert.deepEqual(snapshot(root), before);
 });
 
+test("a name the protocol code carries even inside a word is refused (the Rust guard's substring rule)", () => {
+    const root = tree();
+    const before = snapshot(root);
+    // The fixture's label is "x.olm-hybrid.v1": "olm" and "Hybrid" are inside it.
+    assert.throws(() => rename(root, { name: "Olm", slug: "olm" }), /contains "olm"/);
+    assert.throws(() => rename(root, { name: "Hybrid", slug: "hyb" }), /contains "hybrid"/);
+    assert.deepEqual(snapshot(root), before);
+});
+
+test("a missing protocol path is skipped, not an error", () => {
+    const root = tree();
+    rmSync(path.join(root, "packages/pqolm"), { recursive: true });
+    rename(root, { name: "Bolt", slug: "bolt" });
+    assert.equal(JSON.parse(read(root, "packages/brand/brand.json")).name, "Bolt");
+});
+
 test("a name the protocol code already carries is refused (class F)", () => {
     const root = makeTree({ ...FILES, "packages/pqolm/src/labels.rs": 'pub const LABEL: &str = "x.bolt-olm.v1";\n' });
     trees.push(root);
@@ -189,7 +233,33 @@ test("prose rewriting leaves identifiers, paths, code and quotes alone", () => {
         ["upstream's Acme stays", "upstream's Acme stays"],
         ['<img alt="Acme"> Acme', '<img alt="Acme"> Bolt'],
     ];
-    for (const [input, expected] of cases) assert.equal(rewriteMarkdown(input, "Acme", "Bolt"), expected, input);
-    assert.equal(rewriteMarkdown("~~~\nAcme\n~~~\nAcme", "Acme", "Bolt"), "~~~\nAcme\n~~~\nBolt");
-    assert.equal(rewriteComments('  // Acme\n  call("Acme");\n  * Acme\n', "Acme", "Bolt"), '  // Bolt\n  call("Acme");\n  * Bolt\n');
+    for (const [input, expected] of cases) assert.equal(rewriteMarkdown(input, ["Acme"], "Bolt"), expected, input);
+    assert.equal(rewriteMarkdown("~~~\nAcme\n~~~\nAcme", ["Acme"], "Bolt"), "~~~\nAcme\n~~~\nBolt");
+    // A code span that wraps across lines (quoted program output) stays whole.
+    assert.equal(rewriteMarkdown("The log says `[x] Acme\nproject` for Acme.", ["Acme"], "Bolt"), "The log says `[x] Acme\nproject` for Bolt.");
+    assert.equal(rewriteMarkdown("Zed and Acme", ["Acme", "Zed"], "Bolt"), "Bolt and Bolt");
+    assert.equal(rewriteComments('  // Acme\n  call("Acme");\n  /**\n   * Acme\n   */\n', ["Acme"], "Bolt"), '  // Bolt\n  call("Acme");\n  /**\n   * Bolt\n   */\n');
+});
+
+test("comment rewriting never touches a string, template literal or regular expression", () => {
+    const source = [
+        "const page = `",
+        "// Acme in a template",
+        " * Acme starred",
+        "${flag ? \"// Acme\" : `",
+        "// Acme nested`}",
+        "`;",
+        "const quote = /\"/; // Acme after code",
+        "const swift = \"\"\"",
+        "// Acme in a block string",
+        "\"\"\";",
+        "const s = '// Acme';",
+        "// Acme real",
+        "",
+    ].join("\n");
+    const out = rewriteComments(source, ["Acme"], "Bolt");
+    assert.equal(out, source.replace("// Acme real", "// Bolt real"));
+    // The tokenizer sees exactly the real comments.
+    const comments = commentRanges(source).map(([start, end]) => source.slice(start, end));
+    assert.deepEqual(comments, ["// Acme after code", "// Acme real"]);
 });

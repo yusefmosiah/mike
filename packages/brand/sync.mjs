@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
 import { loadBrand } from "./brand.mjs";
+import { planProse } from "./prose.mjs";
 import { SURFACES, SurfaceError } from "./surfaces.mjs";
 
 export const BRAND_PATH = "packages/brand/brand.json";
@@ -39,4 +40,17 @@ export function syncSurfaces(root, { check = false, brand = loadBrand(path.join(
         }
     }
     return { changed, errors };
+}
+
+/**
+ * The surfaces, and the allow-listed prose (prose.mjs): a former name in it
+ * becomes the current one. This is what keeps a rename from decaying as
+ * branches written before it land. Returns the surfaces as syncSurfaces
+ * does, plus the prose files changed (or that would change).
+ */
+export function syncBrand(root, { check = false, brand = loadBrand(path.join(root, BRAND_PATH)) } = {}) {
+    const surfaces = syncSurfaces(root, { check, brand });
+    const prose = planProse(root, brand.formerNames, brand.name);
+    if (!check) for (const { rel, after } of prose) writeFileSync(path.join(root, rel), after);
+    return { ...surfaces, prose: prose.map(({ rel, count }) => ({ rel, count })) };
 }

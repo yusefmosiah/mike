@@ -70,48 +70,200 @@ export const isExcluded = (rel) => PROSE_EXCLUDED.some((pattern) => pattern.test
 const escape = (text) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
 /**
- * The display name as a word: not part of an identifier or a path, and not
- * the upstream project this repository was forked from ("upstream Mike").
+ * The names as whole words: not part of an identifier or a path, and not the
+ * upstream project this repository was forked from ("upstream Mike").
+ * Longer names first, so one name that contains another wins.
  */
-function namePattern(name) {
-    return new RegExp(`(?<!upstream(?:'s)? )(?<![\\w@/.\\\\-])${escape(name)}(?![\\w])`, "g");
+export function namesPattern(names) {
+    const words = [...new Set(names)].sort((a, b) => b.length - a.length).map(escape);
+    if (!words.length) return null;
+    return new RegExp(`(?<!upstream(?:'s)? )(?<![\\w@/.\\\\-])(?:${words.join("|")})(?![\\w])`, "g");
 }
 
-/** Rewrites one line of prose, leaving code spans, URLs and link targets alone. */
-export function rewriteProseLine(line, from, to) {
-    const pattern = namePattern(from);
+/** Replaces the names in a stretch of prose, leaving URLs, link targets and HTML tags alone. */
+function replaceInProse(text, pattern, to) {
     // Split off the spans that must not change; odd indexes are protected.
-    const parts = line.split(/(`[^`]*`|\]\([^)]*\)|<[a-z][^>]*>|https?:\/\/\S+)/i);
+    const parts = text.split(/(\]\([^)]*\)|<[a-z][^>]*>|https?:\/\/[^\s`]+)/i);
     return parts.map((part, i) => (i % 2 ? part : part.replace(pattern, to))).join("");
 }
 
-/** Rewrites Markdown prose: not fenced code, not quoted lines (owners' words, citations). */
-export function rewriteMarkdown(source, from, to) {
-    let fence = null;
-    return source
-        .split("\n")
-        .map((line) => {
-            const opening = /^\s*(```+|~~~+)/.exec(line);
-            if (fence) {
-                if (opening && opening[1][0] === fence[0] && opening[1].length >= fence.length) fence = null;
-                return line;
-            }
-            if (opening) {
-                fence = opening[1];
-                return line;
-            }
-            if (/^\s*>/.test(line)) return line;
-            return rewriteProseLine(line, from, to);
-        })
-        .join("\n");
+/** Applies `replace` to the parts of `text` outside the given sorted, disjoint [start, end) ranges. */
+function outside(text, ranges, replace) {
+    let out = "";
+    let at = 0;
+    for (const [start, end] of ranges) {
+        out += replace(text.slice(at, start)) + text.slice(start, end);
+        at = end;
+    }
+    return out + replace(text.slice(at));
 }
 
-/** Rewrites whole-line comments (`//`, `/*`, ` *`) in a source file. */
-export function rewriteComments(source, from, to) {
-    return source
-        .split("\n")
-        .map((line) => (/^\s*(?:\/\/|\/\*|\*(?!\/)|\*$)/.test(line) ? rewriteProseLine(line, from, to) : line))
-        .join("\n");
+/** Inline code spans in a paragraph, even across lines (CommonMark: a backtick run closed by one as long). */
+function codeSpans(paragraph) {
+    const ranges = [];
+    const opener = /(?<!`)(`+)(?!`)/g;
+    let match;
+    while ((match = opener.exec(paragraph))) {
+        const closer = new RegExp(`(?<!\`)${match[1]}(?!\`)`, "g");
+        closer.lastIndex = opener.lastIndex;
+        const end = closer.exec(paragraph);
+        if (!end) continue; // an unmatched run is a literal backtick
+        ranges.push([match.index, closer.lastIndex]);
+        opener.lastIndex = closer.lastIndex;
+    }
+    return ranges;
+}
+
+/**
+ * Rewrites Markdown prose. Left alone: fenced code, quoted lines (owners'
+ * words, citations), inline code spans including those that wrap across
+ * lines (program output is quoted that way), URLs, link targets and tags.
+ */
+export function rewriteMarkdown(source, names, to) {
+    const pattern = namesPattern(names.filter((name) => name !== to));
+    if (!pattern) return source;
+    const lines = source.split("\n");
+    const out = [];
+    let fence = null;
+    let paragraph = [];
+    const flush = () => {
+        if (!paragraph.length) return;
+        const text = paragraph.join("\n");
+        out.push(outside(text, codeSpans(text), (part) => replaceInProse(part, pattern, to)));
+        paragraph = [];
+    };
+    for (const line of lines) {
+        const opening = /^\s*(```+|~~~+)/.exec(line);
+        if (fence) {
+            if (opening && opening[1][0] === fence[0] && opening[1].length >= fence.length) fence = null;
+            out.push(line);
+        } else if (opening) {
+            flush();
+            fence = opening[1];
+            out.push(line);
+        } else if (/^\s*>/.test(line) || line.trim() === "") {
+            flush();
+            out.push(line);
+        } else {
+            paragraph.push(line);
+        }
+    }
+    flush();
+    return out.join("\n");
+}
+
+const REGEX_BEFORE = /[(,=:[!&|?{};+\-*%<>~^]$|(?:^|[^\w$])(?:return|typeof|case|do|else|in|of|new|delete|void|throw|yield|await)$/;
+
+/**
+ * The comments in a JavaScript, TypeScript, Swift, Kotlin or Java source, as
+ * [start, end) ranges, from a conservative tokenizer: strings ('', "", """,
+ * template literals with ${} nesting) and regular-expression literals are
+ * skipped, so a line that looks like a comment inside one is not a comment.
+ */
+export function commentRanges(source) {
+    const ranges = [];
+    const templates = []; // brace depth at each open ${ in a template literal
+    let depth = 0;
+    let i = 0;
+    const n = source.length;
+    const skipString = (quote) => {
+        i += 1;
+        while (i < n && source[i] !== quote) {
+            if (source[i] === "\\") i += 1;
+            else if (source[i] === "\n") return; // unterminated: stop at the line's end
+            i += 1;
+        }
+        i += 1;
+    };
+    // Reads template text from i (just after ` or a closing }) to the closing ` or a ${.
+    const skipTemplate = () => {
+        while (i < n) {
+            if (source[i] === "\\") i += 2;
+            else if (source[i] === "`") {
+                i += 1;
+                return;
+            } else if (source[i] === "$" && source[i + 1] === "{") {
+                templates.push(depth);
+                depth += 1;
+                i += 2;
+                return;
+            } else i += 1;
+        }
+    };
+    while (i < n) {
+        const c = source[i];
+        const next = source[i + 1];
+        if (c === "/" && next === "/") {
+            const end = source.indexOf("\n", i);
+            ranges.push([i, end === -1 ? n : end]);
+            i = end === -1 ? n : end;
+            continue;
+        }
+        if (c === "/" && next === "*") {
+            const end = source.indexOf("*/", i + 2);
+            ranges.push([i, end === -1 ? n : end + 2]);
+            i = end === -1 ? n : end + 2;
+            continue;
+        }
+        if (c === '"' && next === '"' && source[i + 2] === '"') {
+            const end = source.indexOf('"""', i + 3);
+            i = end === -1 ? n : end + 3;
+            continue;
+        }
+        if (c === '"' || c === "'") {
+            skipString(c);
+            continue;
+        }
+        if (c === "`") {
+            i += 1;
+            skipTemplate();
+            continue;
+        }
+        if (c === "/" && REGEX_BEFORE.test(source.slice(Math.max(0, i - 12), i).trimEnd() || "(")) {
+            // A regular-expression literal: to the closing / outside a class.
+            let j = i + 1;
+            let inClass = false;
+            while (j < n && source[j] !== "\n") {
+                if (source[j] === "\\") j += 1;
+                else if (source[j] === "[") inClass = true;
+                else if (source[j] === "]") inClass = false;
+                else if (source[j] === "/" && !inClass) break;
+                j += 1;
+            }
+            i = j + 1;
+            continue;
+        }
+        if (c === "{") depth += 1;
+        if (c === "}") {
+            depth -= 1;
+            if (templates.length && templates[templates.length - 1] === depth) {
+                templates.pop();
+                i += 1;
+                skipTemplate();
+                continue;
+            }
+        }
+        i += 1;
+    }
+    return ranges;
+}
+
+/**
+ * Rewrites the names in comments that begin a line (after indentation), in
+ * a source file. Strings, template literals and regular expressions never
+ * change, nor do comments after code on the same line.
+ */
+export function rewriteComments(source, names, to) {
+    const pattern = namesPattern(names.filter((name) => name !== to));
+    if (!pattern) return source;
+    const ranges = commentRanges(source).filter(([start]) => /^[ \t]*$/.test(source.slice(source.lastIndexOf("\n", start - 1) + 1, start)));
+    let out = "";
+    let at = 0;
+    for (const [start, end] of ranges) {
+        out += source.slice(at, start) + outside(source.slice(start, end), codeSpans(source.slice(start, end)), (part) => replaceInProse(part, pattern, to));
+        at = end;
+    }
+    return out + source.slice(at);
 }
 
 function walk(root, rel, recursive, out) {
@@ -156,16 +308,20 @@ export function proseFiles(root) {
     return files.filter(({ rel }) => !isExcluded(rel) && (tracked === null || tracked.has(rel)));
 }
 
-/** The rewrites a rename from `from` to `to` makes: [{ rel, before, after, count }]. */
-export function planProse(root, from, to) {
-    if (from === to) return [];
+/**
+ * The rewrites that bring the allow-listed prose to `to`: every one of
+ * `names` (the former names, and the old name during a rename) becomes `to`.
+ * Returns [{ rel, before, after, count }].
+ */
+export function planProse(root, names, to) {
+    const pattern = namesPattern(names.filter((name) => name !== to));
+    if (!pattern) return [];
     const plan = [];
-    const pattern = namePattern(from);
     for (const { rel, rewrite } of proseFiles(root)) {
         const before = readFileSync(path.join(root, rel), "utf8");
-        if (!pattern.test(before)) continue;
         pattern.lastIndex = 0;
-        const after = rewrite(before, from, to);
+        if (!pattern.test(before)) continue;
+        const after = rewrite(before, names, to);
         if (after === before) continue;
         const count = (before.match(pattern) ?? []).length - (after.match(pattern) ?? []).length;
         plan.push({ rel, before, after, count });

@@ -19,8 +19,12 @@ export class RenameError extends Error {}
  */
 export const PROTOCOL_PATHS = [
     "packages/pqolm/src",
+    "packages/matrix-crypto/patches",
     "packages/matrix-crypto/glue",
     "packages/matrix-crypto/wasm-binding",
+    "packages/matrix-crypto/series-tests",
+    "packages/matrix-crypto/idb-tests",
+    "packages/chat-crypto", // not there yet; a missing path is skipped
     "backend/src/modules/matrix-identity",
 ];
 
@@ -35,15 +39,20 @@ function walk(dir, out = []) {
     return out;
 }
 
-const word = (value) => new RegExp(`(?<![a-z0-9])${value.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?![a-z0-9])`, "i");
-
-/** Protocol files that contain the name or slug as a word. */
+/**
+ * Protocol files that contain the name, slug or scheme anywhere, in any
+ * casing: the same substring rule as packages/pqolm/tests/labels.rs, so a
+ * short name such as "olm" is refused here rather than failing that guard
+ * after the rename. The npm scope of shared declarations (`@mike/contracts`)
+ * is a package name, not a label, and is skipped.
+ */
 export function protocolHits(root, values) {
     const hits = [];
+    const lowered = [...new Set(values.map((value) => value.toLowerCase()))];
     for (const dir of PROTOCOL_PATHS) {
         for (const file of walk(path.join(root, dir))) {
-            const source = readFileSync(file, "utf8");
-            for (const value of values) if (word(value).test(source)) hits.push(`${path.relative(root, file)} contains "${value}"`);
+            const source = readFileSync(file, "utf8").replace(/@[\w-]+\/[\w-]+/g, "").toLowerCase();
+            for (const value of lowered) if (source.includes(value)) hits.push(`${path.relative(root, file)} contains "${value}"`);
         }
     }
     return hits;
@@ -120,7 +129,9 @@ export function rename(root, options, { dryRun = false } = {}) {
     const hits = protocolHits(root, [...new Set([next.name, next.slug, next.urlScheme])]);
     if (hits.length) throw new RenameError(`refusing the rename: protocol code must never carry a product name (class F):\n  - ${hits.join("\n  - ")}`);
 
-    const prose = planProse(root, brand.name, next.name);
+    // Every former name (the old one included) becomes the new one in prose,
+    // so text that arrived with a name from before is caught up too.
+    const prose = planProse(root, next.formerNames, next.name);
     const brandChanged = formatBrand(next) !== readFileSync(brandFile, "utf8");
     let surfaces;
     if (dryRun) {
