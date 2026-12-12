@@ -259,8 +259,8 @@ stations:
     class: orange
     review: one seat
     depends_on: []
-    carrier: none yet
-    status: working
+    carrier: "main merge 75383412 (branch chore/repeatable-rename-scripta, rename commit ae2ecfef; one review seat, follow-up round closed its nine findings; npm run verify exit 0 on the merge, 12 checks)"
+    status: landed
   - id: S10
     name: independent crypto audit, rename cutover, and store submission gate
     scope: "Assemble external crypto audit dossier for packages/pqolm + matrix-sdk-crypto patch (user-facing 'post-quantum' wording remains forbidden until audit sign-off) and App Store / Google Play submission dossier (export compliance / BIS self-classification counsel inputs, privacy nutrition label, age rating, two org demo accounts). Execute permanent rename (bundle ID, Android applicationId, URL scheme, domains, APNs topic) and submit only after owner sets the final name and approves accounts/spend. The submission dossier follows docs/app-store-readiness.md (owner ruling 2026-12-11), including the positioning under App Store guidelines 3.1.3 and 4.8 for an organisation-hosted service, which the owner and counsel must confirm."
