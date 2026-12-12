@@ -63,7 +63,7 @@ export function googleWorkspaceEnv() {
   return googleDriveOAuthEnv();
 }
 /**
- * Mike asks for write access on every connect. Google lets the user untick
+ * Scripta asks for write access on every connect. Google lets the user untick
  * individual permissions and lets Workspace admins block them, so write access
  * is whatever Google actually granted — see `grantedWriteAccess`.
  */

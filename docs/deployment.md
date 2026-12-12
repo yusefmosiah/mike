@@ -1,15 +1,15 @@
 # Manual and production deployment
 
-Use this path when connecting Mike to your own Postgres, GoTrue auth server,
+Use this path when connecting Scripta to your own Postgres, GoTrue auth server,
 and S3-compatible storage instead of the infrastructure bundled with Docker
-Compose. Mike needs only those three: Postgres for its data, GoTrue (the auth
+Compose. Scripta needs only those three: Postgres for its data, GoTrue (the auth
 server) for accounts and sessions, and a bucket for files.
 
 ## Prerequisites
 
 - Node.js 22 or newer
 - npm and Git
-- A Postgres 17 database Mike can reach directly
+- A Postgres 17 database Scripta can reach directly
 - A GoTrue auth server (v2.189.0 is the pinned, tested version; as of
   2026-10-27, so re-read `docker-compose.yml` before relying on it) using the
   same database
@@ -25,14 +25,14 @@ server) for accounts and sessions, and a bucket for files.
 ## Database setup
 
 GoTrue creates its own `auth` schema, including `auth.users`, the first time it
-starts; Mike's schema references it. On a database of your own, first run
+starts; Scripta's schema references it. On a database of your own, first run
 `docker/db-init/roles.sql` as a superuser: it creates GoTrue's
 `gotrue` role and `auth` schema, plus the `anon`, `authenticated`
-and `service_role` roles that `schema.sql` grants to (Mike never uses them;
+and `service_role` roles that `schema.sql` grants to (Scripta never uses them;
 they exist so its grants and row-level security apply unchanged). Point GoTrue
 at the database as `gotrue` and start it once.
 
-Every Mike database records the migrations it has applied in
+Every Scripta database records the migrations it has applied in
 `public.schema_migrations`, one row per file in `backend/migrations/`.
 `backend/scripts/migrate.sh` reads that table and applies only the files it
 does not list, in filename order, adding a row after each one succeeds. The
@@ -207,9 +207,9 @@ Use:
   differs from `AUTH_URL` (OAuth sign-in sends the browser there);
 - a direct Postgres connection string for backend `DATABASE_URL` (see below);
   and
-- the internal Mike backend origin for frontend `API_BASE_URL`.
+- the internal Scripta backend origin for frontend `API_BASE_URL`.
 
-Mike queries Postgres over `DATABASE_URL` and nothing else; it does not use
+Scripta queries Postgres over `DATABASE_URL` and nothing else; it does not use
 PostgREST or any other data API. Chat runs on Pi Durable, which keeps every
 conversation's model transcript, and any turn in flight, in its own schema of the same database (`pi_durable`, or
 `PI_DURABLE_SCHEMA`). The backend creates the schema on first use. It needs a
@@ -335,7 +335,7 @@ list.
 
 ### Object-storage CORS for direct uploads
 
-Mike's upload-session API gives an authenticated browser a short-lived signed
+Scripta's upload-session API gives an authenticated browser a short-lived signed
 `PUT` URL for one specific staging object. The bucket must therefore allow
 browser `PUT` requests from each deployed frontend origin. Configure the
 equivalent of this CORS policy in Cloudflare R2, MinIO, RustFS, or the selected
@@ -407,7 +407,7 @@ key restores the global key as the fallback.
 
 ### Error tracking
 
-Error reports are sent to the Mike project's own Sentry by default, so the
+Error reports are sent to the Scripta project's own Sentry by default, so the
 maintainers can fix failures encountered by forks and self-hosted installs.
 Before network transmission, every runtime rebuilds reports from an explicit
 allowlist: code locations and line numbers, controlled operation labels,
@@ -432,7 +432,7 @@ what is scrubbed, and how to verify are in [observability.md](observability.md).
 ## Authentication email
 
 GoTrue sends signup, email-change, and password-recovery messages. Configure
-production SMTP through its `GOTRUE_SMTP_*` variables; Mike does not require a Resend API key for these
+production SMTP through its `GOTRUE_SMTP_*` variables; Scripta does not require a Resend API key for these
 messages.
 
 Set GoTrue's Site URL (`GOTRUE_SITE_URL`) to the deployed frontend origin and
@@ -449,7 +449,7 @@ addresses. Set the minimum password length to 10; this applies when passwords
 are created or changed and does not invalidate existing shorter passwords. The
 same callback handles signup confirmation, confirmed email
 changes, and password-recovery links before sending the user to the appropriate
-Mike page.
+Scripta page.
 
 Review GoTrue's email templates after changing the public Site URL, and
 test every link against the deployed frontend before inviting users. Existing
@@ -459,7 +459,7 @@ mirrored into `user_profiles`.
 ## Google authentication
 
 Create a **Web application** OAuth client in Google Auth Platform. Its
-authorized redirect URI is GoTrue's callback, not Mike's frontend callback:
+authorized redirect URI is GoTrue's callback, not Scripta's frontend callback:
 `AUTH_PUBLIC_URL` + `/callback`, for example
 
 ```text
@@ -467,7 +467,7 @@ https://auth.example.com/callback
 ```
 
 Enable Google in GoTrue (`GOTRUE_EXTERNAL_GOOGLE_*`) with the client ID and secret, and allow both
-deployed Mike clients as redirect targets:
+deployed Scripta clients as redirect targets:
 
 ```text
 https://your-mike.example/auth/callback
@@ -483,7 +483,7 @@ token or request Google Drive or Gmail access.
 
 ## Enterprise SSO (SAML)
 
-Self-hosted Mike can use SAML providers registered in GoTrue,
+Self-hosted Scripta can use SAML providers registered in GoTrue,
 including Okta, Microsoft Entra ID, and Google Workspace SAML. The login page
 offers an SSO entry point; the backend permits the flow only when SSO is
 enabled. The existing email/password and Google methods remain available; this
@@ -528,7 +528,7 @@ https://auth.example.com/sso/saml/metadata
 ```
 
 Use its entity ID/audience and assertion consumer service (ACS) URL in your
-IdP. The ACS is `https://auth.example.com/sso/saml/acs`, not Mike's
+IdP. The ACS is `https://auth.example.com/sso/saml/acs`, not Scripta's
 frontend callback. Configure the IdP to supply an email attribute and assign
 the intended users or groups to the application.
 
@@ -564,7 +564,7 @@ providers with `GET /admin/sso/providers`; use
 `PUT /admin/sso/providers/<provider-id>` to update an existing provider
 instead of repeating creation. Keep admin access restricted.
 
-### Enable Mike and verify sign-in
+### Enable Scripta and verify sign-in
 
 Set these in `backend/.env` (or the backend service environment), then restart
 the backend. No frontend rebuild is needed:
@@ -581,15 +581,15 @@ discovery. `SSO_ALLOWED_DOMAINS` is an optional comma-separated list of exact
 domains. Use DNS names, or punycode for international domains, without URLs or
 wildcards. Invalid domain settings fail closed. Omitting the allowlist permits
 any domain registered in GoTrue.
-The allowlist controls Mike's sign-in initiation, not account authorization or
+The allowlist controls Scripta's sign-in initiation, not account authorization or
 direct access to GoTrue; enforce membership and access policy at the IdP and
 Auth service.
 
-Mike calls GoTrue's `/sso` API using GoTrue's server-side client, which sends
+Scripta calls GoTrue's `/sso` API using GoTrue's server-side client, which sends
 `skip_http_redirect: true` and a PKCE challenge. After IdP authentication,
-GoTrue redirects to Mike's existing `/auth/callback`; the backend exchanges
+GoTrue redirects to Scripta's existing `/auth/callback`; the backend exchanges
 the code using its HttpOnly verifier cookie and establishes the normal session.
-Start sign-in from Mike in the same browser; IdP-initiated flows are outside
+Start sign-in from Scripta in the same browser; IdP-initiated flows are outside
 this integration. The Word add-in's existing authentication remains unchanged.
 
 Before inviting users, verify the metadata contains the public ACS URL, try
@@ -598,8 +598,8 @@ the app, and confirm logout and an unapproved domain behave as expected. SAML
 identities can be separate accounts from existing email/Google identities; do
 not assume matching emails link accounts or transfer project access.
 
-Cloudflare Access or IAP in front of Mike is complementary perimeter access
-control. It does not establish Mike's session and is not a substitute
+Cloudflare Access or IAP in front of Scripta is complementary perimeter access
+control. It does not establish Scripta's session and is not a substitute
 for this SAML integration. Ensure the IdP/browser can reach the required SAML
 endpoints through any perimeter controls.
 
@@ -685,7 +685,7 @@ serves `dist/` and streams `/api/*` to the backend while preserving cookies,
 
 ## Background jobs and Redis
 
-Mike runs durable background jobs (document conversion, tabular extraction,
+Scripta runs durable background jobs (document conversion, tabular extraction,
 audit recording, account deletion, storage cleanup, export builds) through one
 of two interchangeable transports:
 

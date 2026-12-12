@@ -220,7 +220,7 @@ pane does that only while no edit has reached the document; after one it
 stops and asks for the chat to be reopened, since a replay could apply the
 edit twice.
 
-Only turns whose transcript lives in Mike's database are durable: a
+Only turns whose transcript lives in Scripta's database are durable: a
 `storage: "local"` Word chat keeps nothing server-side, so its interrupted run
 is simply stopped. Review chats store the answer row at the end rather than
 reserving it, so an abandoned review-chat turn gets an error answer inserted

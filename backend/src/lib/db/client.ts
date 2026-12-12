@@ -1,4 +1,4 @@
-// Mike's database client: a chainable query builder (the API the backend's
+// Scripta's database client: a chainable query builder (the API the backend's
 // call sites were written against), executed directly on Postgres over `pg`.
 //
 // It replaces PostgREST without rewriting every call site: `db.from(table)`

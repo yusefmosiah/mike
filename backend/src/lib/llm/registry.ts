@@ -11,7 +11,7 @@ import { PHALA_GATEWAY_REPO } from "./attestation/aci";
 import { LEGACY_MODEL_IDS } from "./legacyModelIds";
 
 // Deployment-declared models. The static catalog in models.ts covers the
-// hosted providers Mike ships with; this registry is how an operator adds a
+// hosted providers Scripta ships with; this registry is how an operator adds a
 // self-hosted or third-party endpoint (and, in a later change, committees)
 // without a code change. Everything is read from one env var so the
 // configuration travels with the deployment rather than the database.
@@ -276,10 +276,10 @@ function optionalInteger(
   return value >= min && value <= max ? value : null;
 }
 
-/** Context windows and output limits Mike accepts, in tokens. */
+/** Context windows and output limits Scripta accepts, in tokens. */
 const MIN_CONTEXT_WINDOW = 1_024;
 const MAX_TOKENS_LIMIT = 100_000_000;
-/** Stream idle limits Mike accepts, in ms (as STREAM_CHUNK_TIMEOUT_MS). */
+/** Stream idle limits Scripta accepts, in ms (as STREAM_CHUNK_TIMEOUT_MS). */
 const MIN_STREAM_IDLE_MS = 5_000;
 const MAX_STREAM_IDLE_MS = 30 * 60_000;
 

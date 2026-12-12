@@ -72,7 +72,7 @@ export const DOCUMENT_WRITE_TOOLS: ReadonlySet<string> = new Set([
 
 /**
  * Tools that only look things up, so several may run at once in one round:
- * Mike's own reads plus web search and page fetches (external egress, so
+ * Scripta's own reads plus web search and page fetches (external egress, so
  * Tier 3 for Auto Mode, but they change nothing). Every other tool — document
  * writes, connector calls, the Word add-in's client tools, ask_inputs and
  * unknown names — runs its whole round in call order.
@@ -133,7 +133,7 @@ const CONTAINER_TARGET_KEYS: ReadonlySet<string> = new Set([
 /**
  * Argument keys that *look* like they point at a container but are not on the
  * list above (e.g. `target_folder_id`, `drive_folder_id`). They are treated as
- * out of scope: a call naming a container Mike cannot place inside the turn's
+ * out of scope: a call naming a container Scripta cannot place inside the turn's
  * container has not been proven to stay inside it.
  */
 const CONTAINER_LIKE_KEY_PATTERN = /project|library|folder|drive|container/i;

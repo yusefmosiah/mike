@@ -1,7 +1,7 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
-// Mike's file plugin (README.md). The package and product name is what the
+// Scripta's file plugin (README.md). The package and product name is what the
 // Capacitor CLI derives from "@mike/files".
 let package = Package(
     name: "MikeFiles",

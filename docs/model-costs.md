@@ -1,6 +1,6 @@
 # Model costs: which model does what
 
-Mike's hosted deployments run on server keys for OpenCode Go and OpenRouter, so
+Scripta's hosted deployments run on server keys for OpenCode Go and OpenRouter, so
 every model call is the deployment's money. This page states the principle
 behind the default model choices, with the prices it rests on. Prices are from
 [OpenCode Go's docs](https://opencode.ai/docs/go) and

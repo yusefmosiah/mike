@@ -1,4 +1,4 @@
-// Downloads inside Mike's iPhone app. The app's web view ignores a link that
+// Downloads inside Scripta's iPhone app. The app's web view ignores a link that
 // downloads a blob, so a file goes to the shell's `MikeFiles` plugin
 // (mobile/plugins/files), which opens the share sheet: Save to Files,
 // AirDrop, Mail. A browser has no bridge and downloads as usual.
@@ -23,7 +23,7 @@ function bridge(): NonNullable<CapacitorBridge["nativePromise"]> | null {
     return cap.nativePromise.bind(cap);
 }
 
-/** True inside Mike's iPhone app, whose shell can save files. */
+/** True inside Scripta's iPhone app, whose shell can save files. */
 export function nativeFileSaveSupported(): boolean {
     return bridge() !== null;
 }

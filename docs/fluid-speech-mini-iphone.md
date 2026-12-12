@@ -24,7 +24,7 @@ unchanged.
 Model artifacts, sizes and measurements below are as of 2026-10-27; re-read
 the model card and `mobile/plugins/speech/` before relying on them.
 
-## Mike today
+## Scripta today
 
 - `frontend/src/app/lib/voice/engines.ts` dispatches a recording to an
   engine; the iPhone app defaults to `device` (`preferences.ts`), which calls
@@ -35,7 +35,7 @@ the model card and `mobile/plugins/speech/` before relying on them.
   iOS 15.
 - `useDictation.ts` records AAC for the device engine, then transcribes the
   whole clip (no partial results).
-- The phone talks only to the firm's Mike server (`mobile/README.md`), so it
+- The phone talks only to the firm's Scripta server (`mobile/README.md`), so it
   cannot download from Hugging Face.
 
 ## Design

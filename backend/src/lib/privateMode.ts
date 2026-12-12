@@ -54,7 +54,7 @@ const HOSTED_CLOUD_KEY_ENVS = [
  * Boot gate for strict private mode: throw before the process serves traffic
  * when the environment still leaks.
  *
- * Telemetry defaults to ON (Mike's community Sentry install) unless
+ * Telemetry defaults to ON (Scripta's community Sentry install) unless
  * SENTRY_DISABLED=true, so strict mode requires the explicit opt-out rather
  * than trusting SENTRY_DSN to be absent.
  */

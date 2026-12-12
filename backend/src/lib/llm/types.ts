@@ -229,12 +229,12 @@ export const DELEGATE_TOOL_SUMMARY =
  */
 export type SubagentSpec = {
     type: string;
-    /** Mike model id. */
+    /** Scripta model id. */
     model: string;
     reasoning?: ReasoningLevel;
     /** The child's system instructions. */
     instructions: string;
-    /** Mike tools the child may call, all already offered to the parent. */
+    /** Scripta tools the child may call, all already offered to the parent. */
     tools: string[];
     /** The child's first and only input. */
     task: string;
@@ -307,7 +307,7 @@ export type StreamChatResult = {
 // ---------------------------------------------------------------------------
 // Configured models
 // ---------------------------------------------------------------------------
-// The static catalog in models.ts covers the hosted providers Mike ships with.
+// The static catalog in models.ts covers the hosted providers Scripta ships with.
 // Deployments that also run self-hosted or third-party OpenAI-compatible
 // endpoints declare them through MIKE_MODEL_CONFIG_JSON; see registry.ts.
 
@@ -323,7 +323,7 @@ export type ConfiguredModel = {
      * provider serving it ("Phala (encrypted)"). Defaults to "Configured".
      */
     group?: string;
-    /** Model name to send upstream when it differs from the Mike-facing id. */
+    /** Model name to send upstream when it differs from the Scripta-facing id. */
     apiModel?: string;
     baseUrl: string;
     /**
@@ -371,7 +371,7 @@ export type ConfiguredModel = {
     maxTokensField?: "max_tokens" | "max_completion_tokens";
     /**
      * Total tokens (input and output) the model accepts. Drives compaction and
-     * the output budget; omitted, Mike assumes a conservative 128,000 and warns.
+     * the output budget; omitted, Scripta assumes a conservative 128,000 and warns.
      */
     contextWindow?: number;
     /** Most output tokens one response may use. */
@@ -414,7 +414,7 @@ export type ConfiguredReasoningEffort =
 export type ConfiguredReasoning = {
     /** Efforts the endpoint accepts, lightest first. Sent verbatim. */
     efforts: ConfiguredReasoningEffort[];
-    /** Effort used when Mike asks for none in particular. */
+    /** Effort used when Scripta asks for none in particular. */
     default: ConfiguredReasoningEffort;
     /** Whether reasoning can be turned off at all. */
     canDisable: boolean;

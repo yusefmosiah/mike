@@ -10,7 +10,7 @@ import { errorCode, knownErrorCodeMessage } from "@/app/lib/userFacingError";
  * gives this page the `MikeSpeech` plugin through the Capacitor bridge; a
  * browser has no bridge, so the engine is offered only inside the app. The
  * clip recorded for dictation is handed to the phone and transcribed there:
- * nothing goes to Mike's backend or to Apple or Google.
+ * nothing goes to Scripta's backend or to Apple or Google.
  */
 
 export type DeviceSpeechState = "available" | "downloadable" | "downloading" | "unavailable";

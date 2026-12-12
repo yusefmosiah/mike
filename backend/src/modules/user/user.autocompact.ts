@@ -1,6 +1,6 @@
 // Per-model auto-compact thresholds: where a long chat on a model compacts,
 // set from the composer with `/autocompact <n>k`. Stored on the profile as a
-// map from Mike model id to a token count; a model missing from the map uses
+// map from Scripta model id to a token count; a model missing from the map uses
 // the runtime's default for its context window.
 import type { Db } from "../../lib/db";
 import { LEGACY_MODEL_IDS, autocompactPolicy, contextWindow, resolveModel } from "../../lib/llm";

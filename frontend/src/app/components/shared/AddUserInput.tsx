@@ -30,7 +30,7 @@ interface AddUserInputProps {
     inputEndControl?: ReactNode;
     className?: string;
     /**
-     * Refuse addresses that don't already belong to a Mike account.
+     * Refuse addresses that don't already belong to a Scripta account.
      *
      * True is right where the address must resolve to a user immediately.
      * Organization invitations are the exceptional flow: they are intended

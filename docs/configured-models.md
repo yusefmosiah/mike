@@ -1,6 +1,6 @@
 # Declaring OpenAI-compatible models
 
-Mike ships with a static catalog of hosted models (Anthropic, Google, OpenAI)
+Scripta ships with a static catalog of hosted models (Anthropic, Google, OpenAI)
 and accepts router-prefixed ids for OpenRouter, the Vercel AI Gateway and
 OpenCode Go. A deployment that also runs a self-hosted or third-party
 OpenAI-compatible endpoint declares it with `MIKE_MODEL_CONFIG_JSON`, without
@@ -40,7 +40,7 @@ array:
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `id` | yes | The id Mike uses everywhere: model pickers, stored preferences, committee members. |
+| `id` | yes | The id Scripta uses everywhere: model pickers, stored preferences, committee members. |
 | `provider` | yes | Must be `openai-compatible`. Hosted providers are already covered by the static catalog and the router prefixes. |
 | `location` | yes | `local` or `cloud`. Also the default for tool-call tolerance (below). |
 | `label` | no | Display name. Defaults to the id. |
@@ -52,7 +52,7 @@ array:
 | `apiKeyProvider` | no | Use the requesting user's saved key for that provider. |
 | `tolerateTextToolCalls` | no | Override the tolerance default. |
 | `maxTokensField` | no | Output-token request field: `max_tokens` (default) or `max_completion_tokens`. |
-| `contextWindow` | recommended | Total tokens (input and output) the model accepts, at least 1,024. Drives compaction and the output budget. Omitted, Mike assumes 128,000 and logs a warning at startup. |
+| `contextWindow` | recommended | Total tokens (input and output) the model accepts, at least 1,024. Drives compaction and the output budget. Omitted, Scripta assumes 128,000 and logs a warning at startup. |
 | `maxOutputTokens` | recommended | Most output tokens one response may use; less than `contextWindow`. Omitted, 16,384 or half the window, whichever is smaller. |
 | `reasoning` | for reasoning models | How the model reasons (below). Omitted, the model is treated as non-reasoning and sent no reasoning parameters. |
 | `cost` | no | US dollars per million tokens: `{ "input", "output", "cacheRead", "cacheWrite" }`, each optional (default 0). Makes the model's spend visible in usage. |
@@ -202,7 +202,7 @@ prices come from River's published list
 tokens. Check them there before relying on the spend shown.
 
 Do not declare River's original `deepseek-ai/DeepSeek-V4.1-Flash` (the id
-`river/deepseek-v4.1-flash`): it is retired here. Mike reads that id as
+`river/deepseek-v4.1-flash`): it is retired here. Scripta reads that id as
 `river/deepseek-v4.1-flash-1017`, so chats and preferences saved with it
 move to the 1017 release. A deployment that still declares the old id gets a
 startup warning, and the old entry is left out of the pickers.
@@ -275,10 +275,10 @@ them on staging (see "Staging keys and models" in `docs/deployment.md`).
 
 ## Context window and output limit
 
-Declare `contextWindow` and `maxOutputTokens` for every model. Mike compacts
+Declare `contextWindow` and `maxOutputTokens` for every model. Scripta compacts
 a conversation as it nears the window, and pi-ai shrinks each request's output
 budget to what the window leaves. A window declared too small (the 128,000
-default, for a model with a million) makes Mike compact far too early and can
+default, for a model with a million) makes Scripta compact far too early and can
 leave a long request one token to answer with.
 
 A response that stops for its output limit after at most 16 tokens, with no
@@ -290,12 +290,12 @@ conversation is too long for the model.
 ## Reasoning
 
 Reasoning models are not built to answer without reasoning. Declare
-`reasoning` so Mike sends the model an effort it accepts:
+`reasoning` so Scripta sends the model an effort it accepts:
 
 | Field | Meaning |
 | --- | --- |
 | `efforts` | The efforts the endpoint accepts, from `minimal`, `low`, `medium`, `high`, `xhigh`, `max`. Sent verbatim. A request for an effort the model lacks goes out at the nearest heavier one it has (or the heaviest it has). |
-| `default` | The effort used when Mike asks for none in particular (bulk work such as extraction). Defaults to `high` when listed, else the heaviest effort. |
+| `default` | The effort used when Scripta asks for none in particular (bulk work such as extraction). Defaults to `high` when listed, else the heaviest effort. |
 | `canDisable` | Whether reasoning can be turned off. Default `false`: a request for no reasoning (the "none" level, or a one-shot title) is sent at the lightest declared effort instead. |
 | `offValue` | With `canDisable`, the effort value that turns reasoning off. Default `none`. |
 | `param` | Where the effort goes: `reasoning_effort` (default, top level), `reasoning.effort` (OpenRouter's nested object), or `none` for a model that reasons with no control field. |
@@ -307,7 +307,7 @@ malformed `reasoning`, `cost`, `contextWindow`, `maxOutputTokens` or
 
 ## Streaming silence
 
-Mike ends a response that goes silent (`STREAM_FIRST_CHUNK_TIMEOUT_MS` before
+Scripta ends a response that goes silent (`STREAM_FIRST_CHUNK_TIMEOUT_MS` before
 the first output, then the gap limit). Any bytes the endpoint sends count,
 including SSE keep-alive comments. Some endpoints send a long tool call's
 arguments in one piece after a long silence, so configured models get
@@ -324,7 +324,7 @@ model even if nothing else has used it since the restart.
 ## Attested inference (Phala)
 
 `attestation` makes every request to the model verify the endpoint first and
-fail closed: if verification fails, the request never leaves Mike, and there
+fail closed: if verification fails, the request never leaves Scripta, and there
 is no fallback to another model. Phala's confidential AI gateway speaks
 Attested Confidential Inference (ACI, `aci/1`), declared with
 `"attestation": {"scheme": "aci"}`:
@@ -343,13 +343,13 @@ Attested Confidential Inference (ACI, `aci/1`), declared with
 }
 ```
 
-What Mike checks (`backend/src/lib/llm/attestation/aci.ts` and `tdx.ts`):
+What Scripta checks (`backend/src/lib/llm/attestation/aci.ts` and `tdx.ts`):
 
 - The gateway's Intel TDX quote verifies to Intel's SGX root CA: the quote
   signature, the quoting enclave's report and identity, and the PCK chain.
   The TD must not be in debug mode.
 - The quote binds the gateway's published keys and a fresh 32-byte nonce
-  Mike chose, so the evidence is current and the keys are the attested ones.
+  Scripta chose, so the evidence is current and the keys are the attested ones.
 - The boot event log replays to the quote's measurement registers. The
   measured compose hash is the hash of the published app compose, and the
   workload's source repository is `repoUrl` (default
@@ -360,7 +360,7 @@ What Mike checks (`backend/src/lib/llm/attestation/aci.ts` and `tdx.ts`):
   connection is pinned to it. A WebPKI certificate alone is not trusted.
 - Each request carries `provider.aci_verified: true`, so the gateway refuses
   to serve it through an upstream model it has not verified.
-- After a response, its signed receipt is fetched. Mike checks the Ed25519
+- After a response, its signed receipt is fetched. Scripta checks the Ed25519
   signature under the attested receipt key, the hashes of the exact request
   and response bytes, and that the upstream was verified. The result is
   logged.
@@ -369,7 +369,7 @@ Identity is re-established with a new nonce every ten minutes, when the
 keyset expires, or when the gateway reports a different keyset.
 
 Not yet checked: the platform's TCB level (Intel's signed TCB info and
-revocation lists), the dstack KMS custody chain for the keys, and Mike's own
+revocation lists), the dstack KMS custody chain for the keys, and Scripta's own
 audit of the upstream sessions (the gateway's own verification of them is
 relied on through `aci_verified`).
 
@@ -483,7 +483,7 @@ own line. The summariser's tokens are not yet counted in the turn's usage.
 
 OpenCode Go model specifications, context windows, and maximum output token limits are tracked canonically from [Models.dev](https://models.dev/providers/opencode-go/).
 
-Mike dynamically assigns each model its full native output token budget rather than applying a blanket ceiling:
+Scripta dynamically assigns each model its full native output token budget rather than applying a blanket ceiling:
 
 | Model Family | Canonical Model IDs | Max Output Tokens | Context Window |
 | --- | --- | --- | --- |
@@ -515,7 +515,7 @@ reads the catalog entry a turn on the model would use. The picker shows
 model that cannot see, and the chat routes refuse the same turn with
 `400 model_cannot_see_images` (goals/mission-15-vision.md). Images in older
 messages reach a text-only model as a placeholder. Ollama models are text-only
-until Mike probes `/api/show`.
+until Scripta probes `/api/show`.
 
 Images are cleaned once at upload (`backend/src/lib/images.ts`: JPEG, PNG,
 WebP and GIF only; upright; metadata stripped; at most 3072 px) and resized per

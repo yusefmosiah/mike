@@ -1,7 +1,7 @@
 # Deletion and retention policy
 
 Status: **draft for legal review, 2026-10-22.** This page records what deletion
-does in Mike today, the rules that bear on it, and the policy we propose.
+does in Scripta today, the rules that bear on it, and the policy we propose.
 Nothing in the "Proposed policy" section is built yet, and nothing here is
 legal advice. The technical evidence, with file and line references, is in
 [the Pi deletion investigation](reports/pi-deletion-2026-10-22.md).
@@ -20,7 +20,7 @@ erasure must be real.
 
 ## What deletion does today
 
-When a person deletes a chat, a project or their account, Mike removes what
+When a person deletes a chat, a project or their account, Scripta removes what
 the app shows: the chat, its messages, sharing grants and citation checks.
 Several copies remain.
 
@@ -71,11 +71,11 @@ should correct the wording before any customer relies on it.
 
 ## What it takes to erase the model's conversation store
 
-Nothing here is a hard limit: we can change Mike's code, and Pi upstream,
+Nothing here is a hard limit: we can change Scripta's code, and Pi upstream,
 to do what the policy requires. What it costs:
 
 - Pi today deletes a conversation only while nothing holds the store open,
-  and Mike's server holds it open while it runs. Live deletion needs a new
+  and Scripta's server holds it open while it runs. Live deletion needs a new
   Pi interface that stops a conversation's work, clears caches and removes
   its records, or a maintenance step while the server starts.
 - A branched chat reads its earlier part from the chat it came from. Erasing
@@ -209,7 +209,7 @@ a record of what happened that holds no content.
    between a person's own chats and a firm's chats?
 2. Who may place and lift a legal hold, and what should a person see when a
    hold stops their deletion?
-3. Is the firm the controller and Mike's operator its processor, so that the
+3. Is the firm the controller and Scripta's operator its processor, so that the
    firm's instructions govern erasure requests? What should the data
    agreement say about end-of-service return and deletion?
 4. If one person branches another person's chat, may the branch keep the
@@ -224,7 +224,7 @@ a record of what happened that holds no content.
    terms, or EU AI Act logging?
 9. How should workstation files, which belong to a person rather than a
    chat, be retained and erased?
-10. What should clients be told, under ABA Opinion 512, about what Mike
+10. What should clients be told, under ABA Opinion 512, about what Scripta
     keeps, for how long, and who can see it?
 11. Person-to-person chat is end-to-end encrypted, so the operator holds only
     ciphertext, and account deletion erases the chat account at once. Does a
@@ -242,7 +242,7 @@ a record of what happened that holds no content.
 | Phase | Work | Size |
 |---|---|---|
 | 0 | Make the deletion wording and docs truthful | Small |
-| 1 | Erase the records Mike keeps about a chat while the server runs, including Word and tabular chats | Small to medium |
+| 1 | Erase the records Scripta keeps about a chat while the server runs, including Word and tabular chats | Small to medium |
 | 2 | Deletion records, policy settings and holds in the database, with no erasure yet | Medium |
 | 3 | Real erasure of the model's store: a live delete in Pi upstream, or a maintenance step at startup | Medium to large |
 | 4 | Policy and hold settings in the app; snapshots, documents, workstation files and backups on the same clock | Medium to large |

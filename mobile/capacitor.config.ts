@@ -22,7 +22,7 @@ const serverUrl = (process.env.APP_SERVER_URL || process.env.MIKE_SERVER_URL || 
 
 const config: CapacitorConfig = {
     appId: "com.firm.mike",
-    appName: "Mike",
+    appName: "Scripta",
     webDir: "www",
     server: {
         url: serverUrl,

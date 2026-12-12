@@ -1,4 +1,4 @@
-// Live check: Mike model ids through the pi-ai catalog, one tool round and one
+// Live check: Scripta model ids through the pi-ai catalog, one tool round and one
 // title each. Pick ids that cover each wire protocol you care about:
 //
 //   npx tsx src/durable/spike/liveProviders.mts opencode-go/glm-5.3 opencode-go/minimax-m3 \

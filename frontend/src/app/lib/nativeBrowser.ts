@@ -1,7 +1,7 @@
-// Live web pages inside Mike's native app (iPhone, and the Mac build of the
+// Live web pages inside Scripta's native app (iPhone, and the Mac build of the
 // same shell). The shell's `Browser` plugin (@capacitor/browser) shows a page
 // in the system's in-app Safari view, so a cited source or a chat link opens
-// without leaving Mike. A browser has no bridge: the helpers say so and the
+// without leaving Scripta. A browser has no bridge: the helpers say so and the
 // caller falls back to its ordinary link behavior.
 
 interface CapacitorBridge {
@@ -20,7 +20,7 @@ function bridge(): NonNullable<CapacitorBridge["nativePromise"]> | null {
     return cap.nativePromise.bind(cap);
 }
 
-/** True inside Mike's native app, whose shell can show a page in Safari's view. */
+/** True inside Scripta's native app, whose shell can show a page in Safari's view. */
 export function nativeBrowserSupported(): boolean {
     return bridge() !== null;
 }

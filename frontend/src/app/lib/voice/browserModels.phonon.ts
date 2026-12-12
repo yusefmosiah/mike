@@ -7,7 +7,7 @@
  * adapter (q8 weights, 64.5 MB) and on the CPU otherwise. Without cross-origin
  * isolation the CPU build runs on one thread; the app does not serve the
  * isolation headers, which would break its cross-origin loads. The package
- * keeps the downloaded files in the Cache API. Nothing is served by Mike.
+ * keeps the downloaded files in the Cache API. Nothing is served by Scripta.
  */
 
 import {

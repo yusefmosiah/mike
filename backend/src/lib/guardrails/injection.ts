@@ -57,7 +57,7 @@ export function injectionSignals(text: string): InjectionSignal[] {
   return [...found];
 }
 
-/** Tools whose results carry text from outside Mike's own instructions. */
+/** Tools whose results carry text from outside Scripta's own instructions. */
 export function carriesExternalContent(toolName: string): boolean {
   return (
     EXTERNAL_CONTENT_TOOLS.has(toolName) ||

@@ -8,7 +8,7 @@ let modelPath = "ios/Sources/MikeSpeechPlugin/FluidSpeechMini"
 let modelDirectory = URL(fileURLWithPath: #filePath).deletingLastPathComponent().appendingPathComponent(modelPath)
 let hasModel = FileManager.default.fileExists(atPath: modelDirectory.path)
 
-// Mike's on-device dictation plugin (README.md). The package and product
+// Scripta's on-device dictation plugin (README.md). The package and product
 // name is what the Capacitor CLI derives from "@mike/speech".
 //
 // FluidAudio (Apache-2.0) runs Fluid Speech Mini and xn-ptts (MIT or

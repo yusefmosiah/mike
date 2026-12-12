@@ -1,5 +1,5 @@
-// Mike's model catalog on pi-ai: every model id Mike offers resolves to a pi-ai
-// model reference, and one wrapper around the catalog applies what Mike adds to
+// Scripta's model catalog on pi-ai: every model id Scripta offers resolves to a pi-ai
+// model reference, and one wrapper around the catalog applies what Scripta adds to
 // a request — the turn's key (a user's own key over the deployment's), the
 // attestation check of attested endpoints, and the tolerance shim for local
 // models that write tool calls as prose.
@@ -70,7 +70,7 @@ import type { ConfiguredModel, ConfiguredReasoning, Provider, UserApiKeys } from
 
 export type ModelRef = { provider: string; modelId: string };
 
-/** How Mike reaches a pi-ai provider: which Mike provider's key it takes, and any endpoint specifics. */
+/** How Scripta reaches a pi-ai provider: which Scripta provider's key it takes, and any endpoint specifics. */
 type Route = {
   mikeProvider: Provider;
   configured?: ConfiguredModel;
@@ -79,7 +79,7 @@ type Route = {
   chunkMs?: number;
 };
 
-/** What Mike assumes of a configured model that declares no limits (kept for older configs). */
+/** What Scripta assumes of a configured model that declares no limits (kept for older configs). */
 const CONFIGURED_DEFAULT_CONTEXT_WINDOW = 128_000;
 const CONFIGURED_DEFAULT_MAX_OUTPUT = 16_384;
 
@@ -165,9 +165,9 @@ export function useRequestKeys(sessionId: string, keys: UserApiKeys | undefined)
 }
 
 export type MikeModels = {
-  /** The catalog the Harness uses: pi-ai's providers behind Mike's request wrapper. */
+  /** The catalog the Harness uses: pi-ai's providers behind Scripta's request wrapper. */
   models: Models;
-  /** Resolve a Mike model id, registering an endpoint model on first use. */
+  /** Resolve a Scripta model id, registering an endpoint model on first use. */
   resolve(mikeModel: string): ModelRef;
   /**
    * Register every model declared in MIKE_MODEL_CONFIG_JSON now, so work a
@@ -200,7 +200,7 @@ export function createMikeModels(
   const endpointRefs = new Map<string, ModelRef>();
 
   /**
-   * Register a one-model provider for an OpenAI-compatible endpoint. Each Mike id
+   * Register a one-model provider for an OpenAI-compatible endpoint. Each Scripta id
    * gets its own provider, so endpoints that share a model name never collide.
    */
   const endpoint = (
@@ -277,7 +277,7 @@ export function createMikeModels(
         contextWindow,
         // Without a declared limit, leave at least half the window for input.
         maxTokens: configured.maxOutputTokens ?? Math.min(CONFIGURED_DEFAULT_MAX_OUTPUT, Math.floor(contextWindow / 2)),
-        // Mike's contract: max_tokens unless the endpoint declares otherwise
+        // Scripta's contract: max_tokens unless the endpoint declares otherwise
         // (pi-ai's own default is max_completion_tokens).
         maxTokensField: configured.maxTokensField ?? "max_tokens",
         compat: {
@@ -300,7 +300,7 @@ export function createMikeModels(
       case "opencode-go": {
         const id = openCodeGoModelId(mikeModel);
         if (base.getModel("opencode-go", id)) return { provider: "opencode-go", modelId: id };
-        // Not in pi's catalog yet: speak the protocol Mike's catalog lists for it.
+        // Not in pi's catalog yet: speak the protocol Scripta's catalog lists for it.
         const messages = isOpenCodeGoMessagesModel(mikeModel);
         return endpoint(mikeModel, {
           apiModel: id,
@@ -358,14 +358,14 @@ export function createMikeModels(
     }
   };
 
-  /** The request options Mike adds: the turn's key and endpoint headers. */
+  /** The request options Scripta adds: the turn's key and endpoint headers. */
   const withRequest = (model: Model<Api>, options: SimpleStreamOptions | undefined): SimpleStreamOptions => {
     const route = routes.get(model.provider);
     if (!route) {
       return options?.sessionId ? { ...options, sessionId: providerSessionId(options.sessionId) } : options ?? {};
     }
     const keys = options?.sessionId ? requestKeys.get(options.sessionId) : undefined;
-    // Mike's key resolution (a user's key, then the deployment's, with Mike's env
+    // Scripta's key resolution (a user's key, then the deployment's, with Scripta's env
     // aliases); without one, a hosted provider falls back to its own env lookup.
     const apiKey = route.configured
       ? (apiKeyForConfiguredModel(route.configured, keys) ?? undefined)
@@ -440,7 +440,7 @@ export function createMikeModels(
   /**
    * A lookup of an endpoint model not registered yet in this process (work a
    * restart resumes, for a model nothing has resolved since) registers it from
-   * the Mike id its provider id carries.
+   * the Scripta id its provider id carries.
    */
   const getModel: Models["getModel"] = ((provider: string, modelId: string) => {
     const found = base.getModel(provider, modelId);
@@ -468,7 +468,7 @@ export function createMikeModels(
   return { models, resolve, registerConfigured };
 }
 
-/** How Mike names a model's provider to the user. */
+/** How Scripta names a model's provider to the user. */
 function providerLabel(mikeModel: string): string {
   const configured = getConfiguredModel(mikeModel);
   if (configured) return configured.label || configured.id;
@@ -504,7 +504,7 @@ function statusIn(text: string): number | undefined {
 }
 
 /**
- * A failed model request as the error Mike's callers classify: a rejected key
+ * A failed model request as the error Scripta's callers classify: a rejected key
  * or an access, credit or rate-limit failure becomes a user-facing message,
  * and the provider's status rides along for logging (`providerFailureStatus`).
  */
@@ -575,7 +575,7 @@ async function attest(configured: ConfiguredModel, apiKey: string | undefined): 
  * within `firstChunkMs` of the request (a reasoning model may think silently
  * for a while, so it is generous), or a gap over `chunkMs` once output flows.
  * Bytes received with no event yet (`alive`) re-arm whichever limit applies.
- * The failure names the limit, which Mike reports as the provider having
+ * The failure names the limit, which Scripta reports as the provider having
  * stopped responding; the caller's own abort passes through unchanged. A
  * finished response that is really an overflow (`asOverflow`) is relayed as one.
  */
@@ -656,7 +656,7 @@ function tapBytes(inner: typeof fetch | undefined, alive: () => void): typeof fe
   };
 }
 
-/** The error text of an overflow Mike detects itself; pi-ai and Pi Durable read it as a context overflow. */
+/** The error text of an overflow Scripta detects itself; pi-ai and Pi Durable read it as a context overflow. */
 export const OVERFLOW_ERROR_PREFIX = "context_length_exceeded";
 
 /**

@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping improve Mike. Please keep contributions small, focused, and easy to review.
+Thanks for helping improve Scripta. Please keep contributions small, focused, and easy to review.
 
 ## Guidelines
 
@@ -39,7 +39,7 @@ tokens, the primitive inventory, and the full baseline.
     - why
     - testing
 
-## Mike Workflows
+## Scripta Workflows
 
 System workflows live in the sibling
 [`Open-Legal-Products/mike-workflows`](https://github.com/Open-Legal-Products/mike-workflows)

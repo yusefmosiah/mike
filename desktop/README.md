@@ -1,4 +1,4 @@
-# Mike for Mac
+# Scripta for Mac
 
 > **Being retired.** The owner decided on 2026-10-25 to make the Mac app the
 > iPhone app (`mobile/`) built with Mac Catalyst, which brings voice mode and
@@ -6,12 +6,12 @@
 > Catalyst app covers what it does; the list is in
 > [`docs/mac-app.md`](../docs/mac-app.md), "Retiring desktop/".
 
-A native macOS window around the Mike web app, adapted from upstream's
+A native macOS window around the Scripta web app, adapted from upstream's
 Electron shell (`open-legal-products/mike` commit `89dc8323`, `desktop/`),
 without upstream's local mode. Progress is in
 [`goals/mission-18-mac-app.md`](../goals/mission-18-mac-app.md).
 
-The app loads a deployed Mike server, by default ours
+The app loads a deployed Scripta server, by default ours
 (`https://choir-ip.com`), so every web change reaches the app without a new
 release. It adds only what a browser tab cannot:
 
@@ -50,7 +50,7 @@ release. It adds only what a browser tab cannot:
   never get the shell's bridge, may only navigate over http(s), and their own
   popups follow the same rules.
 - **Same-window navigation to another origin** is probed with a one-byte
-  ranged GET. An attachment or binary (Mike's signed document links) is saved
+  ranged GET. An attachment or binary (Scripta's signed document links) is saved
   to `~/Downloads` without a dialog, with Finder-style ` (2)` names; anything
   else opens in the default browser. A navigation started by a popup is
   dropped, so a hostile page cannot start a download.

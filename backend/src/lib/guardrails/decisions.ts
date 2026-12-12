@@ -488,9 +488,9 @@ export type DecisionModelOption = {
   name: string;
   /** US dollars per million input tokens (decisions bill no output tokens). */
   inputPricePerMillion: number | null;
-  /** Hugging Face id when the weights are open, so Mike could run it itself. */
+  /** Hugging Face id when the weights are open, so Scripta could run it itself. */
   openWeights: string | null;
-  /** Median decision time Mike measured (MEASURED_DECISION_LATENCY_MS). */
+  /** Median decision time Scripta measured (MEASURED_DECISION_LATENCY_MS). */
   medianLatencyMs: number;
 };
 
@@ -516,7 +516,7 @@ export function resetDecisionCatalogForTests(): void {
 }
 
 /**
- * The decision models OpenRouter serves now that Mike has measured within the
+ * The decision models OpenRouter serves now that Scripta has measured within the
  * latency budget, fastest first (the catalog changes, so it is read live and
  * intersected with the measurements). Empty in strict private mode, where no hosted
  * decision model may be used, and when the catalog cannot be reached.

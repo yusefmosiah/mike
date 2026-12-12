@@ -38,17 +38,17 @@ export const WRITE_EFFECTS: ReadonlySet<Effect> = new Set([
 ]);
 
 /**
- * Mike's own tools and its built-in Google connectors. MCP connector tools
+ * Scripta's own tools and its built-in Google connectors. MCP connector tools
  * are named `mcp_<connector>_<verb…>_<8 hex>`; their effect comes from the
  * server's annotations when known, else from the verb (see effectForTool).
  */
 const KNOWN_EFFECTS: Readonly<Record<string, Effect>> = {
-  // Mike reads and pure computation.
+  // Scripta reads and pure computation.
   read_document: "read", fetch_documents: "read", find_in_document: "read", list_documents: "read",
   read_table_cells: "read", get_diff: "read", list_workflows: "read", read_workflow: "read",
   courtlistener_search_case_law: "read", courtlistener_get_cases: "read", courtlistener_find_in_case: "read",
   courtlistener_read_case: "read", courtlistener_verify_citations: "read",
-  // Mike document writes are tracked changes or new documents.
+  // Scripta document writes are tracked changes or new documents.
   edit_document: "create", replicate_document: "create", generate_docx: "create",
   generate_excel: "create", generate_ppt: "create", generate_html: "create", save_to_mike: "create",
   save_skill: "create", install_skill: "create",
@@ -104,7 +104,7 @@ export function effectForTool(name: string, hints?: ToolHints): Effect {
   if (known) return known;
   if (name === "fetch" || name === "XMLHttpRequest" || name === "WebSocket" || name === "sendBeacon") return "egress";
   const mcp = MCP_NAME.exec(name);
-  // Neither Mike's nor a connector's: nothing is known about it.
+  // Neither Scripta's nor a connector's: nothing is known about it.
   if (!mcp) return "unknown";
   const words = mcp[2].replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[_\s-]+/);
   let verb: Effect = "unknown";

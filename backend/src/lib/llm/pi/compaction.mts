@@ -1,4 +1,4 @@
-// Mike's compaction: what replaces the older part of a long chat once it no
+// Scripta's compaction: what replaces the older part of a long chat once it no
 // longer fits (or passes the owner's auto-compact threshold).
 //
 // pi-durable's built-in summarizer is written for coding sessions: it keeps
@@ -7,11 +7,11 @@
 // for a model that thinks. On long research and writing threads it lost every
 // URL, failed on half its runs, and once wrote the whole summary in Chinese.
 //
-// Mike asks for the summary as the next message of the conversation itself: the
+// Scripta asks for the summary as the next message of the conversation itself: the
 // request the next turn would send, unchanged, then one instruction. Its model,
 // thinking level and provider session are the turn's own, so a provider that
 // still holds the conversation's prefix reads nearly all of it from its cache
-// (every provider Mike uses caches a repeated prefix; a different thinking
+// (every provider Scripta uses caches a repeated prefix; a different thinking
 // level loses it on most of them), and the model sees every tool result whole.
 // A cache that has gone cold costs the full price and nothing else changes.
 //
@@ -188,7 +188,7 @@ export function dominantScript(text: string): Script | undefined {
   return best;
 }
 
-/** What the person typed: a user message without the blocks Mike puts in front of it (thread memory, turn context). */
+/** What the person typed: a user message without the blocks Scripta puts in front of it (thread memory, turn context). */
 function personsWords(message: UserMessage): string {
   return withoutTurnContext(withoutThreadMemory(textOf(message.content).trim())).trim();
 }

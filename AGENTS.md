@@ -126,7 +126,7 @@ helpers in `frontend/src/app/lib/userFacingError.ts` for unexpected failures.
   status codes and JSON; it never queries the database. `<name>.service.ts`
   is the module's facade (named re-exports only, exactly one per module) and,
   for small modules, the implementation. Service code takes an explicit
-  `db: Db` (from `backend/src/lib/db/`; Mike's chainable query builder over
+  `db: Db` (from `backend/src/lib/db/`; Scripta's chainable query builder over
   a direct Postgres connection)
   plus request-derived
   primitives, returns typed results (`ServiceResult<T>` from
@@ -157,7 +157,7 @@ helpers in `frontend/src/app/lib/userFacingError.ts` for unexpected failures.
   `backend/src/middleware/`.
 - Every model call goes through `backend/src/lib/llm/index.ts`, which runs on
   Pi Durable and pi-ai (`backend/src/lib/llm/pi/`): `providers.mts` maps
-  Mike's model ids, keys, egress, attestation and local-model tolerance onto
+  Scripta's model ids, keys, egress, attestation and local-model tolerance onto
   pi-ai; `runtime.mts` is the durable chat loop. Chat turns need a direct
   Postgres connection (`DATABASE_URL`).
 - Backend unit and integration tests live under `backend/src/__tests__/` or

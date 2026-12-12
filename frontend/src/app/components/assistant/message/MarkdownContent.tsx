@@ -20,7 +20,7 @@ import { nativeBrowserSupported, openInNativeBrowser } from "@/app/lib/nativeBro
 
 /**
  * In the native app a link in the answer opens in the in-app Safari view
- * rather than leaving Mike; in a browser (or if that view cannot open) it is
+ * rather than leaving Scripta; in a browser (or if that view cannot open) it is
  * the ordinary new-tab link.
  */
 function openLinkInNativeBrowser(event: MouseEvent<HTMLAnchorElement>) {

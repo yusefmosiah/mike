@@ -1,6 +1,6 @@
-// Mike for Mac — a native desktop shell around the Mike web app.
+// Scripta for Mac — a native desktop shell around the Scripta web app.
 //
-// Design decision (mirrors the Word add-in): Mike clients don't re-implement
+// Design decision (mirrors the Word add-in): Scripta clients don't re-implement
 // the product UI — the web app IS the product, and this shell gives it a
 // first-class macOS home: real menu bar with shortcuts, window-state
 // persistence, external links opening in the default browser, a connection
@@ -124,7 +124,7 @@ function openExternalOrCapture(url) {
 // ---------------------------------------------------------------------------
 // Navigation policy — who may show what, where.
 //
-// The main window hosts exactly one origin: the configured Mike server (plus
+// The main window hosts exactly one origin: the configured Scripta server (plus
 // the shell's own bundled pages). Popups exist for one reason: the MCP
 // connector OAuth flow opens `about:blank` first to keep a synchronous window
 // handle, then steers it through third-party consent pages and back to an
@@ -706,7 +706,7 @@ function buildMenu() {
 
 // Test seam: relocate userData BEFORE the single-instance lock and any window
 // bounds are read/written. Without it an e2e run would fight the developer's
-// own running Mike.app for the instance lock (and lose, quitting instantly)
+// own running Scripta.app for the instance lock (and lose, quitting instantly)
 // and would read/write their real window bounds. Must precede requestSingle-
 // InstanceLock — the lock lives in userData.
 // Settings, cookies (the signed-in session) and the instance lock live in

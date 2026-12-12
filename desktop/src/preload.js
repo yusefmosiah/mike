@@ -1,4 +1,4 @@
-// Bridge for the shell's own pages (the connection screen). The Mike web app
+// Bridge for the shell's own pages (the connection screen). The Scripta web app
 // itself gets no privileged APIs: it must behave identically in a browser.
 // Every channel is gated main-side to the shell's own bundled pages.
 

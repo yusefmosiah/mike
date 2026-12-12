@@ -1,5 +1,5 @@
 /**
- * Mike API client — all browser requests use the same-origin `/api` gateway.
+ * Scripta API client — all browser requests use the same-origin `/api` gateway.
  * Authentication is carried only by the backend-managed HttpOnly cookie.
  */
 
@@ -2745,7 +2745,7 @@ export type DecisionModelOption = {
     name: string;
     inputPricePerMillion: number | null;
     openWeights: string | null;
-    /** Median decision time Mike measured; the list holds only models under a second, fastest first. */
+    /** Median decision time Scripta measured; the list holds only models under a second, fastest first. */
     medianLatencyMs: number;
 };
 
