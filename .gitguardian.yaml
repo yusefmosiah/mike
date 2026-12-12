@@ -1,0 +1,16 @@
+# GitGuardian configuration.
+#
+# Secret scanning stays on for the whole repository. The only paths ignored
+# are published or synthetic cryptographic TEST VECTORS, whose values are
+# high-entropy by nature and are not secrets: the ML-KEM-768 known-answer
+# files (NIST ACVP, Wycheproof), the handshake vectors, and the worked
+# example in the handshake specification. The same values are allowlisted,
+# one by one, in .gitleaks.toml for the repository's own secret scan.
+#
+# Add a path here only if it holds nothing but test vectors. Never ignore a
+# source or configuration directory.
+version: 2
+secret:
+  ignored_paths:
+    - "packages/pqolm/vectors/**"
+    - "packages/pqolm/SPEC.md"
