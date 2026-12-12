@@ -1,0 +1,52 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: upstream-patches <upstream-patches@localhost.invalid>
+Date: Fri, 11 Dec 2026 00:00:00 +0000
+Subject: [PATCH] build as an rlib too, with a hidden accessor to the inner
+ machine
+
+With x-hybrid-olm, a crate outside this tree builds the WebAssembly module:
+it depends on this binding as an rlib, so every export of the binding lands
+in its module, and adds the hybrid set-up's calls beside them. Those need
+the crypto crate's machine behind a binding `OlmMachine`, which is private.
+
+`crate-type` gains `rlib`, and a feature-gated, hidden accessor returns the
+inner machine. It sits in a plain `impl`, not the `#[wasm_bindgen]` one, so
+it is not exported to JavaScript. Without the feature nothing changes but
+the extra crate type.
+---
+ Cargo.toml     | 2 +-
+ src/machine.rs | 8 ++++++++
+ 2 files changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index e1697b1..0573c56 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -52,7 +52,7 @@ codegen-units = 1
+ lto = true
+ 
+ [lib]
+-crate-type = ["cdylib"]
++crate-type = ["cdylib", "rlib"]
+ 
+ [features]
+ default = ["qrcode"]
+diff --git a/src/machine.rs b/src/machine.rs
+index 4c7a278..60aca7d 100644
+--- a/src/machine.rs
++++ b/src/machine.rs
+@@ -77,6 +77,14 @@ pub struct OlmMachine {
+     tracing_subscriber: Dispatch,
+ }
+ 
++#[cfg(feature = "x-hybrid-olm")]
++impl OlmMachine {
++    #[doc(hidden)]
++    pub fn inner(&self) -> &matrix_sdk_crypto::OlmMachine {
++        &self.inner
++    }
++}
++
+ #[wasm_bindgen]
+ impl OlmMachine {
+     /// Constructor will always fail. To create a new `OlmMachine`, please use

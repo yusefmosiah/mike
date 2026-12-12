@@ -9,6 +9,8 @@ name = "hybrid-olm-glue"
 version = "0.0.0"
 edition = "2024"
 publish = false
+# As packages/pqolm, which it links.
+license = "AGPL-3.0-only"
 
 [dependencies]
 pqolm = { path = "../../pqolm" }

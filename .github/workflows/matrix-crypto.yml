@@ -3,12 +3,15 @@
 # (anonymous, read-only), applies the series, enforces the containment
 # tripwires, checks the crates natively and on wasm32 with and without the
 # x-hybrid-olm feature, runs upstream's matrix-sdk-crypto unit tests with
-# the feature off and on, and runs the IndexedDB tests (the series' own and
-# upstream's matrix-sdk-indexeddb suite, off and on) in headless Chrome, all
-# through packages/matrix-crypto/verify.sh. The series builds against
+# the feature off and on, runs the IndexedDB tests (the series' own and
+# upstream's matrix-sdk-indexeddb suite, off and on) in headless Chrome, and
+# builds and tests the browser binding (wasm-binding/: its export check, its
+# Node tests and its headless-Chrome test), all through
+# packages/matrix-crypto/verify.sh. The series builds against
 # packages/pqolm by path, so it also runs when that crate changes. Nothing
 # deploys this package yet, so it does not gate the staging deploy. See
-# docs/ci.md.
+# docs/ci.md. Unproven: this workflow has not run on GitHub yet (it was
+# written and checked on macOS); its first run may need fixes.
 name: matrix-crypto
 
 on:
@@ -36,7 +39,9 @@ jobs:
   verify:
     name: Upstream crypto patch series (native, wasm32, upstream tests, IndexedDB in Chrome)
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    # target/ is not cached (below), so every run builds from cold: about
+    # 20 minutes on an 8-core laptop, so several times that on a runner.
+    timeout-minutes: 180
     env:
       # Incremental artefacts only bloat the cache on a one-shot runner.
       CARGO_INCREMENTAL: "0"
@@ -45,24 +50,52 @@ jobs:
         working-directory: packages/matrix-crypto
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # The browser binding's build (Babel) and tests run on Node 22.
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 22
       - name: Toolchain (pinned by rust-toolchain.toml)
         run: rustup toolchain install
       # The IndexedDB tests run in the runner's Google Chrome through
       # wasm-pack, which fetches the matching chromedriver.
+      # Tools: wasm-pack, and the wasm-bindgen CLI that wasm-binding/build.sh
+      # installs with `cargo install --locked` at the version its Cargo.lock
+      # names (into target/tools/). Cached on their versions.
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/bin/wasm-pack
+            packages/matrix-crypto/target/tools
+          key: matrix-crypto-tools-${{ runner.os }}-wasm-pack-0.14.0-${{ hashFiles('packages/matrix-crypto/wasm-binding/Cargo.lock') }}
       - name: wasm-pack
-        run: cargo install --locked wasm-pack --version 0.14.0
-      # Downloaded crates and the build output. The key covers everything
-      # that decides what gets compiled: the pins, the series, the lockfiles,
-      # the toolchain and the linked crate. A miss restores the newest older
-      # cache, so only what changed is rebuilt.
+        run: |
+          [ "$(wasm-pack --version 2>/dev/null)" = "wasm-pack 0.14.0" ] ||
+            cargo install --locked --force wasm-pack --version 0.14.0
+      # The browser binding's release build runs binaryen's wasm-opt itself
+      # (wasm-binding/build.sh); pinned, checked against its release sha256.
+      # The runner's clang builds ring's wasm32 C; the archiver is the
+      # toolchain's llvm-ar (rust-toolchain.toml's llvm-tools).
+      - name: binaryen (wasm-opt)
+        env:
+          BINARYEN: version_133
+          BINARYEN_SHA256: 2dc9c7813f5375db93d96ead4b78222fcc3e2677bbb832297af4797782a37489
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/binaryen.tar.gz" "https://github.com/WebAssembly/binaryen/releases/download/$BINARYEN/binaryen-$BINARYEN-x86_64-linux.tar.gz"
+          echo "$BINARYEN_SHA256  $RUNNER_TEMP/binaryen.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/binaryen.tar.gz" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/binaryen-$BINARYEN/bin" >>"$GITHUB_PATH"
+      # Downloaded crates only (about 0.4 GB). The build output is not
+      # cached: target/ holds nine builds (native and wasm32, debug and
+      # release, feature off and on) and measured 24 GB on a laptop, over
+      # GitHub's 10 GB per repository, so caching it would evict every other
+      # workflow's cache. Keyed on the lockfiles.
       - uses: actions/cache@v4
         with:
           path: |
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/git/db
-            packages/matrix-crypto/target
-          key: matrix-crypto-${{ runner.os }}-${{ hashFiles('packages/matrix-crypto/UPSTREAM', 'packages/matrix-crypto/rust-toolchain.toml', 'packages/matrix-crypto/locks/*', 'packages/matrix-crypto/patches/**', 'packages/pqolm/Cargo.toml', 'packages/pqolm/src/**', 'packages/matrix-crypto/glue/**', 'packages/matrix-crypto/idb-tests/**') }}
-          restore-keys: matrix-crypto-${{ runner.os }}-
+          key: matrix-crypto-cargo-${{ runner.os }}-${{ hashFiles('packages/matrix-crypto/UPSTREAM', 'packages/matrix-crypto/locks/*', 'packages/matrix-crypto/*/Cargo.lock') }}
+          restore-keys: matrix-crypto-cargo-${{ runner.os }}-
       - name: verify.sh
         run: ./verify.sh

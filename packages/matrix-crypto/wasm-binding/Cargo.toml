@@ -1,0 +1,63 @@
+# The browser binding of a hybrid-only build: the WebAssembly module and its
+# JavaScript, built by build.sh. It is the cdylib; the patched
+# matrix-sdk-crypto-wasm (in ../.upstream/, made by apply.sh) is an rlib
+# dependency with x-hybrid-olm on, so every export of upstream's binding
+# lands in this module unchanged, beside the few this crate adds (src/lib.rs).
+# Its own workspace, with a committed Cargo.lock seeded from
+# locks/wasm.Cargo.lock: verify.sh checks that every package resolves as
+# there, and builds it --locked.
+[package]
+name = "hybrid-crypto-wasm"
+version = "0.0.0"
+edition = "2021"
+publish = false
+# The module links packages/pqolm and the series' glue (AGPL-3.0-only) with
+# upstream's Apache-2.0 crates; the combined artefact is AGPL-3.0-only
+# (README, "The browser binding").
+license = "AGPL-3.0-only"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+# x-hybrid-olm on the binding turns it on in matrix-sdk-crypto and
+# matrix-sdk-indexeddb too (wasm patch 0002); it must be on whenever the
+# crypto crate's is (README, "Rules for anyone building with the feature").
+matrix-sdk-crypto-wasm = { path = "../.upstream/matrix-sdk-crypto-wasm", features = ["x-hybrid-olm"] }
+# The same crate the binding builds (patched below), for the types the
+# additions name; its features are the binding's.
+# experimental-encrypted-state-events: named because src/lib.rs writes the
+# field it adds to RoomSettings; the binding turns it on anyway.
+matrix-sdk-crypto = { git = "https://github.com/matrix-org/matrix-rust-sdk", default-features = false, features = ["js", "experimental-encrypted-state-events"] }
+# For the decrypted event's verification state and shields (src/lib.rs,
+# decryptRoomEventChecked); the binding's own dependency, patched below.
+matrix-sdk-common = { git = "https://github.com/matrix-org/matrix-rust-sdk", default-features = false, features = ["js"] }
+# The panic hook upstream's start function installs, called first so that
+# ours wraps it (src/lib.rs, "A panic").
+console_error_panic_hook = "0.1.7"
+js-sys = "0.3.105"
+ruma = "0.18.0"
+serde_json = "1.0.151"
+wasm-bindgen = "0.2.128"
+wasm-bindgen-futures = "0.4.78"
+
+# Upstream's release profile for the binding. Profiles are read from the
+# top crate only, so it is repeated here; build.sh runs wasm-opt as
+# upstream's package metadata and scripts/build.sh do.
+[profile.release]
+opt-level = "z"
+codegen-units = 1
+lto = true
+
+# As wasm patch 0001 does for the binding: every matrix-rust-sdk crate from
+# the patched sibling checkout.
+[patch."https://github.com/matrix-org/matrix-rust-sdk"]
+matrix-sdk-common = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-common" }
+matrix-sdk-crypto = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-crypto" }
+matrix-sdk-indexeddb = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-indexeddb" }
+matrix-sdk-qrcode = { path = "../.upstream/matrix-rust-sdk/crates/matrix-sdk-qrcode" }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[workspace]
