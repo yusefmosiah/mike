@@ -27,6 +27,7 @@ import {
     OperatorFactsList,
 } from "@/app/components/public/PublicPage";
 import { LEGAL_TEXT_UPDATED } from "@/app/lib/publicSite";
+import { SENTRY_ADDRESS_SENTENCE } from "@/app/components/public/sentryAddress";
 
 const PAGES = {
     privacy: [PrivacyPage, privacyMetadata],
@@ -190,8 +191,51 @@ describe("the public pages", () => {
         expect(text).toContain(
             "Unless the organisation that runs this server has turned this off or chosen its own service, the browser app, the server and the Word add-in send error reports to the software makers' account at Sentry, a service in the United States.",
         );
-        expect(text).toContain("Sentry sees the network address that sent them");
         expect(text).toContain("Error reports, unless turned off, go to the United States.");
+        // The address clause, pinned word for word (a reversal fails here),
+        // and printed from the one constant that changes with the tunnel fix.
+        expect(SENTRY_ADDRESS_SENTENCE).toBe(
+            "Sentry receives the network address of the device that caused the report: from the Word add-in directly, and from the browser app through this server, which passes your address on. Reports from the server itself carry this server's address.",
+        );
+        expect(text).toContain(SENTRY_ADDRESS_SENTENCE);
+        // Scrubbing is claimed for the report's contents only.
+        expect(text).toContain("Before a report is sent, its contents are stripped of document text");
+        expect(text).not.toMatch(/request details are removed/i);
+    });
+
+    it("claims encryption in transit only where HTTPS is served", async () => {
+        await renderPage("privacy");
+        const inTransit = sentences().filter((sentence) => /in transit/.test(sentence));
+        expect(inTransit).toEqual([
+            "Where the organisation that runs this server serves this site over HTTPS, as it should, connections to it are encrypted in transit.",
+        ]);
+    });
+
+    it("prints the operator's retention for logs and backups, or says it is missing", async () => {
+        await renderPage("privacy");
+        const item = () =>
+            sentences().filter((sentence) => sentence.startsWith("Server logs and backups"));
+        expect(item()).toEqual([
+            "Server logs and backups, kept for periods the organisation that runs this server sets.",
+        ]);
+        expect(screen.getByTestId("retention").textContent).toBe(
+            "How long backups and logs are kept is not configured on this server yet.",
+        );
+        document.body.innerHTML = "";
+        vi.stubEnv("PUBLIC_SITE_RETENTION", "Backups are kept for 35 days.");
+        await renderPage("privacy");
+        expect(screen.getByTestId("retention").textContent).toBe("Backups are kept for 35 days.");
+    });
+
+    it.each(NAMES)("%s invents no address while the contact is not configured", async (name) => {
+        await renderPage(name);
+        const missing = screen.queryAllByTestId("missing-contact");
+        for (const node of missing) {
+            expect(node.textContent?.replace(/\s+/g, " ")).toBe(
+                "(a contact address is not configured on this server yet; ask the person who gave you your account)",
+            );
+        }
+        expect(document.body.textContent).not.toMatch(/@/);
     });
 
     it("names the other hosts a person's device contacts", async () => {
@@ -201,7 +245,9 @@ describe("the public pages", () => {
             expect(text).toContain(host);
         }
         expect(text).toContain("Signing in sets a session cookie (stored in several parts when long)");
-        expect(text).toContain("Opening a password-protected published page sets a short-lived cookie for that page.");
+        expect(text).toContain(
+            "Opening a password-protected or members-only published page sets a cookie for that page that lasts up to 12 hours.",
+        );
     });
 
     it("has the sections a reviewer expects in the privacy policy", async () => {
@@ -235,14 +281,18 @@ describe("the public pages", () => {
 
     // Chat between people is not shipped: every sentence about it is
     // conditional. Sentences about the assistant's chats are not about it.
-    it.each(NAMES)("%s states chat between people only conditionally", async (name) => {
-        await renderPage(name);
+    it.each([...NAMES, "root" as const])("%s states chat between people only conditionally", async (name) => {
+        if (name === "root") {
+            vi.stubEnv("PUBLIC_SITE_ENABLED", "true");
+            render(await RootPage());
+        } else {
+            await renderPage(name);
+        }
         const offenders = sentences().filter(
             (sentence) =>
-                /\b(chat|messages?)\b/i.test(sentence) &&
-                !/assistant/i.test(sentence) &&
-                !/where chat( between people)? is turned on/i.test(sentence) &&
-                !ALLOWED_CHAT_SENTENCES.some((allowed) => sentence.startsWith(allowed)),
+                /\b(chats?|messages?)\b/i.test(sentence) &&
+                !/^Where chat( between people)? is turned on\b/.test(sentence) &&
+                !ALLOWED_CHAT_SENTENCES.has(sentence),
         );
         expect(offenders).toEqual([]);
     });
@@ -255,26 +305,38 @@ describe("the public pages", () => {
 });
 
 // Sentences that mention chat or messages and are not a present-tense claim
-// about chat between people, each with why. Anything new must be conditional
-// or be added here with a reason.
-const ALLOWED_CHAT_SENTENCES = [
-    "Chat between people", // a heading; the section's sentences are each conditional
-    "They stay on the recipients", // continues the conditional bullet before it
-    "This server also keeps the encrypted messages", // same bullet
-    "None of this can be recalled", // same bullet
-    "The people who make the software do not receive your documents or messages", // a negative claim
-    "The app also keeps unsent message drafts", // the assistant's composer
-    "Document text, messages, email addresses", // what error reports strip
-    "Messages you sent to other people stay on their devices", // true of any message, sent or not; deletion summary
-    "Encrypted messages already delivered stay on", // the reviewer's prescribed reporting text; true whenever any exist
-    "Records of activity: an audit log of chats", // the assistant's chats
-    "Deleting your account removes your account, documents, memory and the app's chat records", // the assistant's chats
-    "who is in which conversation", // a list under a conditional sentence
-    "each account", // same list
-    "conversation names", // same list
-    "chat addresses", // same list
-    "The operator of this chat server", // second sentence of the conditional paragraph
-];
+// about chat between people, matched exactly so nothing can be appended.
+// Anything new must start "Where chat … is turned on" or be added here with
+// a reason.
+const ALLOWED_CHAT_SENTENCES = new Set<string>([
+    // Headings: the sentences under them are each conditional.
+    "Chat between people",
+    "Chat between servers you trust",
+    // The landing page: says it is being built, not that it exists.
+    "Chat between people is being built to be end-to-end encrypted, and to connect only servers that have agreed to talk to each other.",
+    // The second sentence of the conditional paragraph before it.
+    "The operator of this chat server, and of any other server a conversation includes, can see:",
+    // A list item under that conditional sentence.
+    "chat addresses, server names and the network addresses that connect to the server.",
+    // Continue the conditional deletion bullet before them.
+    "This server also keeps the encrypted messages and uploaded files.",
+    // The reviewer's prescribed reporting text; true whenever any exist.
+    "Encrypted messages already delivered stay on recipients' devices.",
+    // True of any message sent to anyone; the deletion summary.
+    "Messages you sent to other people stay on their devices and on other servers.",
+    // A negative claim.
+    "The people who make the software do not receive your documents or messages; unless the organisation that runs this server has turned it off, they do receive error reports (below).",
+    // What error reports strip.
+    "Before a report is sent, its contents are stripped of document text, messages, email addresses and the details of the request that failed; they keep internal record numbers that only this server can link to a person.",
+    // The assistant's chats and composer, not chat between people.
+    "Access to documents and chats is limited to their owner and the people and organisations they share with.",
+    "Deleting your account removes your account, documents, memory and the app's chat records from this server.",
+    "Records of activity: an audit log of chats, documents, publications and organisation changes, including chat titles, your email, the model used and its cost.",
+    "The app also keeps unsent message drafts, some display preferences and, if you use in-browser voice, downloaded speech models in your browser's storage.",
+    "What you put in: uploaded documents and their text, generated documents, chats with the assistant, notes the assistant keeps as memory, and anything you publish at a link.",
+    "When you use the assistant, your messages and the documents and memory it needs are sent to the model provider configured for this server, or to the one whose key you added yourself.",
+    "Your documents, projects, memory, and the app's records of your chats with the assistant.",
+]);
 
 describe("OperatorFactsList", () => {
     it("prints exactly the not-configured text for every missing fact, and nothing invented", () => {

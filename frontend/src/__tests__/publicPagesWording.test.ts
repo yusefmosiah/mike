@@ -33,6 +33,7 @@ const ALLOWED_IMPORTS = new Set([
     "@/app/components/public/LandingPage",
     "@/app/components/public/PublicPage",
     "@/app/components/public/PublicShell",
+    "@/app/components/public/sentryAddress",
     "@/shared/ui/GlassCardUI",
     "@/shared/ui/PillButtonUI.styles",
     "@/shared/ui/TextButtonUI.styles",
@@ -67,12 +68,29 @@ describe("the public pages' source", () => {
 
     it("imports only from the allow-list", () => {
         const outside = SOURCES.flatMap(({ path, text }) =>
-            [...text.matchAll(/(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g)]
-                .map((match) => match[1] ?? match[2])
+            [
+                ...text.matchAll(
+                    /(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)|(?:^|\n)\s*import\s+["']([^"']+)["']|\brequire\(\s*["']([^"']+)["']\s*\)/g,
+                ),
+            ]
+                .map((match) => match[1] ?? match[2] ?? match[3] ?? match[4])
                 .filter((source) => !ALLOWED_IMPORTS.has(source))
                 .map((source) => `${path}: ${source}`),
         );
         expect(outside).toEqual([]);
+    });
+
+    it("never writes the product's current name or slug literally", () => {
+        // The brand guard looks for former names in text people see; this
+        // also keeps the current ones out of the public pages' source, which
+        // must read the name from the brand setting.
+        const brand = JSON.parse(
+            readFileSync(resolve(APP, "../../../packages/brand/brand.json"), "utf8"),
+        ) as { name: string; slug: string };
+        const hits = SOURCES.filter(
+            ({ text }) => text.includes(brand.name) || text.toLowerCase().includes(brand.slug.toLowerCase()),
+        ).map(({ path }) => path);
+        expect(hits).toEqual([]);
     });
 
     it("makes no request of its own", () => {

@@ -8,6 +8,7 @@ import { connection } from "next/server";
 import {
     BulletList,
     ContactAddress,
+    NOT_CONFIGURED,
     OperatorFactsList,
     PublicPage,
     PublicSection,
@@ -15,6 +16,7 @@ import {
     operatorSubject,
 } from "@/app/components/public/PublicPage";
 import { publicLinkClassName } from "@/app/components/public/PublicShell";
+import { SENTRY_ADDRESS_SENTENCE } from "@/app/components/public/sentryAddress";
 import {
     LEGAL_TEXT_UPDATED,
     publicPageMetadata,
@@ -96,7 +98,11 @@ export default async function PrivacyPage() {
                     <li>
                         <Lead>Server logs and backups</Lead>, kept for periods{" "}
                         {who} sets. Used to keep the service running and to
-                        recover from failures.
+                        recover from failures.{" "}
+                        <span data-testid="retention">
+                            {operator.retention ??
+                                `How long backups and logs are kept is ${NOT_CONFIGURED}.`}
+                        </span>
                     </li>
                 </BulletList>
             </PublicSection>
@@ -105,11 +111,11 @@ export default async function PrivacyPage() {
                 <p>
                     Signing in sets a session cookie (stored in several parts
                     when long), needed to keep you signed in. Opening a
-                    password-protected published page sets a short-lived
-                    cookie for that page. The app also keeps unsent message
-                    drafts, some display preferences and, if you use in-browser
-                    voice, downloaded speech models in your browser&apos;s
-                    storage. There are no advertising or analytics cookies.
+                    password-protected or members-only published page sets a
+                    cookie for that page that lasts up to 12 hours. The app
+                    also keeps unsent message drafts, some display preferences
+                    and, if you use in-browser voice, downloaded speech models
+                    in your browser&apos;s storage. There are no advertising or analytics cookies.
                 </p>
                 <p>
                     The phone app asks for the microphone, the camera and your
@@ -129,13 +135,11 @@ export default async function PrivacyPage() {
                         off or chosen its own service, the browser app, the
                         server and the Word add-in send error reports to the
                         software makers&apos; account at Sentry, a service in
-                        the United States. Document text, messages, email
-                        addresses and request details are removed first.
-                        Reports keep internal record numbers that only this
-                        server can link to a person, and Sentry sees the network
-                        address that sent them: for the Word add-in that is
-                        yours, for the browser app and the server it is this
-                        server&apos;s.
+                        the United States. Before a report is sent, its contents
+                        are stripped of document text, messages, email addresses
+                        and the details of the request that failed; they keep
+                        internal record numbers that only this server can link
+                        to a person. {SENTRY_ADDRESS_SENTENCE}
                     </li>
                     <li>
                         <Lead>AI model providers.</Lead> When you use the
@@ -231,7 +235,8 @@ export default async function PrivacyPage() {
 
             <PublicSection title="Security">
                 <p>
-                    Connections to this server are encrypted in transit.
+                    Where {who} serves this site over HTTPS, as it should,
+                    connections to it are encrypted in transit.
                     Passwords are stored only as hashes, and a second sign-in
                     factor can be added. Session cookies cannot be read by
                     scripts in the page. Access to documents and chats is

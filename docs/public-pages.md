@@ -50,7 +50,7 @@ the root `.env` (`docker-compose.yml`, the `frontend` service).
 | `PUBLIC_SITE_POSTAL_ADDRESS` | none | Optional. |
 | `PUBLIC_SITE_RETENTION` | none | How long backups and logs keep data after an account is deleted, in the operator's words; printed on `/delete-account`. |
 | `PUBLIC_SITE_URL` | none | The public pages' own address (an `http(s)` origin). It becomes their canonical and link-preview URL. Unset, they name no address at all: the root layout's link previews point at the brand's `website`, which is not this install's, so the public pages replace them. Other pages are unchanged. |
-| `GOTRUE_DISABLE_SIGNUP` | `false` | Not a new setting: the auth service's own. Compose hands the same value to the frontend (`docker-compose.yml`), so the landing page says "Accounts are given out by" the operator only when it is `true`. A frontend run outside Compose must be given it too, or the pages treat sign-up as open. |
+| `GOTRUE_DISABLE_SIGNUP` | `false` | Not a new setting: the auth service's own. Compose hands the same value to the frontend (`docker-compose.yml`), so the landing page says "Accounts are given out by" the operator only when it is `true`. A frontend run outside Compose must be given it too, or the pages treat sign-up as open. The frontend reads only `true` (any case) as closed, while the auth service also accepts `1`, `t` and `T`; a mismatch errs safe, because the pages then describe sign-up as open. |
 
 When an operator fact is missing, the pages say so in plain words ("not
 configured on this server yet") and describe the operator as "the
@@ -88,7 +88,10 @@ sources are listed above.
 
 ## How the root decides
 
-`frontend/src/proxy.ts` runs for `/` only, before anything renders. With the
+`frontend/src/proxy.ts` acts on `/` only, before anything renders. Next
+compiles a `"/"` matcher to also match `/index` and its data variants and has
+no exact form, so the function itself passes every other path through
+untouched (`/index` still answers 404, as before). With the
 setting off it answers `307` with `Location: /assistant` for every visitor,
 signed in or not; the app then sends a signed-out visitor to sign in. On
 `main` before this change the root page was prerendered at build time and
@@ -161,6 +164,10 @@ pages go live (also listed as owner acts in
 7. Not knowingly hold children's data (Privacy, "Children").
 8. Say which model, search, speech and mail providers are used and what
    transfer safeguards apply, when asked (Privacy, "Transfers").
+9. Make true that the server is run "for its own people and the clients it
+   works with" (landing page, Terms intro): while sign-up is open anyone can
+   create an account, so only the operator, by closing sign-up or closing
+   unintended accounts, can keep that sentence true.
 
 ### For counsel
 
@@ -178,8 +185,11 @@ for review:
 - transfer mechanisms for the United States error reports and for providers
   the operator chooses;
 - the retention periods the operator sets (`PUBLIC_SITE_RETENTION`);
-- the security paragraph: "encrypted in transit" holds where the operator
-  serves HTTPS (the app enforces it with `NODE_ENV=production`);
+- the security paragraph, which says connections are encrypted in transit
+  only "where" the operator serves HTTPS (the app requires HTTPS public URLs
+  with `NODE_ENV=production`);
+- the error-report address sentence, which will change when the
+  `/monitoring` tunnel fix lands (`SENTRY_ADDRESS_SENTENCE`);
 - the age statement in "Children";
 - the Terms' governing law (`PUBLIC_SITE_JURISDICTION`), warranty and
   liability wording.
