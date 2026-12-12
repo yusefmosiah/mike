@@ -25,7 +25,7 @@ the irreversible set is: each item there waits for an owner decision.
 | --- | --- | --- |
 | `name` | Display name, everywhere a person reads it | Changes it |
 | `slug` | Lowercase identifier (`[a-z][a-z0-9-]*`) | Changes it |
-| `formerNames` | Every earlier name, sorted; the leak guards keep them out | Adds the old name, drops the new one |
+| `formerNames` | Every earlier name, sorted; the leak guards keep them out, and prose that still carries one fails `brand:check` | Adds the old name; renaming back to a former name takes that one off |
 | `emailSenderName` | Sign-in email sender | Follows the name if it was the name; `--email-sender-name` sets it |
 | `urlScheme` | The phone apps' `scheme://` | Only with `--url-scheme`; refused once `identifierStatus` is `"published"` |
 | `identifierStatus` | `"placeholder"` until an app is published | Never |
@@ -49,14 +49,21 @@ How the surfaces get the name:
   (ProviderName, DisplayName, ribbon group and button labels), the add-in's
   `commands.html` and `taskpane/index.html` (titles), and
   `docker-compose.yml` (`GOTRUE_SMTP_SENDER_NAME`).
-- **Prose** rewritten by `npm run brand:rename` (`packages/brand/prose.mjs`):
-  the old display name, as a whole word, in the Markdown of the root
-  documents, `docs/*.md` and the app READMEs, and in whole-line comments in
-  `frontend/src`, `backend/src`, `word-addin/src`, `desktop/src`,
-  `mobile/scripts`, `mobile/plugins` and `scripts/`. Within a line it skips
-  code spans, URLs, link targets and HTML tags; it skips fenced code,
-  quoted lines (`>`, the owner's words), and "upstream Mike" (the project this
-  fork came from). It never touches `goals/`, `docs/reports/`,
+- **Prose** rewritten by `npm run brand:rename`, and by `npm run brand:sync`
+  for prose that arrives later (`packages/brand/prose.mjs`): every former
+  name (the old one included), as a whole word, becomes the current name in
+  the Markdown of the root documents, `docs/*.md` and the app READMEs, and in
+  comments that begin a line in `frontend/src`, `backend/src`,
+  `word-addin/src`, `desktop/src`, `mobile/scripts`, `mobile/plugins` and
+  `scripts/`. `npm run brand:check` fails while any such prose remains, so a
+  branch written before a rename cannot bring the old name back unnoticed.
+  In Markdown it skips fenced code, quoted lines (`>`, the owner's words),
+  inline code spans (also when they wrap across lines: quoted program output
+  stays as the program prints it), URLs, link targets, HTML tags, and
+  "upstream Mike" (the project this fork came from). In source files a
+  conservative tokenizer finds the comments, so a line inside a string,
+  template literal or regular expression that looks like a comment is never
+  changed, nor is a comment after code on the same line. It never touches `goals/`, `docs/reports/`,
   `docs/test-evidence/`, `docs/incidents/`, any file with a date in its
   name, `reports/`, `research_notes/`,
   `docs/vpn-wireguard-research-2026-10-30.md`, this page,
@@ -108,8 +115,20 @@ Options: `--url-scheme <scheme>` to change the phone apps' scheme (only
 while `identifierStatus` is `"placeholder"`), `--email-sender-name <name>`
 when the sender should differ from the name. The command refuses, changing
 nothing, when a value is invalid (each problem is named), or when the
-protocol code already contains the new name or slug as a word (class F). It
-is idempotent: running it again prints no changes.
+protocol code (`PROTOCOL_PATHS` in `packages/brand/rename.mjs`, a missing
+path skipped) already contains the new name, slug or scheme anywhere, even
+inside a word, in any casing: the same substring rule as the Rust guard
+`packages/pqolm/tests/labels.rs`, so a short name such as "olm" is refused
+here instead of failing that guard later (class F). It is idempotent:
+running it again prints no changes.
+
+**Undoing a rename.** A rename that never shipped (a trial, or one reverted
+before merging) is undone exactly with git: `git revert` (or drop) the
+rename commit. Running the rename back instead restores every generated file
+and all prose, but leaves the trial name in `formerNames` (renaming back
+only takes the restored name off the list): a name that was in the tree
+stays guarded, because text carrying it may still arrive from other
+branches. `brand:test` checks both halves of that.
 
 After applying it prints what it left, grouped by class, for example:
 
@@ -183,8 +202,11 @@ Not centralised yet, and why:
 | Item | Why it is left |
 | --- | --- |
 | The logo mark (the glass asterisk) and the Mac/phone icons | Images, not text; the mark carries no name. A new mark is a design task |
+| The link-preview image `frontend/public/link-image.jpg` (and its copy `docs/assets/link-image.jpg`, the README banner) | The picture shows the old wordmark. An owner asset to replace; not generated here |
+| The link preview's `url` `https://app.mikeoss.com` (`frontend/src/app/layout.tsx`) | A domain (class E); changes with the website |
+| The workstation path `~/mike` in the agent's tool descriptions (`toolSchemas.ts`) | A real path inside the workstation VMs (class D, below); the agent reads it, people rarely do |
 | GoTrue email templates and subjects | GoTrue's built-in templates are used; they do not name the product. Custom templates would read `brand.json` the same way |
-| Operator log lines naming the product (`backend/src/index.ts`, `worker.ts`, `privateMode.ts`, `observability/sentry.ts`, workflow catalog sync) | Read by operators, not users; the leak guard allows these files. They can read `BRAND.name` when convenient |
+| Operator text not yet centralised: log lines naming the product in `backend/src/index.ts`, `worker.ts`, `processLifecycle.ts`, `privateMode.ts` and `jobs/syncWorkflows.ts` | Read by operators, not users; the leak guard allows these files. They can read `BRAND.name` when touched. (The Sentry boot line now reads it, the workflow-archive errors no longer name the product, and the export downloads are named from `slug`.) |
 | Staging's `GOTRUE_SMTP_ADMIN_EMAIL` (`staging@choir-ip.com`) and local `admin@mike.local` | Sender addresses are domains (class E) or local-only |
 
 **C. Internal, safe to rename by script** — prose in documentation and
@@ -226,8 +248,9 @@ names in all three). `brand:rename` refuses a name these already contain.
 ## 4. Safe and automated, versus irreversible or costly
 
 **Safe and automated**: classes A, B and C. `brand:rename`, `brand:sync`,
-`brand:check`. Reverting is another rename (tested to round-trip
-byte-for-byte).
+`brand:check`. Undoing a shipped rename is another rename (every file
+restored; the undone name stays in `formerNames`); undoing a trial is a git
+revert (section 2).
 
 **Irreversible or costly**: each needs an owner act, and none exists yet
 unless stated.
@@ -239,7 +262,7 @@ unless stated.
 | Mac bundle id (`desktop.appId`, today `com.yusefmosiah.mike`; the Catalyst app uses `mobile.appId`) | Notarization, sandbox container, Keychain | Sandbox data and sign-in lost | Choose with the iOS id |
 | APNs topic | The bundle id | Push stops | Follows the bundle id |
 | Associated domains, universal links | `apple-app-site-association` on the domain, entitlements | Links open the browser instead of the app | Choose the domain; publish the file |
-| Custom URL scheme (`urlScheme`) | Links people hold | Old links stop opening the app | Once published, keep the old scheme registered beside a new one (both configure scripts would list two) |
+| Custom URL scheme (`urlScheme`, today the placeholder `scripta`) | Links people hold | Old links stop opening the app | A scheme that contains the product's name has to change again at the next rename. Choose the permanent scheme with the final bundle id (station S10) and make it name-free; until then `scripta` is a placeholder. Once published, keep any old scheme registered beside a new one (both configure scripts would list two) |
 | OAuth consent screens and redirect URIs (Google, Slack, Microsoft) | Provider consoles: app name, logo, verified domain | Consent shows the old name; a changed redirect URI fails sign-in until re-registered | Rename the consent screen; re-verify if Google requires |
 | Domain names, TLS, pinned hostnames | DNS, certificates, Caddy, `allowNavigation` in the apps, GoTrue `SITE_URL` and allow lists | Sessions, links and email links break | Buy or choose; migrate with redirects |
 | `website` (`https://mikeoss.com`) and `sourceUrl` (`github.com/yusefmosiah/mike`) | Public links; the AGPL offer of source | A dead link breaks the source offer | Change in `brand.json` only when the new site or repository exists |
@@ -272,6 +295,12 @@ changing them risks data and sessions for nothing. If one must change:
 - [ ] Apply; commit the command's output on its own.
 - [ ] `brand:check`, `brand:test`, the leak guard, `npm run verify`, and the
       app builds this machine can run (section 2).
+- [ ] The Mac app: a rename keeps its settings and session, because the
+      data folder is `desktop.dataDirName` and its cookies are not
+      encrypted (Electron's `cookie_encryption` fuse is off). If that fuse
+      is ever turned on, Electron's keychain key is named after the app
+      ("<name> Safe Storage"), and a rename would sign everyone out once
+      unless `app.setName()` keeps the old name; check before renaming.
 - [ ] Decide each class-E item that the new name affects (usually none
       until apps are published); never change a published identifier.
 - [ ] `website`, `sourceUrl`, `title`: change by hand only when the owner
@@ -304,6 +333,12 @@ Deliberately not changed:
   happen again when the owner chooses the final id. So they stay until that
   decision, which is the owner's.
 - `desktop.dataDirName` `Mike`: the Mac app's settings and session folder.
+  Installed Mac builds keep their server and stay signed in: the folder is
+  unchanged and Electron 44 stores the cookies unencrypted by default (its
+  `cookie_encryption` fuse, which the release config does not enable); the
+  app does not use `safeStorage`. Read from Electron v44.7.0's
+  `electron_browser_main_parts.cc` and `build/fuses/fuses.json5`; not
+  exercised on a packaged build.
 - `title` (`private ai stack`), `description`, `website`
   (`https://mikeoss.com`) and `sourceUrl`
   (`https://github.com/yusefmosiah/mike`): no new site or repository exists.

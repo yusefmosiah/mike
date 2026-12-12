@@ -25,7 +25,7 @@ decisions it lists.
 | --- | --- |
 | `name` | The name people see: the logo, the agent's prompt, generated files' author, the authenticator-app entry, the name connectors see when you sign in to them, the built-in workflows' author, the phone and Mac apps' names, the Word add-in's name, page titles. At most 30 characters; no quotes, `<`, `>` or `&` |
 | `slug` | The name as a lowercase identifier (`[a-z][a-z0-9-]*`). Today only the guards read it: the protocol packages must not contain it |
-| `formerNames` | Every name the product had before, sorted. A rename adds the old name; the leak guards keep all of them, and the current name, out of text people see and out of protocol code |
+| `formerNames` | Every name the product had before, sorted. A rename adds the old name (renaming back to a former name takes it off); the leak guards keep all of them, and the current name, out of text people see and out of protocol code, and `brand:check` fails while allow-listed prose still carries one |
 | `title` | The browser tab and link-preview title |
 | `description` | The page description and link previews |
 | `website` | Where the logo links in production |
@@ -42,8 +42,8 @@ decisions it lists.
 one, naming each field). The scripts:
 
 ```bash
-npm run brand:sync                    # write the generated surfaces
-npm run brand:check                   # fail if one is out of date (CI runs this)
+npm run brand:sync                    # write the generated surfaces; bring prose with a former name up to date
+npm run brand:check                   # fail if a surface is out of date or prose carries a former name (CI runs this)
 npm run brand:test                    # the scripts' tests and the brand guards (CI runs this)
 npm run brand:rename -- --name "New" --slug new [--url-scheme new] [--dry-run]
 ```
