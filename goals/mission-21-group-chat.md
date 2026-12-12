@@ -403,8 +403,8 @@ owner_rulings:
 now:
   status: working
   slice: "On main: S1; S2; S3.0-S3.6 (hybrid-only crypto core); S3.7a-b WASM binding crate (merge f56f573d; 1,693 lines inside upstream of 2,000); S4 local two-home harness with token sign-in proved; the identity bridge backend (off by default). In review: S3.7c compare-and-swap head slot (first seat passed and found a safety regression across two builds; second seat on measurements still out) and S3.7d TypeScript crypto driver (first seat sent it back: the replay map's eviction can hide genuine messages; second seat still out). Not started: S3.7e-f, S3.8, S3.9, S5-S10. Owner approved pushing main on 2026-12-11."
-  source_ref: "main f56f573d plus the rulings commit; being pushed to origin/main (was 4f1316b0)"
-  deploy_identity: unknown
+  source_ref: "origin/main 73f666f7f4b8b2d93517a409fa331fb527ecd149 (pushed 2026-12-11)"
+  deploy_identity: "staging: commit 73f666f7 (Deploy staging run 48918751728, 2026-12-12T02:22Z, success incl. its public-site check). The chat bridge and the crypto feature are off there; no Matrix homeserver is deployed."
   candidate:
     id: none
     state: none
@@ -436,7 +436,7 @@ now:
   belief:
     believed_state: "The patched crypto core is hybrid-only behind an off-by-default feature and has a browser binding usable from JavaScript; the identity bridge's backend can create chat accounts, mint 60-second login tokens, remove devices, close a chat account before account deletion and find colleagues, and is off by default; nothing yet lets a person send a message, because no client exists. Each landed package was reviewed by independent seats and re-verified by the orchestrator on main. None had a CI receipt before the first push."
     main_uncertainty: "Containment headroom: 1,358 lines inside upstream of 2,000, with refusals and trust (S3.6) and both bindings (S3.7, S3.8) to come; builder and two reviewers estimate 1,850-2,450 if the bindings are patched in place, so the bindings must live in thin crates of ours (D-CONTAINMENT default). Unproven: IndexedDB compare-and-swap in Firefox; a cross-process or cross-tab lock (three writers on one store lose syncs to contention, nothing accepted twice); per-sync cost of rewriting the whole account record."
-    next_observation: "The first push of main: the gating CI workflow and the staging deploy of the existing app, and the first runs of the three new non-gating workflows (pqolm, matrix-crypto, matrix-local), none of which has run before."
+    next_observation: "The matrix-crypto workflow on Linux after its accounting is made platform-aware (first run 48917739317 failed: upstream has Linux-only tests, so the Mac-measured baselines did not match; nothing after that step has run on a runner yet)."
   blocker_or_risk: "Owner gates still closed: staging Matrix homeserver provisioning and any spend (S9); the name, store records, identifiers and domain (S10); an email sender for identity resets; an independent cryptography audit before any 'post-quantum' wording. Risks: the new CI workflows are unproven; the frontend build has stopped on a Next.js security-advisory notice on first run on the build Mac; the existing app's own account routes have no recency check (outside this mission)."
   next_action: "Run the full verify on main, push, watch CI and the staging deploy. Then: decide S3.7c (keep the head slot with a written contract, or drop it) on the second seat's measurements; send S3.7d its fix round (replay map, call timeout); S3.7e-f; S5 web client on the crypto interface; S8 public pages and safety minimum per docs/app-store-readiness.md."
 
@@ -448,9 +448,9 @@ receipts:
       - "npm run verify -- backend --workers 2: exit 0 at 8a33267a (orchestrator rerun) and again at d14047c4"
       - "Builder confirmed new tests fail on pre-fix streaming.ts (15 engine + 4 route shared-audience tests)"
       - "Independent one-seat review of frozen 8a33267a (Opus 5.5): pass with non-blocking findings. Adopted: finding 1 (approval answered after sharing) fixed in d14047c4. Deferred to the owner: vault tools and personalisation in owner-sent shared turns; background subagent started privately before a share; computer-tool name list nit."
-      - "Not yet: pushed_commit, ci, deploy (push to main triggers CI and the staging app deploy; awaiting word)"
+      - "Pushed in origin/main 73f666f7 (2026-12-11). CI run 48917739393: success. Deploy staging run 48918751728: success. Deployed acceptance on staging: not run (no shared-audience drill has been done against staging)."
     rollback_ref: "git revert d14047c4 8a33267a"
-    disposition: "landed locally; proved pending push + CI"
+    disposition: "landed, pushed, CI green"
   - id: S2
     boundary: implement
     identity: "main e6a897ce (7db3c249 packages/pqolm at spec revision 3, 8fa79914 CI wiring, e6a897ce review fix); local, not pushed"
@@ -459,9 +459,9 @@ receipts:
       - "80 NIST ACVP + 575 Wycheproof ML-KEM vectors (upstream blob hashes confirmed by the reviewer); 16 handshake vectors (8 Rust-made, 8 Go-made, all four LR/FB combinations) equal across native Rust, WASM and Go; 22 negative vectors; 81 native + 20 WASM tests"
       - "D-HANDSHAKE-V21 default applied: one byte FB bound after OTK_B; session algorithm and derivation label bumped to x.olm-mlkem768.v3; x.mlkem768 and x.megolm.v1.aes-sha2.olm-mlkem768 unchanged; no freshness timestamp"
       - "Independent one-seat review of frozen d6c9cedd (Opus 5.5): pass with non-blocking findings. Adopted: WASM create_inbound failing after keys were spent (e6a897ce). Deferred to S3: PrekeyStore has no persistence/pickle and its fallback-key record is a second source of truth beside the vodozemac account; two-phase accept; run one vector through create_outbound/create_inbound with injected randomness; use the SDK's canonical JSON. Deferred nits: per-file Wycheproof valid/invalid counts; one missing nothing-spent snapshot; seed copies on map growth."
-      - "Not yet: pushed_commit, ci (.github/workflows/pqolm.yml has never run). Not an independent cryptographic audit."
+      - "Pushed in origin/main 73f666f7 (2026-12-11). pqolm workflow run 48917739463: success (its first run). Not an independent cryptographic audit."
     rollback_ref: "git revert e6a897ce 8fa79914 7db3c249"
-    disposition: "landed locally; proved pending push + CI"
+    disposition: "landed, pushed, CI green"
 ---
 
 # Mission 21: Federated Encrypted Human Group Chat & Addressable Artifact Threads
