@@ -70,7 +70,7 @@ if (which === "content") {
     await assert.rejects(b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", "{}"), stoppedError);
     await assert.rejects(b.encryptStateEventChecked(A.m, ROOM, "m.room.topic", "", "{}"), stoppedError);
     await assert.rejects(b.hybridPrekeyHealth(A.m), stoppedError);
-    await assert.rejects(b.hybridRetireAfterRestore(A.m), stoppedError);
+    await assert.rejects(b.hybridRetireAfterRestore(A.m, { force: true }), stoppedError);
     await assert.rejects(b.hybridGetRoomEncryption(A.m, ROOM), stoppedError);
     await assert.rejects(b.hybridSetRoomEncryption(A.m, "!other:a.test"), stoppedError);
     const settings = new b.DecryptionSettings(b.TrustRequirement.Untrusted);

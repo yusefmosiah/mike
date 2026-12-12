@@ -130,13 +130,22 @@ test("decryptRoomEventChecked: the plaintext, the hybrid algorithm and upstream'
     const { A, B } = await talking();
     const event = await A.encrypt(ROOM, "which algorithm", "$3");
     const r = await decryptChecked(B, event);
-    assert.deepEqual(keysOf(r), ["algorithm", "decrypted"]);
+    assert.deepEqual(keysOf(r), [
+        "algorithm", "decrypted", "messageIndex", "senderCurve25519Key", "sessionId", "shieldLax", "shieldStrict", "trust",
+    ]);
     assert.equal(r.algorithm, b.hybridRoomAlgorithm());
     assert.equal(JSON.parse(r.decrypted.event).content.body, "which algorithm");
     assert.equal(r.decrypted.sender.toString(), ALICE.user);
     assert.equal(r.decrypted.senderDevice.toString(), ALICE.device);
-    // Alice's device is signed by Alice, whose identity Bob pinned: no warning.
-    assert.equal(r.decrypted.shieldState(false).color, b.ShieldColor.None);
+    // Alice's device is signed by Alice, whose identity Bob pinned, not verified.
+    assert.equal(r.trust, "unverified-identity");
+    assert.deepEqual(r.shieldLax, { color: "none", code: null, message: null });
+    assert.equal(r.shieldStrict.color, "red");
+    assert.equal(r.shieldStrict.code, "UnverifiedIdentity");
+    assert.equal(r.decrypted.shieldState(true).color, b.ShieldColor.Red, "the same as upstream's own shield");
+    assert.equal(r.sessionId, event.content.session_id);
+    assert.equal(r.messageIndex, 0);
+    assert.equal(r.senderCurve25519Key, A.m.identityKeys.curve25519.toBase64());
     await alive(B);
 });
 
@@ -165,21 +174,162 @@ test("decryptRoomEventChecked refuses what did not decrypt and what is not hybri
     await alive(B);
 });
 
-test("decryptRoomEventChecked on a spoofed sender: it decrypts, and the shield state says so", async () => {
+test("decryptRoomEventChecked refuses a spoofed sender, whatever the trust requirement", async () => {
     const { A, B } = await talking();
     const event = await A.encrypt(ROOM, "who sent this", "$5");
-    // The outer event claims another sender; the room key is Alice's.
-    const spoofed = structuredClone(event);
-    spoofed.sender = "@mallory:evil.test";
-    const r = await decryptChecked(B, spoofed);
-    assert.equal(r.algorithm, b.hybridRoomAlgorithm(), "the room key is hybrid, so the label stands");
-    assert.equal(r.decrypted.sender.toString(), "@mallory:evil.test", "upstream reports the claimed sender");
-    // ...but no device of that sender holds the room key: warned, both ways.
-    for (const strict of [false, true]) {
-        const shield = r.decrypted.shieldState(strict);
-        assert.equal(shield.color, b.ShieldColor.Red, `strict ${strict}: ${shield.message}`);
+    const mismatch = (e) => {
+        assert.equal(e.name, "SenderMismatchError", `${e?.name}: ${e?.message ?? e?.description}`);
+        return true;
+    };
+    // Another user, and the reader's own id (upstream returns that one with no device).
+    for (const sender of ["@mallory:evil.test", BOB.user]) {
+        for (const trust of [b.TrustRequirement.Untrusted, b.TrustRequirement.CrossSignedOrLegacy, b.TrustRequirement.CrossSigned]) {
+            const spoofed = { ...structuredClone(event), sender };
+            const r = b.decryptRoomEventChecked(B.m, JSON.stringify(spoofed), ROOM, new b.DecryptionSettings(trust));
+            if (trust === b.TrustRequirement.Untrusted) await assert.rejects(r, mismatch);
+            // A stricter requirement may already fail in upstream's decryption.
+            else await assert.rejects(r, (e) => e.name === "SenderMismatchError" || e.constructor?.name === "MegolmDecryptionError");
+        }
     }
+    // The real event still decrypts.
+    assert.equal((await decryptChecked(B, event)).trust, "unverified-identity");
     await alive(B);
+});
+
+test("decryptRoomEventChecked's trust: verified after verifying under a new room key, identity-changed after a reset", async () => {
+    const { hs, A, B } = await talking();
+    const before = await A.encrypt(ROOM, "before verifying", "$v1");
+    assert.equal((await decryptChecked(B, before)).trust, "unverified-identity");
+    // Bob verifies Alice's identity (signs her master key with his user-signing key).
+    const alice = await B.m.getIdentity(B.userId(ALICE.user));
+    await B.send(await alice.verify());
+    await B.m.updateTrackedUsers([B.userId(ALICE.user)]);
+    await B.sync([ALICE.user]);
+    await B.pump();
+    assert.equal((await B.m.getIdentity(B.userId(ALICE.user))).isVerified(), true);
+    // Upstream does not update a room key's trust once it has been used: the
+    // same event, and a new one under the same room key, stay unverified.
+    assert.equal((await decryptChecked(B, before)).trust, "unverified-identity");
+    assert.equal((await decryptChecked(B, await A.encrypt(ROOM, "same key", "$v1b"))).trust, "unverified-identity");
+    // A new room key, received after the verification: verified, no shield.
+    await A.m.invalidateGroupSession(new b.RoomId(ROOM));
+    await A.share(ROOM, [BOB.user]);
+    await B.sync([]);
+    const after = await A.encrypt(ROOM, "after verifying", "$v2");
+    const verified = await decryptChecked(B, after);
+    assert.equal(verified.trust, "verified");
+    assert.deepEqual([verified.shieldStrict.color, verified.shieldLax.color], ["none", "none"]);
+    // A third room key, received now but first used after the reset below.
+    await A.m.invalidateGroupSession(new b.RoomId(ROOM));
+    await A.share(ROOM, [BOB.user]);
+    await B.sync([]);
+    const third = await A.encrypt(ROOM, "under a key first used after the reset", "$v3");
+    // Alice resets her cross-signing identity: the verified identity changed.
+    const boot = await A.m.bootstrapCrossSigning(true);
+    const keys = JSON.parse(boot.uploadSigningKeysRequest.body);
+    Object.assign(hs.state, {
+        master: { ...hs.state.master, [ALICE.user]: keys.master_key },
+        selfSigning: { ...hs.state.selfSigning, [ALICE.user]: keys.self_signing_key },
+        userSigning: { ...hs.state.userSigning, [ALICE.user]: keys.user_signing_key },
+    });
+    hs.handle(b.RequestType, ALICE.user, ALICE.device, boot.uploadSignaturesRequest);
+    await B.sync([ALICE.user]);
+    await B.pump();
+    assert.equal((await B.m.getIdentity(B.userId(ALICE.user))).hasVerificationViolation(), true);
+    // A room key already used keeps the trust it had ("verified"); one first
+    // used now shows the change.
+    assert.equal((await decryptChecked(B, after)).trust, "verified");
+    const changed = await decryptChecked(B, third);
+    assert.equal(changed.trust, "identity-changed");
+    assert.equal(changed.shieldStrict.color, "red");
+    assert.equal(changed.shieldLax.color, "red");
+    await alive(B);
+});
+
+test("an unsigned device cannot get a room key to us: its share is refused", async () => {
+    // "unsigned-device" is in the trust type because upstream has it; in this
+    // build a device its owner has not signed shares nothing (the trust rule).
+    const hs = new Homeserver();
+    const { B } = await pair(b, hs, ALICE, BOB);
+    const A2 = await Client.open(b, hs, ALICE.user, "ALICE2");
+    await A2.pump();
+    await A2.m.updateTrackedUsers([A2.userId(ALICE.user), A2.userId(BOB.user)]);
+    await A2.pump();
+    await assert.rejects(A2.share(ROOM, [BOB.user]));
+    await rejectsNotShared(b.encryptRoomEventChecked(A2.m, ROOM, "m.room.message", "{}"));
+    await B.sync([ALICE.user]);
+    assert.equal(hs.takeInbox(BOB.user, BOB.device).length, 0, "nothing reached Bob");
+    await alive(B);
+});
+
+test("a replayed event decrypts again, with the same room key and message index reported", async () => {
+    const { A, B } = await talking();
+    const first = await A.encrypt(ROOM, "once", "$r1");
+    const replay = { ...structuredClone(first), event_id: "$r1-again", origin_server_ts: first.origin_server_ts + 60_000 };
+    const a = await decryptChecked(B, first);
+    const r = await decryptChecked(B, replay);
+    assert.equal(JSON.parse(r.decrypted.event).content.body, "once", "neither upstream nor this call refuses a replay");
+    assert.deepEqual([r.sessionId, r.messageIndex], [a.sessionId, a.messageIndex]);
+    // The next message has the next index: (sessionId, messageIndex) names a message.
+    const second = await decryptChecked(B, await A.encrypt(ROOM, "twice", "$r2"));
+    assert.deepEqual([second.sessionId, second.messageIndex], [a.sessionId, a.messageIndex + 1]);
+    await alive(B);
+});
+
+test("every addition refuses a non-string or oversized argument with a TypeError, and the module stays healthy", async () => {
+    const { A, B } = await talking();
+    const event = JSON.stringify(await A.encrypt(ROOM, "x", "$x"));
+    const settings = () => new b.DecryptionSettings(b.TrustRequirement.Untrusted);
+    const bad = [{}, 5, undefined, null, Symbol("s"), 5n, true];
+    // Each string parameter of each addition, in turn.
+    const calls = {
+        hybridSetRoomEncryption: [(v) => b.hybridSetRoomEncryption(A.m, v)],
+        hybridGetRoomEncryption: [(v) => b.hybridGetRoomEncryption(A.m, v)],
+        encryptRoomEventChecked: [
+            (v) => b.encryptRoomEventChecked(A.m, v, "m.room.message", "{}"),
+            (v) => b.encryptRoomEventChecked(A.m, ROOM, v, "{}"),
+            (v) => b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", v),
+        ],
+        encryptStateEventChecked: [
+            (v) => b.encryptStateEventChecked(A.m, v, "m.room.topic", "", "{}"),
+            (v) => b.encryptStateEventChecked(A.m, ROOM, v, "", "{}"),
+            (v) => b.encryptStateEventChecked(A.m, ROOM, "m.room.topic", v, "{}"),
+            (v) => b.encryptStateEventChecked(A.m, ROOM, "m.room.topic", "", v),
+        ],
+        decryptRoomEventChecked: [
+            (v) => b.decryptRoomEventChecked(B.m, v, ROOM, settings()),
+            (v) => b.decryptRoomEventChecked(B.m, event, v, settings()),
+        ],
+    };
+    for (const [name, positions] of Object.entries(calls)) {
+        for (const [i, call] of positions.entries()) {
+            for (const v of bad) {
+                await assert.rejects(call(v), TypeError, `${name} argument ${i + 1}: ${String(v)}`);
+            }
+        }
+    }
+    // Options that are not objects.
+    for (const v of [5, "x", Symbol("s"), true]) {
+        await assert.rejects(b.hybridSetRoomEncryption(A.m, "!o:a.test", v), TypeError);
+        await assert.rejects(b.hybridRetireAfterRestore(A.m, v), TypeError);
+    }
+    // Over the limits: refused before anything is copied into the module.
+    const huge = `{"body":"${"x".repeat(1 << 20)}"}`;
+    await assert.rejects(b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", huge), /longer than/);
+    await assert.rejects(b.decryptRoomEventChecked(B.m, huge, ROOM, settings()), /longer than/);
+    await assert.rejects(b.encryptRoomEventChecked(A.m, `!${"r".repeat(300)}:a.test`, "m.room.message", "{}"), /longer than/);
+    await assert.rejects(b.encryptStateEventChecked(A.m, ROOM, "m.room.topic", "k".repeat(65_537), "{}"), /longer than/);
+    // A machine that is not one: wasm-bindgen's own check throws, no trap.
+    for (const v of [{}, 5, undefined, null]) {
+        for (const call of [() => b.hybridPrekeyHealth(v), () => b.encryptRoomEventChecked(v, ROOM, "t", "{}")]) {
+            assert.throws(call, (e) => !(e instanceof WebAssembly.RuntimeError));
+        }
+    }
+    // Healthy, and working.
+    assert.equal(b.hybridModuleHealthy(), true);
+    const ok = await A.encrypt(ROOM, "after the bad arguments", "$y");
+    assert.equal((await B.decrypt(ROOM, ok)).body, "after the bad arguments");
+    await alive(A);
 });
 
 test("encryptRoomEventChecked and encryptStateEventChecked reject with no share, and the module lives on", async () => {
@@ -458,13 +608,22 @@ test("a classical Olm to-device event comes out undecryptable", async () => {
     assert.equal((await B.decrypt(ROOM, event)).body, "still hybrid");
 });
 
-test("retire after restore runs, is refused while keys wait for upload, and health follows", async () => {
+test("retire after restore: refused unless health asks or it is forced, refused while keys wait, and health follows", async () => {
     const hs = new Homeserver();
     const A = await Client.open(b, hs, ALICE.user, ALICE.device);
-    // Refused while the first upload is still waiting.
-    await assert.rejects(b.hybridRetireAfterRestore(A.m));
+    // Refused while the first upload is still waiting, even forced.
+    await assert.rejects(b.hybridRetireAfterRestore(A.m, { force: true }));
     await A.pump();
-    await b.hybridRetireAfterRestore(A.m);
+    // Health does not report needsRetirement: refused, so nothing in flight is lost.
+    assert.equal((await b.hybridPrekeyHealth(A.m)).needsRetirement, false);
+    const notNeeded = (e) => e.name === "RetirementNotNeededError" && /force: true/.test(e.message);
+    await assert.rejects(b.hybridRetireAfterRestore(A.m), notNeeded);
+    await assert.rejects(b.hybridRetireAfterRestore(A.m, {}), notNeeded);
+    await assert.rejects(b.hybridRetireAfterRestore(A.m, { force: false }), notNeeded);
+    await assert.rejects(b.hybridRetireAfterRestore(A.m, { force: "yes" }), TypeError);
+    assert.equal((await b.hybridPrekeyHealth(A.m)).waitingForUpload, false, "nothing was retired");
+    // A known restore: forced.
+    await b.hybridRetireAfterRestore(A.m, { force: true });
     // The new pair waits for upload; once sent, nothing is waiting.
     assert.equal((await b.hybridPrekeyHealth(A.m)).waitingForUpload, true);
     const before = hs.state.fallbackKeys[ALICE.user][ALICE.device]["x.mlkem768"].id;

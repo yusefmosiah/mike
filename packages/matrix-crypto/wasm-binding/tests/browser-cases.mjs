@@ -65,6 +65,22 @@ const cases = {
             const state = await outcome(b.encryptStateEventChecked(A.m, ROOM, "m.room.topic", "", content));
             passed.push(check(room.startsWith("rejected TypeError") && state.startsWith("rejected TypeError"), `content ${content} is refused with a TypeError (${room})`));
         }
+        // Non-string arguments: a TypeError, not a trap in wasm-bindgen's glue
+        // (which the panic hook would not see).
+        const settings = new b.DecryptionSettings(b.TrustRequirement.Untrusted);
+        for (const v of [{}, 5, undefined, null, Symbol("s")]) {
+            const results = await Promise.all([
+                outcome(b.encryptRoomEventChecked(A.m, v, "m.room.message", "{}")),
+                outcome(b.encryptRoomEventChecked(A.m, ROOM, v, "{}")),
+                outcome(b.encryptRoomEventChecked(A.m, ROOM, "m.room.message", v)),
+                outcome(b.encryptStateEventChecked(A.m, ROOM, "m.room.topic", v, "{}")),
+                outcome(b.decryptRoomEventChecked(B.m, v, ROOM, settings)),
+                outcome(b.hybridGetRoomEncryption(A.m, v)),
+                outcome(b.hybridSetRoomEncryption(A.m, v)),
+            ]);
+            passed.push(check(results.every((r) => r.startsWith("rejected TypeError")), `a ${typeof v} argument is refused with a TypeError by each call (${results.find((r) => !r.startsWith("rejected TypeError")) ?? "all seven"})`));
+        }
+        passed.push(check(b.hybridModuleHealthy(), "the module is healthy after them"));
         const event = await A.encrypt(ROOM, "after the refusals", "$1");
         passed.push(check((await B.decrypt(ROOM, event)).body === "after the refusals", "a checked encryption after them resolves, and Bob reads it"));
         passed.push(check(b.hybridModuleHealthy(), "the module is healthy"));
