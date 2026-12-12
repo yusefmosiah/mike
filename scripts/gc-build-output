@@ -1,0 +1,103 @@
+#!/usr/bin/env bash
+# Delete Rust build output left behind in idle worktrees of this repository.
+#
+# All cargo builds here go to one shared folder (AGENTS.md, "Build output"),
+# but a worktree made before that rule, a script given its own target
+# directory, or a plain `cargo build` inside a crate still leaves a private
+# target/ folder of 5 to 30 GB. A handful of those filled the disk twice.
+#
+#   scripts/gc-build-output              show what would be deleted
+#   scripts/gc-build-output --delete     delete it
+#   scripts/gc-build-output --hours 2    idle threshold (default 4)
+#   scripts/gc-build-output --shared     also clear the shared build folder
+#
+# It looks in the T3 worktrees of this repository (~/.t3/worktrees/<repo>),
+# in lanes made from it (~/Dev/lanes/<repo>-*), and in the primary checkout.
+# It only ever deletes folders named target/ under packages/ and the
+# .upstream/ clones' own target/ folders, and only in a tree where nothing
+# under packages/ (other than build output) and no git state has changed for
+# the threshold: a tree someone is working in is left alone. Sources, clones
+# of upstream, node_modules and everything else are never touched.
+set -euo pipefail
+
+hours=4
+delete=0
+shared=0
+while [ $# -gt 0 ]; do
+	case $1 in
+	--delete) delete=1 ;;
+	--hours) hours=$2; shift ;;
+	--shared) shared=1 ;;
+	-h | --help) sed -n '2,20p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+	*) echo "unknown argument $1 (--delete, --hours N, --shared)" >&2; exit 2 ;;
+	esac
+	shift
+done
+case $hours in '' | *[!0-9]*) echo "--hours needs a whole number" >&2; exit 2 ;; esac
+
+primary=$(cd "$(dirname "$0")/.." && pwd)
+repo=$(basename "$primary")
+minutes=$((hours * 60))
+
+free() { df -h /System/Volumes/Data 2>/dev/null | awk 'NR==2 {print $4}' || df -h "$HOME" | awk 'NR==2 {print $4}'; }
+
+trees=("$primary")
+for dir in "$HOME/.t3/worktrees/$repo"/* "$HOME/Dev/lanes/$repo"-*; do
+	[ -d "$dir/packages" ] && trees+=("$dir")
+done
+
+# A tree is idle when no tracked area that people edit, and no git state,
+# changed within the threshold. Build output and dependency folders do not
+# count as activity.
+idle() {
+	local tree=$1 recent gitdir
+	recent=$(find "$tree/packages" \
+		\( -name target -o -name node_modules -o -name .upstream -o -name dist \) -prune -o \
+		-type f -mmin "-$minutes" -print -quit 2>/dev/null)
+	[ -z "$recent" ] || return 1
+	gitdir=$(git -C "$tree" rev-parse --absolute-git-dir 2>/dev/null) || return 0
+	recent=$(find "$gitdir/HEAD" "$gitdir/index" "$gitdir/logs/HEAD" -mmin "-$minutes" -print -quit 2>/dev/null)
+	[ -z "$recent" ]
+}
+
+echo "free before: $(free)"
+total=0
+for tree in "${trees[@]}"; do
+	targets=$(find "$tree/packages" -maxdepth 4 -type d -name target -not -path '*/node_modules/*' -prune 2>/dev/null || true)
+	[ -n "$targets" ] || continue
+	if ! idle "$tree"; then
+		echo "busy  $tree (changed in the last $hours h): left alone"
+		continue
+	fi
+	while IFS= read -r target; do
+		[ -n "$target" ] || continue
+		size=$(du -sk "$target" 2>/dev/null | cut -f1)
+		total=$((total + size))
+		if [ "$delete" = 1 ]; then
+			rm -rf "$target"
+			echo "deleted $((size / 1024)) MB  $target"
+		else
+			echo "would delete $((size / 1024)) MB  $target"
+		fi
+	done <<<"$targets"
+done
+
+if [ "$shared" = 1 ]; then
+	root=${MIKE_CARGO_TARGET_DIR:-$HOME/.cache/mike-cargo-target}
+	if [ -d "$root" ]; then
+		size=$(du -sk "$root" | cut -f1)
+		total=$((total + size))
+		if [ "$delete" = 1 ]; then
+			rm -rf "$root"
+			echo "deleted $((size / 1024)) MB  $root (the next build is cold)"
+		else
+			echo "would delete $((size / 1024)) MB  $root (the next build is cold)"
+		fi
+	fi
+fi
+
+if [ "$delete" = 1 ]; then
+	echo "freed about $((total / 1024 / 1024)) GB; free after: $(free)"
+else
+	echo "would free about $((total / 1024 / 1024)) GB (run with --delete)"
+fi

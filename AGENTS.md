@@ -284,6 +284,34 @@ When changing dependencies, update the `package-lock.json` belonging to the
 affected package. Before handing off work, run `git diff --check`, inspect the
 diff for unrelated changes, and report which verification commands were run.
 
+## Build Output and Disk
+
+The Rust packages here (`packages/pqolm/`, `packages/matrix-crypto/`) produce
+5 to 30 GB of build output per target folder. Worktrees and helper agents each
+building into their own folder filled this machine's disk twice in one day.
+These rules apply to every person and agent, and belong in every helper
+agent's brief:
+
+1. **One build folder.** All cargo builds for this repository go to
+   `~/.cache/mike-cargo-target` (the build scripts default to it;
+   `MIKE_CARGO_TARGET_DIR` overrides it, and CI does). Never pass a
+   `--target-dir` or set `CARGO_TARGET_DIR` to a path inside a worktree or a
+   scratch directory, and do not run a bare `cargo build` inside a crate
+   without `CARGO_TARGET_DIR` set to the shared folder. Two builds at once
+   wait on cargo's lock; that is accepted.
+2. **No copies of the repository in `/private/tmp`** or any scratch
+   directory. When a helper needs its own tree, make it with `lane` from the
+   primary checkout (`cd ~/Dev/mike && git fetch && lane new <name> --base
+   origin/main`) and remove it with `lane rm <name>` when its branch lands or
+   is dropped. Do not run `git worktree add` by hand.
+3. **Clean up after yourself.** Before a helper finishes, it deletes the
+   build output and any tree it made, and says so in its report. Before
+   finishing a task, delete target folders in worktrees you are done with:
+   `scripts/gc-build-output` lists what idle worktrees hold and
+   `scripts/gc-build-output --delete` removes it.
+4. **Watch the disk.** Run `df -h /System/Volumes/Data` before starting a
+   build and after it. Under 60 GB free: stop, clean, and tell the owner.
+
 ## Branch Names
 
 Name branches after the change they contain, using a descriptive prefix such as
