@@ -407,3 +407,18 @@ test("fails closed on an allowlist entry without workspaces, before calling out"
         deepStrictEqual(requests, []);
     }
 });
+
+test("fails closed on an allowlist entry without a reason, before calling out", async () => {
+    // An excuse nobody wrote down cannot be judged when the advisory changes.
+    for (const reason of [undefined, "", "  "]) {
+        requests.length = 0;
+        respond = answerWithScopedAdvisory;
+        const result = await runGate(LOCKFILE_WITH_PACKAGES, {
+            allowlist: [{ ghsa: SCOPED_ADVISORY_ID, reason, workspaces: ["tooling-tree"] }],
+            workspace: "tooling-tree",
+        });
+        notStrictEqual(result.status, 0, `expected non-zero exit for ${JSON.stringify(reason)}`);
+        strictEqual(result.stderr.includes("a reason"), true);
+        deepStrictEqual(requests, []);
+    }
+});

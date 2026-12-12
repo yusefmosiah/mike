@@ -88,10 +88,17 @@ Needs Node.js 22+, Xcode, and an iOS simulator runtime.
 cd mobile
 npm install
 npm run ios:add            # first time: www, cap add ios, configure-ios
-npm run sync               # after a plugin or config change
+npm run sync               # after a plugin, config or Capacitor version change
 npm run ios:configure      # safe to re-run
 npx cap open ios           # or build from the command line (below)
 ```
+
+A Capacitor update reaches people only through a rebuilt app: `ios/` and
+`android/` are generated and keep the old runtime until `npm install` and
+`npm run sync` are run again, and installed apps keep it until a new build is
+shipped (for the Mac app, `npm run mac:deps` and a rebuild). Capacitor 8.7.0
+fixed a critical flaw in the native bridge (GHSA-7h4g-wwcm-g79w), so builds
+made before that update should be replaced.
 
 `APP_SERVER_URL=https://mike.firm.internal npm run sync` points a build at
 another server (it also writes `www/server.js`, the offline page's retry
