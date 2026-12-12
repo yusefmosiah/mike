@@ -74,7 +74,8 @@ finish:
     (6) Addressable-thread artifact delivery protocol (write-only agent principal + x.artifact.embed schema)
     and uniform URL embed renderer over backend/src/modules/publications/ and external URLs;
     (7) Safety/moderation/policy flows and org onboarding/offboarding;
-    (8) Audit package and App Store / Google Play submission readiness dossier.
+    (8) Audit package and App Store / Google Play submission readiness dossier, tracked in docs/app-store-readiness.md;
+    (9) Public landing, privacy, terms, support and account-deletion pages in place of the password-gated site root.
   acceptance:
     - action: "Run backend unit and route integration tests for shared-audience turns (direct grant, org chat, shared project, guest turn) with MCP, Google Drive, Google Workspace, and online computer devices configured for the sender"
       proves: "Sender's personal connectors and personal computer tools are neither advertised nor callable in any shared-audience turn"
@@ -230,7 +231,7 @@ stations:
     status: pending
   - id: S7
     name: bundled signed mobile chat client and content-free push
-    scope: "Bundle the chat client UI and S3 Rust crypto (native FFI plugin / local signed bundle) inside mobile/ so E2EE code and keys never arrive from server.url at launch; wire event_id_only push gateway + APNs/FCM + iOS Notification Service Extension (local decryption with harmless 'New message' fallback); update mobile/README.md and goals/station-10-mobile-client-and-ocr.md to remove the obsolete no-store exclusion while keeping placeholder bundle/app IDs untouched until rename."
+    scope: "Bundle the chat client UI and S3 Rust crypto (native FFI plugin / local signed bundle) inside mobile/ so E2EE code and keys never arrive from server.url at launch; wire event_id_only push gateway + APNs/FCM + iOS Notification Service Extension (local decryption with harmless 'New message' fallback); update mobile/README.md and goals/station-10-mobile-client-and-ocr.md to remove the obsolete no-store exclusion while keeping placeholder bundle/app IDs untouched until rename. Owner ruling 2026-12-11: the sign-in screen lets a person point the app at their organisation's server; nothing presents our own server as a public service."
     class: red
     review: two seats
     depends_on: [S3, S5, S6]
@@ -238,7 +239,7 @@ stations:
     status: pending
   - id: S8
     name: safety minimum, moderation, and store policy compliance
-    scope: "Implement consent-before-contact (invite acceptance required), in-app report on human messages, users, and agent/external embeds (with optional decrypted franked payload to a named human review queue), user and home block (m.ignored_user_list + homeserver ACLs), mute/leave/remove, in-app Terms of Use acceptance, Privacy Policy & published support contact, explicit consent + room notice whenever a human manually copies/shares room context into their private agent, truthful account deletion wording (reconciling docs/deletion-policy.md) + public web deletion request page, and auth parity verification for App Store 4.8."
+    scope: "Implement consent-before-contact (invite acceptance required), in-app report on human messages, users, and agent/external embeds (with optional decrypted franked payload to a named human review queue), user and home block (m.ignored_user_list + homeserver ACLs), mute/leave/remove, in-app Terms of Use acceptance, Privacy Policy & published support contact, explicit consent + room notice whenever a human manually copies/shares room context into their private agent, truthful account deletion wording (reconciling docs/deletion-policy.md) + public web deletion request page, and auth parity verification for App Store 4.8. Owner ruling 2026-12-11 (self-hosting posture): also build the public, non-gated web surface that replaces the password-gated site root for visitors: a landing page stating the posture (an organisation hosts its own server; no public consumer chat service), Privacy Policy, Terms of Use, Support/Contact and Account Deletion pages; make sign-in and server-selection wording and federation defaults reflect that posture. Every item is tracked in docs/app-store-readiness.md."
     class: orange
     review: one seat
     depends_on: [S5, S6]
@@ -254,7 +255,7 @@ stations:
     status: pending
   - id: S10
     name: independent crypto audit, rename cutover, and store submission gate
-    scope: "Assemble external crypto audit dossier for packages/pqolm + matrix-sdk-crypto patch (user-facing 'post-quantum' wording remains forbidden until audit sign-off) and App Store / Google Play submission dossier (export compliance / BIS self-classification counsel inputs, privacy nutrition label, age rating, two org demo accounts). Execute permanent rename (bundle ID, Android applicationId, URL scheme, domains, APNs topic) and submit only after owner sets the final name and approves accounts/spend."
+    scope: "Assemble external crypto audit dossier for packages/pqolm + matrix-sdk-crypto patch (user-facing 'post-quantum' wording remains forbidden until audit sign-off) and App Store / Google Play submission dossier (export compliance / BIS self-classification counsel inputs, privacy nutrition label, age rating, two org demo accounts). Execute permanent rename (bundle ID, Android applicationId, URL scheme, domains, APNs topic) and submit only after owner sets the final name and approves accounts/spend. The submission dossier follows docs/app-store-readiness.md (owner ruling 2026-12-11), including the positioning under App Store guidelines 3.1.3 and 4.8 for an organisation-hosted service, which the owner and counsel must confirm."
     class: green (records; red cutover gated on owner acts)
     review: two seats
     depends_on: [S9]
@@ -374,11 +375,23 @@ owner_rulings:
     decision: "D-EXECUTE"
     said: "Commit and run the mission goal file, Execute missions with a Claude code fable orchestrator agent for both, with opus worker agents"
     read_as: "Promotes this goal file to readiness: executable; commits S0 on main and launches a Claude Code Fable 5.2 orchestrator delegating station execution (starting with S1 and S2 in parallel, then S3-S10) to Claude Opus 5.5 worker agents."
+  - on: "2026-12-11"
+    decision: "D-PUSH"
+    said: "Ok to push main."
+    read_as: "Verified main commits may be pushed to origin/main, following the repository's verification and CI / staging-deploy watch rules. A push to main deploys the existing app to staging through the standing workflow. Provisioning staging Matrix homeservers or spending (S9) and the permanent rename and store submission (S10) still wait for the owner's explicit word. Relayed by the launching thread."
+  - on: "2026-12-11"
+    decision: "D-WEBSTACK, D-MOBILE-STORE, D-SIGNIN, D-IDENTITY-RESET, D-EMAIL-SENDER, D-FRESH-SIGNIN, D-RECOVERY, D-TRUST-RULE, D-CONTAINMENT, D-ACCEPT-ATOMIC, D-LICENCE"
+    said: "And it's good."
+    read_as: "The defaults recorded for these decisions are ratified as they stood on 2026-12-11; the mission keeps to them. Relayed by the launching thread, which listed these eleven decisions."
+  - on: "2026-12-11"
+    decision: "D-POSTURE, D-STORE-CHECKLIST"
+    said: "Another task we should add for the orchestrator is an app store readiness checklist. Currently choir-ip.com is showing the password gate for Mike. In addition to renaming Mike, we will make a landing page, do all the App Store requirements (privacy policy etc) and note that we are positioning for a self-hosting posture (I'm building this for my org; and for consulting with clients. Not looking to host randos chats. But would like federated chat between servers and clients)"
+    read_as: "Self-hosting posture: no public consumer chat server; an organisation hosts its own server, and a client either hosts theirs or is given accounts on ours for an engagement; federated encrypted chat between such servers. The password-gated site root is to be replaced by a public landing page with public privacy, terms, support and account-deletion pages. A tracked App Store readiness checklist (docs/app-store-readiness.md) lists every item with owner-act versus agent-build status. Still no permanent store record, final bundle or application id, domain binding or rename cutover before the owner sets the name."
 
 now:
   status: working
-  slice: "On local main: S1; S2; S3.0-S3.6 (hybrid-only crypto core, 1,683 lines inside upstream of 2,000); S4 local two-home harness with token sign-in proved; the identity bridge backend (account creation and session endpoint; devices, identity reset, account deletion that closes the chat account first, colleague lookup), off by default, each package reviewed by two independent seats with a fresh seat on its fix round, and backend and frontend verify rerun on main by the orchestrator. In motion: S3.7a-b WASM binding crate (last follow-up after its re-review); S3.7c compare-and-swap head slot. Not started: S3.7d-f (TypeScript driver, cross-tab ownership, packaging), S3.8 native binding, S3.9 rebase rehearsal, S5-S10. Nothing is pushed."
-  source_ref: "main 1ee73df9 (local; origin/main is 4f1316b0)"
+  slice: "On main: S1; S2; S3.0-S3.6 (hybrid-only crypto core); S3.7a-b WASM binding crate (merge f56f573d; 1,693 lines inside upstream of 2,000); S4 local two-home harness with token sign-in proved; the identity bridge backend (off by default). In review: S3.7c compare-and-swap head slot (first seat passed and found a safety regression across two builds; second seat on measurements still out) and S3.7d TypeScript crypto driver (first seat sent it back: the replay map's eviction can hide genuine messages; second seat still out). Not started: S3.7e-f, S3.8, S3.9, S5-S10. Owner approved pushing main on 2026-12-11."
+  source_ref: "main f56f573d plus the rulings commit; being pushed to origin/main (was 4f1316b0)"
   deploy_identity: unknown
   candidate:
     id: none
@@ -409,11 +422,11 @@ now:
     evidence_ref: docs/reports/group-chat-handoff-2026-12-10.md
     owner_ratification_ref: "owner_rulings 2026-12-09 and 2026-12-10"
   belief:
-    believed_state: "S1 (connector fence, d14047c4) and S2 (packages/pqolm at spec revision 3, e6a897ce) are on local main, each reviewed by one independent seat and re-verified by the orchestrator; neither is pushed, so no CI or deploy receipt exists. The crate keeps prekey seeds, replay sets and the fallback-key record in memory only; persistence is S3 work."
+    believed_state: "The patched crypto core is hybrid-only behind an off-by-default feature and has a browser binding usable from JavaScript; the identity bridge's backend can create chat accounts, mint 60-second login tokens, remove devices, close a chat account before account deletion and find colleagues, and is off by default; nothing yet lets a person send a message, because no client exists. Each landed package was reviewed by independent seats and re-verified by the orchestrator on main. None had a CI receipt before the first push."
     main_uncertainty: "Containment headroom: 1,358 lines inside upstream of 2,000, with refusals and trust (S3.6) and both bindings (S3.7, S3.8) to come; builder and two reviewers estimate 1,850-2,450 if the bindings are patched in place, so the bindings must live in thin crates of ours (D-CONTAINMENT default). Unproven: IndexedDB compare-and-swap in Firefox; a cross-process or cross-tab lock (three writers on one store lose syncs to contention, nothing accepted twice); per-sync cost of rewriting the whole account record."
-    next_observation: "Binding design: whether a thin binding crate of ours over the patched upstream binding builds and loads, how many upstream lines S3.7 and S3.8 need against the 317 left, and which web client stack survives hybrid-only events."
-  blocker_or_risk: "S3 touches a ~72k-line upstream Rust crypto crate (fallback is a custom MLS hub if uncontainable); S9 staging homeserver deploy and S10 rename/store submission require explicit owner authorization and an independent crypto audit before any user-facing 'post-quantum' wording."
-  next_action: "Review and land S3.0 and S3.1, then S3.2-S3.9 in order with two independent review seats on the S3 whole. Escalate per GC-1 if: more than about 2,000 lines inside upstream files, any upstream store schema change, a rebase onto one release taking more than about a day, or no atomic transaction on IndexedDB. Push of main (CI + staging app deploy) awaits the owner's word."
+    next_observation: "The first push of main: the gating CI workflow and the staging deploy of the existing app, and the first runs of the three new non-gating workflows (pqolm, matrix-crypto, matrix-local), none of which has run before."
+  blocker_or_risk: "Owner gates still closed: staging Matrix homeserver provisioning and any spend (S9); the name, store records, identifiers and domain (S10); an email sender for identity resets; an independent cryptography audit before any 'post-quantum' wording. Risks: the new CI workflows are unproven; the frontend build has stopped on a Next.js security-advisory notice on first run on the build Mac; the existing app's own account routes have no recency check (outside this mission)."
+  next_action: "Run the full verify on main, push, watch CI and the staging deploy. Then: decide S3.7c (keep the head slot with a written contract, or drop it) on the second seat's measurements; send S3.7d its fix round (replay map, call timeout); S3.7e-f; S5 web client on the crypto interface; S8 public pages and safety minimum per docs/app-store-readiness.md."
 
 receipts:
   - id: S1
