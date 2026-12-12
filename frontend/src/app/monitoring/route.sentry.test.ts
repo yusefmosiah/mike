@@ -1,4 +1,10 @@
-// @vitest-environment node
+// @vitest-environment jsdom
+//
+// jsdom, though this is server code: the other tests of errorReporting.ts
+// run in jsdom, and coverage from a node-environment import of that file
+// does not merge with theirs (one statement is reported as missed). jsdom
+// adds window and document; the sockets, fetch, Request and the SDK used
+// here are Node's.
 //
 // The /monitoring route, end to end on real sockets, with the server-side
 // Sentry SDK initialised as sentry.server.config.ts initialises it. The unit
