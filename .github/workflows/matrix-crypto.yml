@@ -45,6 +45,10 @@ jobs:
     env:
       # Incremental artefacts only bloat the cache on a one-shot runner.
       CARGO_INCREMENTAL: "0"
+      # The build scripts put all cargo output in one folder (AGENTS.md,
+      # "Build output"); on the runner keep it where the tool cache below
+      # expects it.
+      MIKE_CARGO_TARGET_DIR: ${{ github.workspace }}/packages/matrix-crypto/target
     defaults:
       run:
         working-directory: packages/matrix-crypto

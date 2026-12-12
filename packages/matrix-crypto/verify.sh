@@ -172,8 +172,8 @@ lock_entries() { awk '/^\[\[package\]\]/ {if (e) print e; e = ""; p = 1; next} p
 run "series and lockfile guards" series_guards
 
 # ---- 4. Builds. Every cargo call is --locked against the committed lockfile.
-sdk_cargo() { (cd "$sdk" && CARGO_TARGET_DIR="$here/target/sdk" cargo "$@" --locked); }
-wasm_cargo() { (cd "$wasm" && CARGO_TARGET_DIR="$here/target/wasm" cargo "$@" --locked); }
+sdk_cargo() { (cd "$sdk" && CARGO_TARGET_DIR="$build_root/sdk" cargo "$@" --locked); }
+wasm_cargo() { (cd "$wasm" && CARGO_TARGET_DIR="$build_root/wasm" cargo "$@" --locked); }
 
 run "matrix-sdk-crypto native, feature off" sdk_cargo check -p matrix-sdk-crypto
 run "matrix-sdk-crypto native, feature on" sdk_cargo check -p matrix-sdk-crypto --features x-hybrid-olm
@@ -497,11 +497,11 @@ crypto_tests_on() {
 series_tests() {
 	local out=$1
 	shift
-	(cd "$tests_crate" && CARGO_TARGET_DIR="$here/target/tests" cargo test --lib --locked "$@") 2>&1 | tee "$out"
+	(cd "$tests_crate" && CARGO_TARGET_DIR="$build_root/tests" cargo test --lib --locked "$@") 2>&1 | tee "$out"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
 glue_unit_tests() {
-	(cd "$tests_crate" && CARGO_TARGET_DIR="$here/target/tests" cargo test --locked -p hybrid-olm-glue --lib) 2>&1 | tee "$1"
+	(cd "$tests_crate" && CARGO_TARGET_DIR="$build_root/tests" cargo test --locked -p hybrid-olm-glue --lib) 2>&1 | tee "$1"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
 counts() { grep -E '^test result: ' "$1" | tail -1 | sed -E 's/^test result: [a-zA-Z]+\. //; s/; finished.*//'; }
@@ -645,12 +645,12 @@ totals() {
 		awk '{p += $1; f += $2; i += $3} END {printf "%d passed; %d failed; %d ignored", p, f, i}'
 }
 idb_series() {
-	(cd "$here/idb-tests" && CARGO_TARGET_DIR="$here/target/idb" wasm-pack test --headless --chrome -- --locked) 2>&1 | tee "$1"
+	(cd "$here/idb-tests" && CARGO_TARGET_DIR="$build_root/idb" wasm-pack test --headless --chrome -- --locked) 2>&1 | tee "$1"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
 idb_upstream() {
 	local out=$1 features=$2
-	(cd "$sdk" && CARGO_TARGET_DIR="$here/target/idb-upstream" wasm-pack test --headless --chrome \
+	(cd "$sdk" && CARGO_TARGET_DIR="$build_root/idb-upstream" wasm-pack test --headless --chrome \
 		crates/matrix-sdk-indexeddb --no-default-features --features "$features" --locked) 2>&1 | tee "$out"
 	[ "${PIPESTATUS[0]}" = 0 ]
 }
@@ -670,8 +670,8 @@ fi
 # builds (release, as it would ship), exports exactly upstream's binding plus
 # its additions, and works from JavaScript: two machines end to end in Node
 # (in-memory store) and in headless Chrome (IndexedDB, with a reload).
-binding_pkg="$here/target/binding-pkg/release"
-binding_upstream="$here/target/binding-pkg/upstream"
+binding_pkg="$build_root/binding-pkg/release"
+binding_upstream="$build_root/binding-pkg/upstream"
 binding_node_tests=28
 binding_browser_checks=41
 binding_build() {

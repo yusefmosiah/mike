@@ -23,7 +23,10 @@ import { extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const tests = fileURLToPath(new URL(".", import.meta.url));
-const pkg = process.argv[2] ?? fileURLToPath(new URL("../../target/binding-pkg/release", import.meta.url));
+// The built package lives in the machine's one shared build folder, which
+// verify.sh and build.sh know (lib.sh); they pass it here.
+const pkg = process.argv[2] ?? process.env.HYBRID_BINDING_PKG;
+if (!pkg) throw new Error("pass the built package's folder as the first argument, or set HYBRID_BINDING_PKG");
 const TIMEOUT_MS = Number(process.env.HYBRID_BROWSER_TIMEOUT_MS ?? 600_000);
 const CASES = ["content", "stranded", "future-trap", "store-failure"];
 

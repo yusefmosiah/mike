@@ -6,6 +6,13 @@
 
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 upstream_dir="$here/.upstream"
+# All of this repository's cargo build output goes to ONE folder shared by
+# every checkout, worktree and agent on the machine (AGENTS.md, "Build
+# output"): each private target/ folder is 5 to 30 GB, and a handful of them
+# fill the disk. Builds wait on cargo's lock when two run at once. Never
+# point this inside a worktree or a scratch directory.
+build_root=${MIKE_CARGO_TARGET_DIR:-$HOME/.cache/mike-cargo-target}
+mkdir -p "$build_root"
 # shellcheck source=UPSTREAM
 . "$here/UPSTREAM"
 

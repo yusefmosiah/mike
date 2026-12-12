@@ -20,7 +20,7 @@ import { fileURLToPath } from "node:url";
 import { Client, Homeserver, keysOf, pair } from "./harness.mjs";
 
 const pkg =
-    process.env.HYBRID_BINDING_PKG ?? fileURLToPath(new URL("../../target/binding-pkg/release", import.meta.url));
+    process.env.HYBRID_BINDING_PKG ?? needPkg();
 let b; // the binding module
 
 before(async () => {
@@ -631,3 +631,9 @@ test("retire after restore: refused unless health asks or it is forced, refused 
     assert.notEqual(hs.state.fallbackKeys[ALICE.user][ALICE.device]["x.mlkem768"].id, before, "a new reusable prekey was uploaded");
     assert.equal((await b.hybridPrekeyHealth(A.m)).waitingForUpload, false);
 });
+
+// The built package lives in the machine's one shared build folder, which
+// verify.sh and build.sh know (lib.sh); they pass it here.
+function needPkg() {
+    throw new Error("set HYBRID_BINDING_PKG to the built package (verify.sh does; build.sh prints the path)");
+}

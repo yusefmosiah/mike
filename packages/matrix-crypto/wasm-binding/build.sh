@@ -102,7 +102,7 @@ bindgen_for() {
 	local lock=$1 version dir
 	version=$(awk '/^name = "wasm-bindgen"$/ { getline; gsub(/version = |"/, ""); print; exit }' "$lock")
 	[ -n "$version" ] || die "no wasm-bindgen in $lock"
-	dir="$here/target/tools/wasm-bindgen-cli-$version"
+	dir="$build_root/tools/wasm-bindgen-cli-$version"
 	if [ "$("$dir/bin/wasm-bindgen" --version 2>/dev/null)" != "wasm-bindgen $version" ]; then
 		echo "• installing wasm-bindgen-cli $version (cargo install --locked) into $dir" >&2
 		rm -rf "$dir"
@@ -119,7 +119,7 @@ pack() {
 	shift 4
 	local bin
 	bin=$(bindgen_for "$crate/Cargo.lock")
-	(cd "$crate" && PATH="$bin:$PATH" CARGO_TARGET_DIR="$here/target/$target" wasm-pack build --mode no-install \
+	(cd "$crate" && PATH="$bin:$PATH" CARGO_TARGET_DIR="$build_root/$target" wasm-pack build --mode no-install \
 		--no-pack --no-opt --target bundler --out-dir "$dest" --out-name matrix_sdk_crypto_wasm --weak-refs "$mode" "$@")
 }
 
@@ -132,7 +132,7 @@ if [ -n "$upstream_out" ]; then
 	exit 0
 fi
 
-out=${out:-$here/target/binding-pkg/$profile}
+out=${out:-$build_root/binding-pkg/$profile}
 mkdir -p "$(dirname "$out")"
 out=$(cd "$(dirname "$out")" && pwd)/$(basename "$out")
 staging="$out.partial"
