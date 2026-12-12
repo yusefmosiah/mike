@@ -35,8 +35,6 @@ const ALLOWED = new Set([
     "backend/src/worker.ts",
     "backend/src/lib/processLifecycle.ts",
     "backend/src/lib/privateMode.ts",
-    "backend/src/lib/observability/sentry.ts",
-    "backend/src/lib/workflowCatalogSource.ts",
     "backend/src/jobs/syncWorkflows.ts",
 ]);
 

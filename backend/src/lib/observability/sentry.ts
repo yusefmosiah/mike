@@ -20,6 +20,7 @@
 import * as Sentry from "@sentry/node";
 import { diagnosticErrorTags, privacyBoundaryIntegration } from "./sentryPrivacy";
 import { isStrictPrivateMode } from "../privateMode";
+import { BRAND } from "../brand";
 
 export type SentryRole = "api" | "worker" | "worker-thread" | "job";
 
@@ -855,7 +856,7 @@ export function initSentry(
   initialized = true;
   if (config.dsnSource === "default") {
     console.log(
-      `[sentry] enabled for ${role} → Mike project Sentry (${config.install} install). ` +
+      `[sentry] enabled for ${role} → ${BRAND.name} project Sentry (${config.install} install). ` +
         "Opt out with SENTRY_DISABLED=true or point SENTRY_DSN at your own project.",
     );
   } else {

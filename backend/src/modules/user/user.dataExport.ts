@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { sealManifest } from "../../lib/manifestSigning";
 import { type Db } from "../../lib/db";
+import { BRAND } from "../../lib/brand";
 
 const PAGE_SIZE = 1000;
 
@@ -12,7 +13,7 @@ export function userExportFilename(
     kind: "account" | "chats" | "tabular-reviews",
     userId: string,
 ) {
-    return `mike-${kind}-export-${userId.slice(0, 8)}-${nowStamp()}.json`;
+    return `${BRAND.slug}-${kind}-export-${userId.slice(0, 8)}-${nowStamp()}.json`;
 }
 
 function uniqueStrings(values: Array<string | null | undefined>): string[] {

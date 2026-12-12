@@ -6,6 +6,8 @@ import path from "node:path";
 
 export interface Brand {
   name: string;
+  /** The name as a lowercase identifier, for file names (packages/brand/README.md). */
+  slug: string;
   title: string;
   description: string;
   website: string;
@@ -26,8 +28,12 @@ export function parseBrand(text: string): Brand {
     const entry = record[field];
     if (typeof entry !== "string" || !entry.trim()) throw new Error(`brand.json needs a non-empty "${field}"`);
   }
+  if (typeof record.slug !== "string" || !/^[a-z][a-z0-9-]*$/.test(record.slug)) {
+    throw new Error('brand.json needs a "slug" of lowercase letters, digits and hyphens');
+  }
   return {
     name: (record.name as string).trim(),
+    slug: record.slug,
     title: (record.title as string).trim(),
     description: (record.description as string).trim(),
     website: (record.website as string).trim(),

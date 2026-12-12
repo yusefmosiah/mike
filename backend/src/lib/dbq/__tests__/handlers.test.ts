@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import type { Db } from "../../db";
+import { BRAND } from "../../brand";
 import type { AuditEventInput } from "../../audit";
 
 // GoTrue is reached through authAdmin(); it answers with the current fake db's `auth`.
@@ -599,10 +600,10 @@ describe("handleExportBuild", () => {
         );
         const [path, , contentType] = uploadFile.mock.calls[0];
         expect(path).toBe(
-            "exports/u1/job-1-mike-memory-export.zip",
+            `exports/u1/job-1-${BRAND.slug}-memory-export.zip`,
         );
         expect(contentType).toBe("application/zip");
-        expect(out.filename).toBe("mike-memory-export.zip");
+        expect(out.filename).toBe(`${BRAND.slug}-memory-export.zip`);
         expect(recordAudit).toHaveBeenCalledWith(
             db,
             expect.objectContaining({ action: "export.memory" }),

@@ -711,8 +711,13 @@ function buildMenu() {
 // InstanceLock — the lock lives in userData.
 // Settings, cookies (the signed-in session) and the instance lock live in
 // one folder named by the brand's desktop.dataDirName, not by the product's
-// name: renaming the app must not sign people out or forget their server
-// (docs/renaming.md, class D).
+// name, so renaming the app keeps them (docs/renaming.md, class D). The
+// cookies stay readable because they are not encrypted: Electron 44's
+// cookie_encryption fuse is off by default and electron-builder.release.json
+// does not turn it on, and the app does not use safeStorage. Electron names
+// its keychain key "<app name> Safe Storage" (app.name, the productName); if
+// cookie encryption is ever enabled, a rename would sign everyone out once
+// unless app.setName() keeps the old name before the app is ready.
 if (process.env.MIKE_USER_DATA_DIR) {
   app.setPath("userData", process.env.MIKE_USER_DATA_DIR);
 } else {

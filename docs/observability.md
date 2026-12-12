@@ -39,8 +39,9 @@ transports. Every event carries `install=community` unless
 the deployment sets `SENTRY_INSTALL=official` (env, all three runtimes), and
 `environment` defaults to `self-hosted`, so the official deployment and the
 community are separable in Sentry. The boot log says which applies:
-`[sentry] enabled for api → Mike project Sentry (community install). Opt out
-with SENTRY_DISABLED=true or point SENTRY_DSN at your own project.`
+`[sentry] enabled for api → <name> project Sentry (community install). Opt out
+with SENTRY_DISABLED=true or point SENTRY_DSN at your own project.`, where
+`<name>` is the product's name from `packages/brand/brand.json`.
 
 ### Public DSNs and default-on reporting
 
