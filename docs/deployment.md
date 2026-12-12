@@ -429,6 +429,19 @@ server receive it from compose). To report to your own Sentry instead, set
 `SENTRY_DSN` (backend) and `FRONTEND_SENTRY_DSN` (web app). What is reported,
 what is scrubbed, and how to verify are in [observability.md](observability.md).
 
+### Public pages (off by default)
+
+`PUBLIC_SITE_ENABLED=true` (frontend, read at request time) replaces the
+site root's redirect into the app with a landing page for visitors without a
+session. The Privacy Policy, Terms of Use, contact and account deletion pages
+(`/privacy`, `/terms`, `/contact`, `/delete-account`) answer either way and
+name the operator from `PUBLIC_SITE_OPERATOR_NAME`,
+`PUBLIC_SITE_CONTACT_EMAIL`, `PUBLIC_SITE_JURISDICTION` and
+`PUBLIC_SITE_POSTAL_ADDRESS`; the legal pages show a draft line until
+`PUBLIC_SITE_LEGAL_DRAFT=false`. A password or proxy rule in front of the
+site still applies. See [public-pages.md](public-pages.md), including what to
+settle before turning it on (sign-up, error reports, the legal review).
+
 ## Authentication email
 
 GoTrue sends signup, email-change, and password-recovery messages. Configure

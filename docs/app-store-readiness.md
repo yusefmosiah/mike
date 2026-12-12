@@ -92,14 +92,23 @@ it:
 The root of the deployed site currently shows a password gate. Apple and
 Google require public pages that load without signing in.
 
+The pages exist in the web app, off by default ([public-pages.md](public-pages.md)):
+`PUBLIC_SITE_ENABLED=true` puts the landing page at the root for visitors
+without a session; the legal, contact and deletion pages answer at their own
+URLs either way. On staging the shared password is enforced by the reverse
+proxy (`infra/node-a/staging.nix`, `gate.nix`), outside the app, so the pages
+stay behind it until the owner changes that proxy rule; the steps are in
+[public-pages.md](public-pages.md). The legal text is a draft, marked so on
+the page until `PUBLIC_SITE_LEGAL_DRAFT=false`.
+
 | Item | Needed | Who | Status |
 | --- | --- | --- | --- |
-| Landing page | A public page at the site root describing the product and the self-hosting posture, replacing the password gate for visitors. The app itself stays behind sign-in. | Agent build (page); owner act (copy approval, final domain) | Not started. Station S8. |
-| Privacy Policy URL | A public, non-gated page. Must match what the app actually collects and what the deletion policy actually does ([deletion-policy.md](deletion-policy.md)). Must cover chat: what the server operator can see (who talks to whom and when, device lists, room names, addresses) and what it cannot (message content). | Agent build (draft from the code's real behaviour); owner act (legal review and approval) | Not started. Station S8. |
-| Terms of Use URL | A public page, with the acceptable-use terms the stores require for user-generated content (no tolerance for objectionable content or abusive users). | Agent build (draft); owner act (legal review and approval) | Not started. Station S8. |
-| Support / contact URL | A public page with a working contact. A `/support` route exists in the web app; whether it is reachable without signing in is not checked. | Agent build; owner act (the contact address) | Not checked. Station S8. |
-| Account deletion URL | A public page where a person can request deletion without the app (Google Play requires a web link; Apple requires in-app deletion). Wording must be true: what is erased on this server, what cannot be recalled from other people's devices and other servers, that an operator could reactivate an erased chat account. | Agent build; owner act (approval) | Backend deletion closes the chat account first and the policy page states the limits (landed, off by default). Public page not started. Station S8. |
-| Domain | The pages must live on the final domain. | Owner act (`D-NAME`) | Currently `choir-ip.com` (owner ruling, 2026-12-12; the brand's `website`). The public pages are not built; no new DNS or certificate was created. |
+| Landing page | A public page at the site root describing the product and the self-hosting posture, replacing the password gate for visitors. The app itself stays behind sign-in. | Agent build (page); owner act (copy approval, final domain, turning it on, opening the proxy gate) | Built, off by default: `/` shows it when `PUBLIC_SITE_ENABLED=true` and the visitor has no session. It says accounts come from the operator; sign-up is still open by default (`GOTRUE_DISABLE_SIGNUP=false`), so the operator should close it first. Station S8. |
+| Privacy Policy URL | A public, non-gated page. Must match what the app actually collects and what the deletion policy actually does ([deletion-policy.md](deletion-policy.md)). Must cover chat: what the server operator can see (who talks to whom and when, device lists, room names, addresses) and what it cannot (message content). | Agent build (draft from the code's real behaviour); owner act (legal review and approval, operator facts) | Draft at `/privacy`, written from [privacy-inventory.md](privacy-inventory.md). Marked draft. Names the operator from configuration. Open for the owner: error reports go to the maintainers' Sentry by default (the draft says they can be turned off and to ask the operator). Station S8. |
+| Terms of Use URL | A public page, with the acceptable-use terms the stores require for user-generated content (no tolerance for objectionable content or abusive users). | Agent build (draft); owner act (legal review and approval, governing law) | Draft at `/terms`, marked draft. Reporting is by email to the operator until in-app report and block exist (section 2). Station S8. |
+| Support / contact URL | A public page with a working contact. A `/support` route exists in the web app; whether it is reachable without signing in is not checked. | Agent build; owner act (the contact address) | `/contact`, public, shows `PUBLIC_SITE_CONTACT_EMAIL` or says it is not configured. The older `/support` is a signed-in feedback form (it redirects signed-out visitors) posting to `/api/support`, which no backend route answers; left unchanged. Station S8. |
+| Account deletion URL | A public page where a person can request deletion without the app (Google Play requires a web link; Apple requires in-app deletion). Wording must be true: what is erased on this server, what cannot be recalled from other people's devices and other servers, that an operator could reactivate an erased chat account. | Agent build; owner act (approval) | Backend deletion closes the chat account first and the policy page states the limits (landed, off by default). Public page at `/delete-account` (draft): in the app (Settings, Delete account) and by email without it; what is erased; what is not; that an operator can reactivate an erased chat account. The in-app dialog still says "permanently delete … all associated data", which [deletion-policy.md](deletion-policy.md) says is not true today. Station S8. |
+| Domain | The pages must live on the final domain. | Owner act (`D-NAME`) | Currently `choir-ip.com` (owner ruling, 2026-12-12; the brand's `website`). The pages use relative links and work on any domain; no new DNS or certificate was created. |
 
 ## 2. In-app requirements
 
@@ -158,8 +167,13 @@ What the owner has set, and what is still open.
    browser binding and the identity bridge's backend are landed and off by
    default.
 2. The mobile app is still a shell around the hosted site.
-3. The public pages (landing, privacy, terms, support, deletion) do not
-   exist; the site root is a password gate.
+3. The public pages (landing, privacy, terms, contact and deletion) are
+   built but off by default and their legal text is an unreviewed draft. Still
+   needed from the owner: copy approval and counsel's review (then clear the
+   draft marker), the operator facts (name, contact address, governing law),
+   closing public sign-up, the error-reporting default, the final domain,
+   turning `PUBLIC_SITE_ENABLED` on, and opening the staging proxy's password
+   gate for those paths ([public-pages.md](public-pages.md)).
 4. Report, block and terms acceptance are not built.
 5. No store account, record or registered identifier exists. The name,
    website and bundle id are chosen; the source repository named in the
