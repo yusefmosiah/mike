@@ -22,6 +22,11 @@ const {
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
+// The product's name, source link and data folder, written from
+// packages/brand/brand.json by `npm run brand:sync` (the packaged app cannot
+// read the repository). The app's own name comes from package.json's
+// productName, which the same sync writes.
+const brand = require("./brand.json");
 
 // Out of the box the shell points at our deployment (staging today), so a
 // downloaded app works with no setup. Self-hosters retarget via the connect
@@ -49,7 +54,8 @@ const PROBE_TIMEOUT_MS = 5_000;
 // ---------------------------------------------------------------------------
 // Settings — a plain JSON file in userData. Deliberately no dependency: the
 // shell stores two things (server URL, window bounds) and a schema-less file
-// keeps the prototype inspectable (~/Library/Application Support/Mike/).
+// keeps the prototype inspectable (~/Library/Application Support/<the
+// brand's desktop.dataDirName>/, see the App lifecycle section).
 // ---------------------------------------------------------------------------
 
 const settingsPath = () => path.join(app.getPath("userData"), "settings.json");
@@ -685,9 +691,8 @@ function buildMenu() {
       role: "help",
       submenu: [
         {
-          label: "Mike on GitHub",
-          click: () =>
-            openExternalOrCapture("https://github.com/yusefmosiah/mike"),
+          label: "Source Code",
+          click: () => openExternalOrCapture(brand.sourceUrl),
         },
       ],
     },
@@ -704,8 +709,14 @@ function buildMenu() {
 // own running Mike.app for the instance lock (and lose, quitting instantly)
 // and would read/write their real window bounds. Must precede requestSingle-
 // InstanceLock — the lock lives in userData.
+// Settings, cookies (the signed-in session) and the instance lock live in
+// one folder named by the brand's desktop.dataDirName, not by the product's
+// name: renaming the app must not sign people out or forget their server
+// (docs/renaming.md, class D).
 if (process.env.MIKE_USER_DATA_DIR) {
   app.setPath("userData", process.env.MIKE_USER_DATA_DIR);
+} else {
+  app.setPath("userData", path.join(app.getPath("appData"), brand.dataDirName));
 }
 
 // One dock icon, one window; a second launch focuses the first instance.
@@ -738,6 +749,6 @@ if (!app.requestSingleInstanceLock()) {
 process.on("uncaughtException", (err) => {
   console.error("[mike-desktop] uncaught", err);
   if (app.isReady() && win === null) {
-    dialog.showErrorBox("Mike", String(err?.message ?? err));
+    dialog.showErrorBox(app.name, String(err?.message ?? err));
   }
 });

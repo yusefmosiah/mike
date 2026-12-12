@@ -25,6 +25,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   appPage,
+  BRAND,
   completeOnboardingIfRequired,
   dismissFirstRunOverlay,
   packagedAppBinary,
@@ -181,7 +182,7 @@ try {
     ["File", "History", "/history"],
     ["File", "Assistant", "/assistant"],
     ["File", "New Chat", "/assistant"],
-    ["Mike", "Settings…", "/settings"],
+    [BRAND.name, "Settings…", "/settings"],
   ];
   for (const [top, label, wanted] of routes) {
     await page.goto(`${SERVER_URL}${wanted === "/history" ? "/projects" : "/history"}`);
@@ -210,15 +211,15 @@ try {
   if (windowed === 24 && fullStrip && backStrip) ok(`full screen: strip ${windowed}px → ${fullStrip}px → ${backStrip}px`);
   else fail(`full screen: windowed ${windowed}, full ${fullStrip}, back ${backStrip}`);
 
-  // Help opens GitHub in the default browser; the e2e run captures it.
-  await main.evaluate(clickItem("Help", "Mike on GitHub"));
-  const captured = await poll(() => readFileSync(CAPTURE_FILE, "utf8").includes("github.com/yusefmosiah/mike"));
-  if (captured) ok("Help › Mike on GitHub → default browser (captured)");
-  else fail("Help › Mike on GitHub captured nothing");
+  // Help opens the source code in the default browser; the e2e run captures it.
+  await main.evaluate(clickItem("Help", "Source Code"));
+  const captured = await poll(() => readFileSync(CAPTURE_FILE, "utf8").includes(BRAND.sourceUrl));
+  if (captured) ok("Help › Source Code → default browser (captured)");
+  else fail("Help › Source Code captured nothing");
 
   // Change Server… leaves the product for the shell's connect page; last.
-  await main.evaluate(clickItem("Mike", "Change Server…"));
-  if (await poll(() => page.url().startsWith("file:"), 10_000)) ok("Mike › Change Server… → connect page");
+  await main.evaluate(clickItem(BRAND.name, "Change Server…"));
+  if (await poll(() => page.url().startsWith("file:"), 10_000)) ok(`${BRAND.name} › Change Server… → connect page`);
   else fail(`Change Server… stayed on ${page.url()}`);
 } catch (error) {
   fail(error instanceof Error ? error.message : String(error));

@@ -13,6 +13,16 @@ fn installed_brand_names() -> Vec<String> {
     let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path}: {e}"));
     let v: serde_json::Value = serde_json::from_str(&text).expect("brand.json is JSON");
     let mut out = vec![v["name"].as_str().expect("brand name").to_lowercase()];
+    // The slug, and every name the product had before a rename
+    // (docs/renaming.md).
+    if let Some(slug) = v["slug"].as_str() {
+        out.push(slug.to_lowercase());
+    }
+    for former in v["formerNames"].as_array().into_iter().flatten() {
+        if let Some(name) = former.as_str() {
+            out.push(name.to_lowercase());
+        }
+    }
     if let Some(host) = v["website"]
         .as_str()
         .and_then(|w| w.split("://").nth(1))

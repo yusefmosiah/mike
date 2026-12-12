@@ -75,7 +75,7 @@ services:
       # No SMTP_USER/PASS: Mailpit needs no auth, and GoTrue refuses to send
       # credentials over a plaintext (non-TLS) connection ("unencrypted connection").
       GOTRUE_SMTP_ADMIN_EMAIL: admin@mike.local
-      GOTRUE_SMTP_SENDER_NAME: Mike
+      GOTRUE_SMTP_SENDER_NAME: "Mike"
     depends_on:
       db:
         condition: service_healthy

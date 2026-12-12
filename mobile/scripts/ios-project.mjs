@@ -72,3 +72,26 @@ export const UI_TEST_TARGET_ID = "A1B2C3D4E5F60718293A4B05";
 export function hasUiTestTarget(pbx) {
   return pbx.includes("MIKE_UI_TESTS") || pbx.includes(UI_TEST_TARGET_ID);
 }
+
+/**
+ * What the app's Info.plist takes from the brand (packages/brand/brand.json):
+ * the name under the icon, the permission prompts that name the app, and
+ * the URL scheme. `$(MIKE_DEVICE_NAME)` is a build setting: "iPhone", and
+ * "Mac" in the Mac build.
+ */
+export function infoPlistBrand(brand) {
+  const name = brand.name;
+  if (typeof name !== "string" || !name.trim()) throw new Error("packages/brand/brand.json has no name");
+  if (!/^[a-z][a-z0-9+.-]*$/.test(brand.urlScheme ?? "")) throw new Error(`invalid URL scheme: ${brand.urlScheme}`);
+  return {
+    displayName: name,
+    usageDescriptions: {
+      NSMicrophoneUsageDescription: "The microphone is used when you dictate a message or talk in voice mode.",
+      NSSpeechRecognitionUsageDescription: `${name} turns your dictation into text on this $(MIKE_DEVICE_NAME). The recording never leaves it.`,
+      NSCameraUsageDescription: `${name} uses the camera when you scan a document.`,
+      NSPhotoLibraryUsageDescription: `${name} opens your photo library when you choose a picture to attach.`,
+      NSPhotoLibraryAddUsageDescription: `${name} saves pictures to your photo library when you ask it to.`,
+    },
+    urlScheme: brand.urlScheme,
+  };
+}

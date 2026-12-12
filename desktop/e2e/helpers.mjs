@@ -16,7 +16,13 @@
 // Keeping them in one module means the next product change lands in one place
 // instead of three, and the packaged-app path has a single construction point.
 
+import { readFileSync } from "node:fs";
 import path from "node:path";
+
+// The product's name and source link as the packaged app has them
+// (desktop/src/brand.json, written by npm run brand:sync): the app bundle,
+// the app menu and the Help link are named from it.
+export const BRAND = JSON.parse(readFileSync(new URL("../src/brand.json", import.meta.url), "utf8"));
 
 // electron-builder names its macOS output directory after the arch it built
 // for: arm64 → dist/mac-arm64, x64 → dist/mac. desktop/electron-builder*.json
@@ -30,10 +36,10 @@ export function packagedAppBinary(desktopDir) {
     desktopDir,
     "dist",
     MAC_DIST_DIR,
-    "Mike.app",
+    `${BRAND.name}.app`,
     "Contents",
     "MacOS",
-    "Mike",
+    BRAND.name,
   );
 }
 

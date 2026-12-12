@@ -2,7 +2,7 @@
 // `npx cap add ios` and not committed; README.md, "Native shell hardening").
 // Safe to run again: each change checks whether it is already there.
 //
-//   - Info.plist: the mike:// URL scheme and the permission prompts for
+//   - Info.plist: the app's name, the brand's URL scheme and the permission prompts for
 //     dictation (microphone; speech recognition, asked only on iOS before 26)
 //     and the scanner (camera, photos), and audio in the background for
 //     read-aloud.
@@ -45,7 +45,7 @@
 import { execFileSync } from "node:child_process";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 
-import { configureAppTarget, hasUiTestTarget, UI_TEST_TARGET_ID } from "./ios-project.mjs";
+import { configureAppTarget, hasUiTestTarget, infoPlistBrand, UI_TEST_TARGET_ID } from "./ios-project.mjs";
 
 const app = new URL("../ios/App/App/", import.meta.url).pathname;
 const plist = `${app}Info.plist`;
@@ -63,14 +63,11 @@ const has = (key) => {
   }
 };
 
-const strings = {
-  NSMicrophoneUsageDescription: "The microphone is used when you dictate a message or talk in voice mode.",
-  // MIKE_DEVICE_NAME is "iPhone", and "Mac" in the Mac build (MIKE_MAC_CATALYST below).
-  NSSpeechRecognitionUsageDescription: "Mike turns your dictation into text on this $(MIKE_DEVICE_NAME). The recording never leaves it.",
-  NSCameraUsageDescription: "Mike uses the camera when you scan a document.",
-  NSPhotoLibraryUsageDescription: "Mike opens your photo library when you choose a picture to attach.",
-  NSPhotoLibraryAddUsageDescription: "Mike saves pictures to your photo library when you ask it to.",
-};
+// The name under the icon, the permission prompts and the URL scheme come
+// from the brand (packages/brand/brand.json; ios-project.mjs infoPlistBrand).
+// MIKE_DEVICE_NAME is "iPhone", and "Mac" in the Mac build (MIKE_MAC_CATALYST below).
+const brand = infoPlistBrand(JSON.parse(readFileSync(new URL("../../packages/brand/brand.json", import.meta.url), "utf8")));
+const strings = { CFBundleDisplayName: brand.displayName, ...brand.usageDescriptions };
 for (const [key, value] of Object.entries(strings)) {
   if (has(key)) buddy(`Set :${key} ${value}`);
   else buddy(`Add :${key} string ${value}`);
@@ -79,12 +76,19 @@ for (const [key, value] of Object.entries(strings)) {
 // locks: one audio element in the web view, with lock-screen controls.
 if (!has("UIBackgroundModes")) buddy("Add :UIBackgroundModes array");
 if (!/^\s*audio$/m.test(buddy("Print :UIBackgroundModes", true))) buddy("Add :UIBackgroundModes: string audio");
+// The URL scheme: the first URL type is this script's. A project configured
+// under an earlier scheme gets the new one in its place (no routing uses
+// either yet; once the app is in people's hands an old scheme is kept beside
+// the new one instead: docs/renaming.md).
 if (!has("CFBundleURLTypes")) {
   buddy("Add :CFBundleURLTypes array");
   buddy("Add :CFBundleURLTypes:0 dict");
-  buddy("Add :CFBundleURLTypes:0:CFBundleURLName string com.firm.mike");
+  buddy("Add :CFBundleURLTypes:0:CFBundleURLName string $(PRODUCT_BUNDLE_IDENTIFIER)");
   buddy("Add :CFBundleURLTypes:0:CFBundleURLSchemes array");
-  buddy("Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string mike");
+  buddy(`Add :CFBundleURLTypes:0:CFBundleURLSchemes:0 string ${brand.urlScheme}`);
+} else {
+  buddy("Set :CFBundleURLTypes:0:CFBundleURLName $(PRODUCT_BUNDLE_IDENTIFIER)");
+  buddy(`Set :CFBundleURLTypes:0:CFBundleURLSchemes:0 ${brand.urlScheme}`);
 }
 
 // Whether the app switcher may show the app's real snapshot (see above).
@@ -507,7 +511,7 @@ writeFileSync(
   `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <!-- MIKE_MAC_CATALYST: written by scripts/configure-ios.mjs; the Mac build only.
-     The app runs in the App Sandbox. It reaches the Mike server and downloads
+     The app runs in the App Sandbox. It reaches the server and downloads
      speech models (network client), records for dictation and voice mode
      (audio input), scans with the camera, reads and writes files the person
      picks, and saves downloads to ~/Downloads. -->

@@ -4,7 +4,10 @@ import { BRAND, BRAND_FILE, parseBrand } from "../brand";
 
 describe("brand", () => {
     it("reads packages/brand/brand.json", () => {
-        expect(BRAND).toEqual(JSON.parse(readFileSync(BRAND_FILE, "utf8")));
+        // The API needs only these fields; the rest of brand.json is for the
+        // apps' packaging and the rename scripts (packages/brand/README.md).
+        const { name, title, description, website, sourceUrl } = JSON.parse(readFileSync(BRAND_FILE, "utf8"));
+        expect(BRAND).toEqual({ name, title, description, website, sourceUrl });
         expect(BRAND_FILE.endsWith("packages/brand/brand.json")).toBe(true);
     });
 

@@ -93,7 +93,7 @@ steps manually:
 
    `WORD_ADDIN_SIDELOAD` applies only to `npm start` and the setup helper.
 
-The task pane appears under **Home → Mike Legal AI → Mike**. `npm run
+The task pane appears under **Home → Mike → Mike** (the add-in's name, from `packages/brand/brand.json`, twice). `npm run
 dev:server` is retained as an internal alias for the direct webpack command.
 
 ## Manual sideloading

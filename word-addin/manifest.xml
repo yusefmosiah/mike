@@ -7,7 +7,7 @@
 
   <Id>a1b2c3d4-e5f6-7890-abcd-ef1234567890</Id>
   <Version>1.0.0.1</Version>
-  <ProviderName>MikeOSS</ProviderName>
+  <ProviderName>Mike</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="Mike" />
   <Description DefaultValue="AI-powered legal assistant for Word" />
@@ -87,11 +87,11 @@
         <bt:Url id="Taskpane.Url" DefaultValue="https://localhost:3200/taskpane.html" />
       </bt:Urls>
       <bt:ShortStrings>
-        <bt:String id="GroupLabel" DefaultValue="Mike Legal AI" />
+        <bt:String id="GroupLabel" DefaultValue="Mike" />
         <bt:String id="TaskpaneButton.Label" DefaultValue="Mike" />
       </bt:ShortStrings>
       <bt:LongStrings>
-        <bt:String id="TaskpaneButton.Tooltip" DefaultValue="Open the Mike AI legal assistant pane" />
+        <bt:String id="TaskpaneButton.Tooltip" DefaultValue="Open the legal assistant pane" />
       </bt:LongStrings>
     </Resources>
   </VersionOverrides>

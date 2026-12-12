@@ -43,6 +43,10 @@ const npm = (cwd, script, extra = []) => steps.push({ label: `${cwd}: npm run ${
 
 // Quick checks first, in CI's order within each job.
 if (packages.length === 0) steps.push({ label: "npm run typecheck:e2e", cwd: ".", command: "npm", args: ["run", "typecheck:e2e"] });
+// The brand's generated surfaces and its scripts' tests (packages/brand,
+// docs/renaming.md): a second or two, no network, no dependencies.
+if (packages.length === 0) steps.push({ label: "npm run brand:check", cwd: ".", command: "npm", args: ["run", "brand:check"] });
+if (packages.length === 0) steps.push({ label: "npm run brand:test", cwd: ".", command: "npm", args: ["run", "brand:test"] });
 if (named("pqolm")) steps.push({ label: "packages/pqolm/verify.sh", cwd: "packages/pqolm", command: "bash", args: ["verify.sh"] });
 if (named("matrix-crypto")) steps.push({ label: "packages/matrix-crypto/verify.sh", cwd: "packages/matrix-crypto", command: "bash", args: ["verify.sh"] });
 if (named("matrix-local")) steps.push({ label: "infra/matrix-local/verify.sh", cwd: "infra/matrix-local", command: "bash", args: ["verify.sh"] });

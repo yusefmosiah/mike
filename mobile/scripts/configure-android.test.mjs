@@ -9,6 +9,7 @@ import {
   configureStrings,
   configureVariables,
   networkSecurityConfig,
+  readBrand,
 } from "./configure-android.mjs";
 
 const MANIFEST = `<?xml version="1.0" encoding="utf-8"?>
@@ -52,7 +53,7 @@ test("strings.xml takes the brand's name, escaped for Android resources", () => 
 });
 
 test("the manifest gets permissions, the URL scheme and no backups, once", () => {
-  const out = configureManifest(MANIFEST, { cleartext: false });
+  const out = configureManifest(MANIFEST, { cleartext: false, scheme: "mike" });
   for (const permission of ["INTERNET", "RECORD_AUDIO", "MODIFY_AUDIO_SETTINGS", "CAMERA"]) {
     assert.equal(out.split(`android.permission.${permission}"`).length, 2, permission);
   }
@@ -61,13 +62,32 @@ test("the manifest gets permissions, the URL scheme and no backups, once", () =>
   assert.match(out, /android:dataExtractionRules="@xml\/data_extraction_rules"/);
   assert.match(out, /<data android:scheme="mike" \/>/);
   assert.doesNotMatch(out, /networkSecurityConfig/);
-  assert.equal(configureManifest(out, { cleartext: false }), out);
+  assert.equal(configureManifest(out, { cleartext: false, scheme: "mike" }), out);
+});
+
+test("a project configured under an earlier scheme gets the new one, in the same filter", () => {
+  const before = configureManifest(MANIFEST, { cleartext: false, scheme: "first" });
+  const after = configureManifest(before, { cleartext: false, scheme: "second" });
+  assert.match(after, /<data android:scheme="second" \/>/);
+  assert.doesNotMatch(after, /scheme="first"|first:\/\//);
+  assert.equal(after.split("<intent-filter>").length, before.split("<intent-filter>").length);
+  assert.equal(configureManifest(after, { cleartext: false, scheme: "second" }), after);
+});
+
+test("an invalid scheme is refused", () => {
+  assert.throws(() => configureManifest(MANIFEST, { cleartext: false, scheme: "Not A Scheme" }), /invalid URL scheme/);
+});
+
+test("the brand gives the name and scheme", () => {
+  const brand = readBrand(new URL("../../", import.meta.url));
+  assert.ok(brand.name.length > 0);
+  assert.match(brand.urlScheme, /^[a-z][a-z0-9+.-]*$/);
 });
 
 test("cleartext is allowed only for an http development server, and removed again", () => {
-  const dev = configureManifest(MANIFEST, { cleartext: true });
+  const dev = configureManifest(MANIFEST, { cleartext: true, scheme: "mike" });
   assert.match(dev, /android:networkSecurityConfig="@xml\/network_security_config"/);
-  assert.doesNotMatch(configureManifest(dev, { cleartext: false }), /networkSecurityConfig/);
+  assert.doesNotMatch(configureManifest(dev, { cleartext: false, scheme: "mike" }), /networkSecurityConfig/);
   const config = networkSecurityConfig("10.0.2.2");
   assert.match(config, /<base-config cleartextTrafficPermitted="false" \/>/);
   assert.match(config, /<domain includeSubdomains="false">10\.0\.2\.2<\/domain>/);

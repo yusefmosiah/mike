@@ -18,14 +18,14 @@
   </head>
   <body>
     <main>
-      <h1>Mike can't be reached</h1>
+      <h1>Can't reach the server</h1>
       <p>Check your connection (and the firm VPN, if you use one), then try again.</p>
       <button type="button" id="retry">Try again</button>
     </main>
     <script src="server.js"></script>
     <script>
       document.getElementById("retry").addEventListener("click", () => {
-        location.replace(window.MIKE_SERVER_URL || "/");
+        location.replace(window.APP_SERVER_URL || window.MIKE_SERVER_URL || "/");
       });
     </script>
   </body>

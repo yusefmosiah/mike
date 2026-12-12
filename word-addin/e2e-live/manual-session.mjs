@@ -11,6 +11,7 @@
  * the Mike backend on :3001 (the same services used by scripts/dev.sh).
  */
 import { chromium } from "@playwright/test";
+import { readFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -103,7 +104,9 @@ console.log("Waiting for the Mike pane…");
 try {
   await waitForFrame((f) => f.url().includes("localhost:3200"), 30_000);
 } catch {
-  await wac.getByRole("button", { name: /mike/i }).first().click();
+  // The ribbon button carries the product's name (packages/brand/brand.json).
+  const brandName = JSON.parse(readFileSync(new URL("../../packages/brand/brand.json", import.meta.url), "utf8")).name;
+  await wac.getByRole("button", { name: brandName }).first().click();
   await waitForFrame((f) => f.url().includes("localhost:3200"), 60_000);
 }
 

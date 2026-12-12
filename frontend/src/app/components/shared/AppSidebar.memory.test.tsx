@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { listProjectSummaries } from "@/app/lib/mikeApi";
 import { beginAssistantTurn } from "@/app/lib/assistantTurns";
 import { SidebarContext } from "@/app/contexts/SidebarContext";
+import { brand } from "@/app/lib/brand";
 import { AppSidebar } from "./AppSidebar";
 
 const state = vi.hoisted(() => ({
@@ -282,7 +283,7 @@ describe("AppSidebar on a phone", () => {
     expect(state.push).toHaveBeenCalledWith("/settings");
     expect(setSidebarOpen).toHaveBeenCalledTimes(1);
 
-    fireEvent.click(screen.getByRole("link", { name: /mike/i }));
+    fireEvent.click(screen.getByRole("link", { name: brand.name }));
     expect(setSidebarOpen).toHaveBeenCalledTimes(2);
   });
 

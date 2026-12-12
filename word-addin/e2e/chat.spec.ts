@@ -6,7 +6,7 @@
  * renders. The `/word-chat` SSE stream is mocked per test via the shared
  * `addin.mockChatStream` helper; no live backend is ever contacted.
  */
-import { test, expect } from "./support/fixtures";
+import { BRAND_NAME, test, expect } from "./support/fixtures";
 import type { Page } from "@playwright/test";
 import { replacementEdit, wordEdits } from "./support/editProtocol";
 
@@ -95,7 +95,7 @@ test("uses a floating icon header with no logo, tabs, or visible sign-out button
   await addin.expectAuthedShell();
 
   await expect(page.getByRole("tab")).toHaveCount(0);
-  await expect(page.getByText("Mike", { exact: true })).toHaveCount(0);
+  await expect(page.getByText(BRAND_NAME, { exact: true })).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Sign out" })).toHaveCount(0);
 
   const header = page.getByTestId("floating-header");
