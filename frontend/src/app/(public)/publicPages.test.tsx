@@ -193,9 +193,9 @@ describe("the public pages", () => {
         );
         expect(text).toContain("Error reports, unless turned off, go to the United States.");
         // The address clause, pinned word for word (a reversal fails here),
-        // and printed from the one constant that changes with the tunnel fix.
+        // and printed from one constant.
         expect(SENTRY_ADDRESS_SENTENCE).toBe(
-            "Sentry receives the network address of the device that caused the report: from the Word add-in directly, and from the browser app through this server, which passes your address on. Reports from the server itself carry this server's address.",
+            "Error reports from your browser reach Sentry through this server, which forwards only the report itself: Sentry receives no cookie, session or network address of yours from the browser app and sees this server's address instead. The Word add-in sends its reports directly, so Sentry sees that device's address. Reports from the server itself carry this server's address.",
         );
         expect(text).toContain(SENTRY_ADDRESS_SENTENCE);
         // Scrubbing is claimed for the report's contents only.

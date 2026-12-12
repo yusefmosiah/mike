@@ -188,8 +188,10 @@ for review:
 - the security paragraph, which says connections are encrypted in transit
   only "where" the operator serves HTTPS (the app requires HTTPS public URLs
   with `NODE_ENV=production`);
-- the error-report address sentence, which will change when the
-  `/monitoring` tunnel fix lands (`SENTRY_ADDRESS_SENTENCE`);
+- the error-report address sentence (`SENTRY_ADDRESS_SENTENCE`), which is
+  true for the software makers' hosted Sentry account; an operator who sets
+  a self-hosted Sentry should reword it, because the browser then posts to
+  that service directly;
 - the age statement in "Children";
 - the Terms' governing law (`PUBLIC_SITE_JURISDICTION`), warranty and
   liability wording.

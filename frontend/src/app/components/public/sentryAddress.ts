@@ -1,8 +1,8 @@
 /**
- * Which network address Sentry receives with an error report. True on main
- * today and after the /monitoring tunnel stops forwarding request headers
- * (branch fix/sentry-tunnel-headers): change only this line when the
- * wording is updated for that fix (docs/privacy-inventory.md).
+ * Which network address Sentry receives with an error report. The browser's
+ * reports go through our own route (app/lib/sentryTunnel.ts), which forwards
+ * the report's bytes with a fixed header set; docs/sentry-data-audit.md,
+ * "The connection, not the payload", and docs/privacy-inventory.md.
  */
 export const SENTRY_ADDRESS_SENTENCE =
-    "Sentry receives the network address of the device that caused the report: from the Word add-in directly, and from the browser app through this server, which passes your address on. Reports from the server itself carry this server's address.";
+    "Error reports from your browser reach Sentry through this server, which forwards only the report itself: Sentry receives no cookie, session or network address of yours from the browser app and sees this server's address instead. The Word add-in sends its reports directly, so Sentry sees that device's address. Reports from the server itself carry this server's address.";
