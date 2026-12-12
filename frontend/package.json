@@ -46,7 +46,7 @@
         "@uiw/react-md-editor": "^4.1.0",
         "clsx": "^2.1.1",
         "docx": "^9.7.2",
-        "dompurify": "^3.4.17",
+        "dompurify": "^3.5.1",
         "double-metaphone": "^2.0.1",
         "exceljs": "^4.4.0",
         "katex": "^0.19.0",
@@ -105,7 +105,8 @@
         "proxy-addr": "2.0.8",
         "sharp": "^0.35.5",
         "source-map-js": "1.2.2",
-        "undici@7": "7.30.1"
+        "undici@7": "7.30.1",
+        "unzipper": "0.12.5"
     },
     "license": "AGPL-3.0-only"
 }
