@@ -672,8 +672,8 @@ fi
 # (in-memory store) and in headless Chrome (IndexedDB, with a reload).
 binding_pkg="$here/target/binding-pkg/release"
 binding_upstream="$here/target/binding-pkg/upstream"
-binding_node_tests=24
-binding_browser_checks=35
+binding_node_tests=28
+binding_browser_checks=41
 binding_build() {
 	command -v node >/dev/null || die "the browser binding needs Node 22 (node is not on PATH)"
 	[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 22 ] || die "the browser binding needs Node 22 or newer, found $(node --version)"

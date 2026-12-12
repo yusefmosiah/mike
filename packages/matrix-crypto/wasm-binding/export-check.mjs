@@ -25,25 +25,77 @@ import { existsSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 
-// This crate's additions (src/lib.rs), by kind. Change these with the crate.
+// This crate's additions (src/lib.rs), pinned whole: each function's
+// signature, each interface's members (names and types) and each type
+// alias, exactly as the generated declarations give them (whitespace
+// collapsed). A change to any of them fails until it is made here too,
+// deliberately. Change these with the crate.
+const PINNED = {
+    function: {
+        "decryptRoomEventChecked": "export function decryptRoomEventChecked(machine: OlmMachine, event: string, room_id: string, decryption_settings: DecryptionSettings): Promise<HybridDecryptedRoomEvent>;",
+        "encryptRoomEventChecked": "export function encryptRoomEventChecked(machine: OlmMachine, room_id: string, event_type: string, content: string): Promise<string>;",
+        "encryptStateEventChecked": "export function encryptStateEventChecked(machine: OlmMachine, room_id: string, event_type: string, state_key: string, content: string): Promise<string>;",
+        "hybridEncryptionAlgorithm": "export function hybridEncryptionAlgorithm(): EncryptionAlgorithm;",
+        "hybridGetRoomEncryption": "export function hybridGetRoomEncryption(machine: OlmMachine, room_id: string): Promise<HybridRoomEncryption | undefined>;",
+        "hybridModuleHealthy": "export function hybridModuleHealthy(): boolean;",
+        "hybridPrekeyHealth": "export function hybridPrekeyHealth(machine: OlmMachine): Promise<HybridPrekeyHealth>;",
+        "hybridRetireAfterRestore": "export function hybridRetireAfterRestore(machine: OlmMachine, options: HybridRetireOptions | undefined): Promise<void>;",
+        "hybridRoomAlgorithm": "export function hybridRoomAlgorithm(): string;",
+        "hybridSetRoomEncryption": "export function hybridSetRoomEncryption(machine: OlmMachine, room_id: string, options: HybridRoomEncryptionOptions | undefined): Promise<void>;"
+    },
+    interface: {
+        "HybridDecryptedRoomEvent": [
+            "decrypted: DecryptedRoomEvent;",
+            "algorithm: string;",
+            "trust: HybridSenderTrust;",
+            "shieldStrict: HybridShield;",
+            "shieldLax: HybridShield;",
+            "sessionId: string;",
+            "messageIndex: number;",
+            "senderCurve25519Key: string;"
+        ],
+        "HybridPrekeyHealth": [
+            "needsRetirement: boolean;",
+            "waitingForUpload: boolean;",
+            "waitingReports: number;",
+            "rotationHeldBack: string | null;",
+            "lastError: string | null;"
+        ],
+        "HybridRetireOptions": [
+            "force?: boolean;"
+        ],
+        "HybridRoomEncryption": [
+            "algorithm: string;",
+            "onlyAllowTrustedDevices: boolean;",
+            "encryptStateEvents: boolean;",
+            "sessionRotationPeriodMs: number | null;",
+            "sessionRotationPeriodMessages: number | null;"
+        ],
+        "HybridRoomEncryptionOptions": [
+            "onlyAllowTrustedDevices?: boolean;",
+            "encryptStateEvents?: boolean;",
+            "sessionRotationPeriodMs?: number;",
+            "sessionRotationPeriodMessages?: number;"
+        ],
+        "HybridShield": [
+            "color: \"red\" | \"grey\" | \"none\";",
+            "code: string | null;",
+            "message: string | null;"
+        ]
+    },
+    type: {
+        "HybridSenderTrust": "export type HybridSenderTrust = | \"verified\" | \"unverified-identity\" | \"identity-changed\" | \"unsigned-device\" | \"unknown-device\" | \"insecure-source\";"
+    },
+};
+
+// The additions' names by kind, from the pinned declarations.
 const ADDED = {
-    function: [
-        "decryptRoomEventChecked",
-        "encryptRoomEventChecked",
-        "encryptStateEventChecked",
-        "hybridEncryptionAlgorithm",
-        "hybridGetRoomEncryption",
-        "hybridModuleHealthy",
-        "hybridPrekeyHealth",
-        "hybridRetireAfterRestore",
-        "hybridRoomAlgorithm",
-        "hybridSetRoomEncryption",
-    ],
+    function: Object.keys(PINNED.function),
     // Declared for TypeScript only (no runtime value).
-    interface: ["HybridDecryptedRoomEvent", "HybridPrekeyHealth", "HybridRoomEncryption", "HybridRoomEncryptionOptions"],
+    interface: Object.keys(PINNED.interface),
+    type: Object.keys(PINNED.type),
     class: [],
     enum: [],
-    type: [],
     // In the module's export section only, not in the glue: the private
     // start function that chains the panic hook (wasm-bindgen calls it from
     // the module's start; the glue does not export it).
@@ -100,10 +152,16 @@ function declarations(dir) {
     const src = read(dir, "matrix_sdk_crypto_wasm.d.ts");
     const kinds = new Map();
     const members = new Map();
+    // The whole declaration of each function and type alias, whitespace
+    // collapsed (for pinning this crate's own).
+    const texts = new Map();
     const re = /^export (?:declare )?(function|class|enum|const enum|interface|type|const) ([A-Za-z_$][\w$]*)/gm;
     for (const m of src.matchAll(re)) {
         const kind = m[1] === "const enum" ? "enum" : m[1];
         kinds.set(m[2], kind);
+        if (kind === "function" || kind === "type") {
+            texts.set(m[2], src.slice(m.index, src.indexOf(";", m.index) + 1).replace(/\s+/g, " "));
+        }
         if (!["class", "enum", "interface"].includes(kind)) continue;
         const open = src.indexOf("{", m.index);
         let depth = 0;
@@ -120,7 +178,7 @@ function declarations(dir) {
             .filter((l) => l && !l.startsWith("//"));
         members.set(m[2], body);
     }
-    return { kinds, members };
+    return { kinds, members, texts };
 }
 
 /** The WebAssembly module's export section. */
@@ -143,8 +201,10 @@ function wasmExports(dir) {
 // Rust closure handed to JavaScript, one per closure signature) as a class
 // of their own: ours may have no trampoline upstream lacks (a new closure
 // signature crossing to JavaScript fails), while one of upstream's may be
-// missing, since the feature compiles out code that used it; those are
-// listed. Both builds must be the same profile (build.sh --upstream builds
+// missing (listed): wasm-bindgen may emit two numbered trampolines for one
+// closure signature where ours emits one (at this revision upstream has two
+// for the `FnMut()` cast, ours one). Nothing is lost: the glue only calls
+// trampolines its own module has. Both builds must be the same profile (build.sh --upstream builds
 // upstream's in the profile ours is), as dead-code elimination differs.
 const plumbing = (n) => /^__wbg|^__wbindgen/.test(n);
 const trampoline = (n) => /^wasm_bindgen_<hash>___convert__closures_/.test(n);
@@ -187,6 +247,19 @@ for (const [name, lines] of up.members) {
 }
 console.log(`members of upstream's ${up.members.size} classes, enums and interfaces: ${memberCount} lines, compared one by one`);
 
+// 1b. Our own declarations, against the pinned ones.
+let pinnedCount = 0;
+for (const [kind, entries] of Object.entries(PINNED)) {
+    for (const [name, want] of Object.entries(entries)) {
+        pinnedCount++;
+        const got = kind === "interface" ? ours.members.get(name) : ours.texts.get(name);
+        if (JSON.stringify(got) !== JSON.stringify(want)) {
+            failures.push(`${kind} ${name} differs from its pinned declaration: got ${JSON.stringify(got)}, pinned ${JSON.stringify(want)}`);
+        }
+    }
+}
+console.log(`this crate's declarations: ${pinnedCount} (functions, interfaces and a type), each the same as pinned`);
+
 // 2. The glue: ES module against upstream's, CommonJS copy against ours.
 const jsUp = esExports(read(upstreamDir, "matrix_sdk_crypto_wasm_bg.js"));
 const jsOurs = esExports(read(oursDir, "matrix_sdk_crypto_wasm_bg.js"));
@@ -222,7 +295,7 @@ const goneTramps = trampUp.filter((n) => !trampOurs.includes(n));
 if (newTramps.length) failures.push(`closure trampolines upstream's build does not have: ${newTramps.join(", ")}`);
 console.log(
     `closure trampolines: upstream ${trampUp.length}, ours ${trampOurs.length}, new ${newTramps.length}` +
-        (goneTramps.length ? `; compiled out with the feature: ${goneTramps.join(", ")}` : ""),
+        (goneTramps.length ? `; upstream's not in ours (the glue calls only its own module's): ${goneTramps.join(", ")}` : ""),
 );
 console.log(
     `wasm-bindgen plumbing (__wbg*, __wbindgen*; not compared): glue upstream ${jsUp.length - api(jsUp).length}, ours ${jsOurs.length - api(jsOurs).length}; ` +
@@ -250,7 +323,7 @@ const leaked = [...jsOurs, ...wasmOurs, ...ours.kinds.keys()].filter((n) => hand
 if (leaked.length) failures.push(`the handshake crate's own exports leaked in: ${sorted(leaked).join(", ")}`);
 
 console.log(
-    `additions: functions ${ADDED.function.join(", ")}; interfaces ${ADDED.interface.join(", ")}; ` +
+    `additions: functions ${ADDED.function.join(", ")}; interfaces ${ADDED.interface.join(", ")}; types ${ADDED.type.join(", ")}; ` +
         `module only ${ADDED.wasmOnly.join(", ")}` +
         `; inherited key paths allowed (inert, not for the driver): ${INHERITED_KEY_PATHS.join(", ")}`,
 );
