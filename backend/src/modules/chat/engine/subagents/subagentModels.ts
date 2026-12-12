@@ -87,7 +87,7 @@ export function resetSubagentPriceCacheForTests(): void {
     prices = undefined;
 }
 
-/** OpenRouter catalog ids a Mike model id may be listed under. */
+/** OpenRouter catalog ids a Scripta model id may be listed under. */
 function catalogCandidates(id: string): string[] {
     if (id.startsWith("openrouter/")) return [id.slice("openrouter/".length)];
     if (id.startsWith("claude")) {

@@ -26,7 +26,7 @@ export type HistoryItem = {
 
 /** How pi-durable introduces a compaction summary in the transcript. */
 const SUMMARY_PREFIX = "The conversation history before this point was compacted into the following summary:";
-// Mike stamps a user message with its send time; `at` carries that instead.
+// Scripta stamps a user message with its send time; `at` carries that instead.
 const STAMP = /^\[(?:Sent|Answered): [^\]\n]*\]\n/;
 
 const SEARCH_LIMIT = 20;
@@ -53,7 +53,7 @@ function contentText(content: unknown): string {
 function messageText(message: Message): { role: HistoryRole; text: string } | null {
   if (message.role === "user") {
     const text = contentText(message.content);
-    // Compaction summaries and Mike's own notes to the model are not the conversation.
+    // Compaction summaries and Scripta's own notes to the model are not the conversation.
     if (text.startsWith(SUMMARY_PREFIX) || text.startsWith("<harness>")) return null;
     const said = withoutTurnContext(withoutThreadMemory(text.trim())).replace(STAMP, "").trim();
     return said ? { role: "user", text: said } : null;

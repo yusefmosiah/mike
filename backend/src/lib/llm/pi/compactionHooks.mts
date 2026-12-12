@@ -1,4 +1,4 @@
-// Wires Mike's compaction (compaction.mts) into pi-durable: the summary every
+// Wires Scripta's compaction (compaction.mts) into pi-durable: the summary every
 // compaction writes, with the conversation's memory as it is now, and the
 // owner's auto-compact threshold.
 
@@ -20,7 +20,7 @@ import { safeError } from "../../safeError.js";
 import { defaultAutocompactTokens, messageIds, writeSummary } from "./compaction.mjs";
 
 /**
- * The settings Mike opens the Harness with. A 32k reserve leaves a thinking
+ * The settings Scripta opens the Harness with. A 32k reserve leaves a thinking
  * model room to answer at the window's edge, and 30k of recent context stays
  * verbatim. These thresholds near the window's end are the backstop; the
  * owner's auto-compact threshold (below) normally compacts much earlier.
@@ -95,7 +95,7 @@ export function compactionExtension(harness: () => Harness | undefined): Extensi
             compaction.messages,
             async (messages) => {
               if (!model) throw new Error("no model");
-              // As pi-durable sends a turn: Mike's Harness sets no stream options.
+              // As pi-durable sends a turn: Scripta's Harness sets no stream options.
               return api.models.completeSimple(
                 model,
                 { messages },

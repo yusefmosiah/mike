@@ -6,7 +6,7 @@ is required.
 
 The stack includes:
 
-- the Mike frontend and backend;
+- the Scripta frontend and backend;
 - Postgres, and GoTrue for authentication;
 - RustFS for S3-compatible object storage; and
 - Mailpit for local authentication email.
@@ -61,7 +61,7 @@ pulling new migrations, `docker compose up db-init` (or
 
 | Service | Address | Notes |
 | --- | --- | --- |
-| Mike | `http://localhost:3000` | Main application |
+| Scripta | `http://localhost:3000` | Main application |
 | GoTrue | `http://localhost:54321` | Auth server (confirmation links, OAuth callbacks) |
 | Postgres | `localhost:54322` | Host access for database tools |
 | RustFS console | `http://localhost:9001` | `rustfsadmin` / `rustfsadmin` |
@@ -77,7 +77,7 @@ localhost but must be regenerated before exposing an instance anywhere.
 ## Local registration and email
 
 By default, a local email-and-password registration is automatically confirmed
-and the new user is signed in. GoTrue sends authentication email; the Mike
+and the new user is signed in. GoTrue sends authentication email; the Scripta
 backend does not send it directly.
 
 To exercise the confirmation-email flow, set
@@ -123,7 +123,7 @@ Google account as an OAuth test user while the Google app remains in testing.
 ## Local models with Ollama
 
 [Ollama](https://ollama.com) models are discovered dynamically. Anything shown
-by `ollama list` appears in Mike's model pickers under **Local**, without an API
+by `ollama list` appears in Scripta's model pickers under **Local**, without an API
 key.
 
 The Dockerized backend reaches Ollama on the host at
@@ -131,14 +131,14 @@ The Dockerized backend reaches Ollama on the host at
 available elsewhere.
 
 Choose a model that fits the host's available memory, pull it, then refresh
-Mike. Replace `MODEL_TAG` with a tag from the Ollama library:
+Scripta. Replace `MODEL_TAG` with a tag from the Ollama library:
 
 ```bash
 ollama pull MODEL_TAG
 ```
 
 Models with tool-calling support can drive the full assistant. If a local model
-rejects tools, Mike retries without them so plain chat can continue. Model size
+rejects tools, Scripta retries without them so plain chat can continue. Model size
 has a significant effect on speed and memory use, especially during tabular
 review where the model may run across many cells.
 
@@ -164,7 +164,7 @@ data flows. See [Safe local testing](safe-local-testing.md) for guidance.
 
 ## Error tracking locally
 
-Error reporting is enabled by default using Mike's community Sentry project.
+Error reporting is enabled by default using Scripta's community Sentry project.
 Set `SENTRY_DISABLED=true` to opt out on the backend, and use
 `NEXT_PUBLIC_SENTRY_DISABLED=true` or `REACT_APP_SENTRY_DISABLED=true` for the
 web app or Word add-in. To watch events locally instead, run

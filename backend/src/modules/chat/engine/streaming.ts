@@ -670,7 +670,7 @@ export async function runLLMStream(params: {
   // before their first cell in each message (workstationGate).
   let guestAllowed = !isGuest || !!guestCode?.standing;
   // A guest runs code in the host's workstation but cannot save its files
-  // into Mike, and the host's documents are not re-synced for them.
+  // into Scripta, and the host's documents are not re-synced for them.
   const workstationTools = !workstation || isGuest
     ? []
     : [...WORKSTATION_TOOLS, ...(vaultEnabled() ? VAULT_TOOLS : [])];

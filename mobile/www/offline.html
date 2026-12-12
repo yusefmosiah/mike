@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-    <title>Mike</title>
+    <title>Scripta</title>
     <style>
       :root { color-scheme: light dark; --bg: #f9fafb; --fg: #111827; --muted: #6b7280; --accent: #0088ff; }
       @media (prefers-color-scheme: dark) { :root { --bg: #111214; --fg: #f3f4f6; --muted: #9ca3af; } }
@@ -18,14 +18,14 @@
   </head>
   <body>
     <main>
-      <h1>Mike can't be reached</h1>
+      <h1>Can't reach the server</h1>
       <p>Check your connection (and the firm VPN, if you use one), then try again.</p>
       <button type="button" id="retry">Try again</button>
     </main>
     <script src="server.js"></script>
     <script>
       document.getElementById("retry").addEventListener("click", () => {
-        location.replace(window.MIKE_SERVER_URL || "/");
+        location.replace(window.APP_SERVER_URL || window.MIKE_SERVER_URL || "/");
       });
     </script>
   </body>

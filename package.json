@@ -3,6 +3,10 @@
     "private": true,
     "scripts": {
         "verify": "node scripts/verify.mjs",
+        "brand:sync": "node packages/brand/scripts/sync.mjs",
+        "brand:check": "node packages/brand/scripts/sync.mjs --check",
+        "brand:rename": "node packages/brand/scripts/rename.mjs",
+        "brand:test": "node --test packages/brand/test/*.test.mjs",
         "typecheck:e2e": "tsc --ignoreConfig --noEmit --module nodenext --moduleResolution nodenext --target es2022 --skipLibCheck --esModuleInterop --types node e2e/*.ts playwright.config.ts",
         "test:e2e": "playwright test",
         "test:e2e:local": "bash scripts/e2e-local-stack.sh",

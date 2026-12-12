@@ -1,5 +1,5 @@
 // Spike-only fixtures: every test owns a random schema in the throwaway
-// `pi_spike` database, never Mike's application database.
+// `pi_spike` database, never Scripta's application database.
 import { randomUUID } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import pg from "pg";

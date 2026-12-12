@@ -1,7 +1,7 @@
 import type { AssistantEvent as WireAssistantEvent } from "@mike/contracts";
 import { isImageFilename, MEDIA_EXTENSIONS } from "@/app/lib/documentUploadValidation";
 import { nativeBrowserSupported, openInNativeBrowser } from "@/app/lib/nativeBrowser";
-// Shared TypeScript types for the Mike web app
+// Shared TypeScript types for the Scripta web app
 
 import type {
   SourceDocument,
@@ -605,7 +605,7 @@ export function webCitationOriginalUrl(citation: WebCitation): string | null {
   return `${citation.url}${citation.url.includes("#") ? "" : "#"}:~:text=${directive}`;
 }
 
-/** Opens a cited web page in a new browser tab, with no access back to Mike. */
+/** Opens a cited web page in a new browser tab, with no access back to Scripta. */
 export function openWebCitation(citation: WebCitation): void {
   // The server accepts only http(s) URLs; a stored citation is checked again.
   const url = webCitationOriginalUrl(citation);

@@ -1,4 +1,4 @@
-// save_to_mike: a file in the workstation becomes a Mike document, or a new
+// save_to_mike: a file in the workstation becomes a Scripta document, or a new
 // version of one (goals/mission-16-documents-in-workstation.md). Nothing comes
 // back from the VM any other way.
 //

@@ -1,5 +1,5 @@
 // The workstation's view of a user's documents (goals/mission-16-documents-in-workstation.md):
-// every document they can read in Mike, as a path under ~/mike.
+// every document they can read in Scripta, as a path under ~/mike.
 //
 //   projects/<project>/<folder>/.../<file>
 //   library/<folder>/.../<file>

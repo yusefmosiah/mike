@@ -125,12 +125,12 @@ All of these wait for the owner to set the final name. None is started.
 
 | Item | Who | Status |
 | --- | --- | --- |
-| Final product name (the per-install brand setting already centralises it for web, API and Word add-in) | Owner act | Set to Scripta on 2026-12-11, with the note that it may change again. Applied in the repository by station S11 (in progress). |
-| Rename scripts and runbook ([renaming.md](renaming.md)) | Agent build | In progress. Station S11. |
-| Bundle identifier, Android application id, URL scheme | Owner act, then agent build | Blocked on the name. |
+| Final product name (the per-install brand setting already centralises it for web, API and Word add-in) | Owner act | Set to Scripta on 2026-12-11, with the note that it may change again. Applied in the repository by station S11 with the rename scripts (web, API, Word add-in, phone and Mac app names, sign-in email sender, documentation). |
+| Rename scripts and runbook ([renaming.md](renaming.md)) | Agent build | Built by station S11 (`npm run brand:rename`, `brand:sync`, `brand:check`), awaiting review. |
+| Bundle identifier, Android application id, URL scheme | Owner act, then agent build | The URL scheme placeholder is `scripta`; the bundle and application ids keep their placeholders (`com.firm.mike`, `com.yusefmosiah.mike`) until the owner chooses final ones ([renaming.md](renaming.md), section 4). |
 | Domain, associated domains, push topic | Owner act, then agent build | Blocked on the name. |
 | Store records (App Store Connect, Play Console) | Owner act | Blocked on the name and accounts. |
-| Mobile, desktop and infrastructure identifiers that still carry the old name | Agent build after the name | Blocked on the name. |
+| Mobile, desktop and infrastructure identifiers that still carry the old name | Agent build after the name; infrastructure needs the owner's sign-off | Listed by class in [renaming.md](renaming.md), section 3; most are internal names recommended to stay. |
 | Protocol labels and key contexts | Already free of any product name; nothing to rename. | Done (checked by tests in the cryptography packages). |
 
 ## What is not ready, in one list

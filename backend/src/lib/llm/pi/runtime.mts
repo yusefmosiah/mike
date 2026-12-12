@@ -1,7 +1,7 @@
-// Mike's model loop, on Pi Durable and pi-ai.
+// Scripta's model loop, on Pi Durable and pi-ai.
 //
 // One Harness per process over the Postgres adapter, in its own schema of
-// Mike's database. Each Mike chat maps to a lineage of Pi conversations, keyed
+// Scripta's database. Each Scripta chat maps to a lineage of Pi conversations, keyed
 // by stored message ids: a turn continues its parent answer's conversation, and
 // a second prompt version or a regenerated answer forks at the parent. Chats
 // begun before this runtime fall back to matching history text. A turn submits
@@ -9,10 +9,10 @@
 // the model sees. Calls without a chat (memory curator, extraction) run on a
 // throwaway in-memory Harness.
 //
-// Every Mike model id resolves through ./providers.mts to pi-ai. This sits
+// Every Scripta model id resolves through ./providers.mts to pi-ai. This sits
 // behind `streamChatWithTools`; everything above it (prompt building,
 // guardrails, client tools, the dispatcher, citations, persistence of
-// chat_messages) is Mike's. Tools execute through the live request's
+// chat_messages) is Scripta's. Tools execute through the live request's
 // `runTools`. A chat turn records how to drive it again, so after a restart
 // its run resumes into a new request; reads replay, writes are answered as
 // interrupted. Pi's own retry is off: a generation that stops partway (an
@@ -110,12 +110,12 @@ import type {
 // and `??` would have kept the empty string and failed `CREATE SCHEMA ""`.
 const SCHEMA = process.env.PI_DURABLE_SCHEMA?.trim() || "pi_durable";
 
-/** Where a stored Mike message lives in Pi: its conversation and entry. */
+/** Where a stored Scripta message lives in Pi: its conversation and entry. */
 type MessagePlace = { conversation: number; entry: number };
 
 /**
- * A Mike chat's Pi lineage: the conversations holding its branches, oldest
- * first, and where each stored Mike message (user prompt or answer) landed.
+ * A Scripta chat's Pi lineage: the conversations holding its branches, oldest
+ * first, and where each stored Scripta message (user prompt or answer) landed.
  */
 type LineageState = { conversations: number[]; messages: Record<string, MessagePlace> };
 
@@ -135,7 +135,7 @@ const ChatLineage = defineDocFamily<LineageState, null>({
 });
 
 /**
- * Every Mike tool schema the runtime has offered, by name. The tool registry
+ * Every Scripta tool schema the runtime has offered, by name. The tool registry
  * lives in memory, so after a restart it is rebuilt from here before Pi resumes
  * the tool calls a crash interrupted.
  */
@@ -189,7 +189,7 @@ type TurnBinding = {
   /**
    * End the turn with this error: a failing runTools (the ask_inputs pause
    * among them) stops the run before another model request, and the turn
-   * rejects with the error, as Mike's dispatcher expects.
+   * rejects with the error, as Scripta's dispatcher expects.
    */
   halt: (error: unknown) => void;
   /** Output tokens the conversation may spend; past it, tools answer "report now". A subagent's budget. */
@@ -274,7 +274,7 @@ type Runtime = {
 };
 
 /**
- * Mike's default tool-round budget for a turn: a backstop against a runaway
+ * Scripta's default tool-round budget for a turn: a backstop against a runaway
  * loop, not a working limit. A long task should finish, not be cut off.
  */
 const DEFAULT_MAX_ROUNDS = 1_000;
@@ -388,7 +388,7 @@ async function openRuntime(storage?: Storage): Promise<Runtime> {
       models: catalog.models,
       registry,
       settings: {
-        // Mike writes the summary (compactionHooks.mts) and usually compacts at
+        // Scripta writes the summary (compactionHooks.mts) and usually compacts at
         // the owner's auto-compact threshold, well before these.
         compaction: COMPACTION_SETTINGS,
         // A failed generation reaches `runTurn`, which retries it or continues
@@ -434,7 +434,7 @@ async function openRuntime(storage?: Storage): Promise<Runtime> {
     void harness
       .commit(async (tx) => {
         const known = await tx.doc(ToolSchemas);
-        // Mike's schemas are built in code and may hold `undefined` fields;
+        // Scripta's schemas are built in code and may hold `undefined` fields;
         // the stored copy must be plain JSON.
         for (const schema of schemas) {
           known[schema.function.name] = JSON.parse(JSON.stringify(schema)) as StoredToolSchema;
@@ -538,7 +538,7 @@ async function roundsSince(api: { commit: Conversation["commit"]; conversationId
   }, background);
 }
 
-/** A Mike tool: its schema as declared, executed by the live request that offered it. */
+/** A Scripta tool: its schema as declared, executed by the live request that offered it. */
 function mikeTool(
   schema: OpenAIToolSchema,
   bindings: Bindings,
@@ -639,7 +639,7 @@ async function historyOf(harness: Harness | undefined, id: ConversationId, conte
 // Code calling `tools.delegate` starts a child conversation owned by the
 // calling tool's task (Pi Durable's subagent pattern: aborting the call
 // aborts the child, and the parent is idle only once the child is). The
-// parent turn's host (Mike's module side) checks the request and supplies the
+// parent turn's host (Scripta's module side) checks the request and supplies the
 // child's model, instructions, read-only tools and budgets; the child runs on
 // its own binding, so its tool calls reach only its own runner. A child
 // cannot delegate (depth 1).
@@ -1734,7 +1734,7 @@ export async function subagentTranscriptOnPi(childId: string): Promise<SubagentT
 }
 
 // ---------------------------------------------------------------------------
-// History: Mike messages <-> Pi entries
+// History: Scripta messages <-> Pi entries
 // ---------------------------------------------------------------------------
 
 function userText(content: LlmUserContent | Message["content"] | undefined): string {
@@ -1746,7 +1746,7 @@ function userText(content: LlmUserContent | Message["content"] | undefined): str
     .trim();
 }
 
-// Mike stamps user messages with their send time when it builds a request, and
+// Scripta stamps user messages with their send time when it builds a request, and
 // re-derives older stamps every turn (positionally, so a branched chat can shift
 // them). Pi keeps each message exactly as first sent; matching ignores stamps.
 const STAMP = /^\[(?:Sent|Answered): [^\]\n]*\]\n/;
@@ -1790,7 +1790,7 @@ function withThreadMemory(content: string | (TextContent | ImageContent)[], memo
 }
 
 /**
- * Mike content as a Pi user message. An image goes in as its fallback text when
+ * Scripta content as a Pi user message. An image goes in as its fallback text when
  * the turn's model cannot see images: for a rendered page that text is the page
  * itself, which pi-ai's own "(image omitted)" placeholder would lose.
  */
@@ -1835,7 +1835,7 @@ async function nextEntryId(conversation: Conversation): Promise<EntryId> {
   return ((latest?.id ?? 0) + 1) as EntryId;
 }
 
-/** A note Mike sent the model itself (to retry, continue or rewrite an answer), not something the person wrote. */
+/** A note Scripta sent the model itself (to retry, continue or rewrite an answer), not something the person wrote. */
 function isHarnessNote(entry: EntryRecord): boolean {
   const message = entry.model?.[0];
   return message?.role === "user" && userText(message.content).startsWith("<harness>");
@@ -2175,7 +2175,7 @@ async function runTurn(runtime: Runtime, params: StreamChatParams): Promise<Stre
       : undefined) ??
     (await conversationFor(harness, chatKey, history, ref, vision));
 
-  // One commit fixes this turn's agent: model, effort, Mike's system prompt, and
+  // One commit fixes this turn's agent: model, effort, Scripta's system prompt, and
   // the offered tools. A resumed turn keeps the agent it started with.
   let providerSession = "";
   await conversation.commit(async (tx) => {

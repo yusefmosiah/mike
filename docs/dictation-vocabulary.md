@@ -19,7 +19,7 @@ second 99 MB model and rewrote unrelated words; it is step 2, not now.
 
 ## Step 1 (this change)
 
-### The list lives in the Mike account
+### The list lives in the Scripta account
 
 - Each user has a dictation vocabulary: a list of terms (a phrase of 1–4
   words, at most 64 characters; at most 500 terms), stored server-side with

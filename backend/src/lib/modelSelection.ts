@@ -203,7 +203,7 @@ export async function resolveEffectiveChatModel(args: {
  * A saved title preference is an explicit override. Otherwise first-party
  * chat models map to that provider's cheapest title-tier model, and OpenCode
  * Go chats to its first flash model (the chat already holds that key).
- * Other routers and local models reuse the exact chat model because Mike
+ * Other routers and local models reuse the exact chat model because Scripta
  * cannot safely infer a cheaper equivalent within an external/dynamic
  * catalog.
  */

@@ -1,9 +1,9 @@
 {
   "name": "mike-desktop",
-  "productName": "Mike",
+  "productName": "Scripta",
   "version": "0.1.0",
   "private": true,
-  "description": "Mike for Mac: a desktop window around the Mike web app",
+  "description": "The Mac app: a desktop window around the web app",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",

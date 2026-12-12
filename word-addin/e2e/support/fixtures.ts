@@ -20,6 +20,8 @@
  * Seed setters affecting the initial mount must be called before
  * gotoTaskpane().
  */
+import { readFileSync } from "node:fs";
+import path from "node:path";
 import { test as base, expect, Page } from "@playwright/test";
 import {
   installOfficeMock,
@@ -827,4 +829,9 @@ export const test = base.extend<{ addin: Addin }>({
 });
 
 export { expect };
+
+/** The product's name as the add-in shows it (packages/brand/brand.json). */
+export const BRAND_NAME: string = JSON.parse(
+  readFileSync(path.resolve(__dirname, "../../../packages/brand/brand.json"), "utf8"),
+).name;
 export type { WordBookmarkSnapshot } from "./office-mock";

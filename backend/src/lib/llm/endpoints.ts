@@ -1,4 +1,4 @@
-// Where Mike's model providers live and which key a request uses: a user's own
+// Where Scripta's model providers live and which key a request uses: a user's own
 // key first, then the deployment's environment (with the aliases Settings also
 // accepts). Shared by every model runtime; free of any SDK.
 import type { Provider, UserApiKeys } from "./types";

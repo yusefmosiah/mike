@@ -1,7 +1,21 @@
 {
-  "name": "Mike",
+  "name": "Scripta",
+  "slug": "scripta",
+  "formerNames": [
+    "Mike"
+  ],
   "title": "private ai stack",
   "description": "An open-source AI agent for knowledge work: research, analysis, writing and documents.",
   "website": "https://mikeoss.com",
-  "sourceUrl": "https://github.com/yusefmosiah/mike"
+  "sourceUrl": "https://github.com/yusefmosiah/mike",
+  "emailSenderName": "Scripta",
+  "identifierStatus": "placeholder",
+  "urlScheme": "scripta",
+  "mobile": {
+    "appId": "com.firm.mike"
+  },
+  "desktop": {
+    "appId": "com.yusefmosiah.mike",
+    "dataDirName": "Mike"
+  }
 }

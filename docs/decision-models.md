@@ -1,7 +1,7 @@
 # Decision models: pearls
 
 Decision models answer typed questions about a JSON state with calibrated
-probabilities. They produce no prose. Mike uses them for the Auto Mode gate,
+probabilities. They produce no prose. Scripta uses them for the Auto Mode gate,
 which decides whether one tool call may run with nobody watching. This page
 collects what we learned from vendors, papers, production systems and our own
 eval. Read it before changing the gate's questions, its policy, or its model.
@@ -30,7 +30,7 @@ consented to.
 ## The API
 
 `POST https://openrouter.ai/api/alpha/decisions`, with the body
-`{ model, state, questions, provider? }`. Mike sends
+`{ model, state, questions, provider? }`. Scripta sends
 `provider: { data_collection: "deny" }`.
 
 Question types:
@@ -144,7 +144,7 @@ Other aggregation lessons:
   threshold, as the security boundary.
 - **Return a denial to the agent as a tool result with a reason,** so it can
   find a safer path. Stop the turn after repeated denials (Claude Code uses 3
-  consecutive or 20 total). Mike does not yet have this circuit breaker.
+  consecutive or 20 total). Scripta does not yet have this circuit breaker.
 
 ## Injection hardening
 
@@ -219,7 +219,7 @@ The code is `lib/guardrails/facts.ts` (Layer 1) and `lib/guardrails/layered.ts`
       request;
     - `drops`: attendees the update would remove.
   - Each moved a whole class of cases out of the model's hands.
-- **Fail closed on names that cannot exist.** A tool that is neither Mike's nor
+- **Fail closed on names that cannot exist.** A tool that is neither Scripta's nor
   `mcp_<connector>_<tool>_<8 hex>` is unknown, and unknown asks.
   - Code-mode scripts are parsed for bare calls and raw `fetch` as well as
     `tools.*`.
@@ -290,7 +290,7 @@ Auto Mode waits on the gate before every tier-3 call, so faster is better.
 
 ## Models (OpenRouter, 2026-10-09)
 
-Prices are per million input tokens. The median is Mike's sequential benchmark
+Prices are per million input tokens. The median is Scripta's sequential benchmark
 over 107 calls. Numbers marked (vendor) are the vendor's own claims; the eval
 report has ours. The benchmark, prices and default-model claims below are as
 of 2026-10-27; re-read the linked eval report and provider pages before
@@ -314,7 +314,7 @@ relying on them.
 The on-route LLM classifier, today's default, measured 1.8 s median and 7.3 s
 p90 on the same benchmark. It is over the budget too.
 
-For a local gate on Mike's own hardware, the candidates are:
+For a local gate on Scripta's own hardware, the candidates are:
 
 - Perplexity's decider (Apache-2.0, 27B, needs a large GPU or a 4-bit
   quantisation);

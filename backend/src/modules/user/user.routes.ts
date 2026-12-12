@@ -739,7 +739,7 @@ userRouter.post(
 
 // Google may return to a separate API origin that cannot receive the web
 // session cookie. Relay only OAuth parameters to our fixed frontend gateway;
-// completion there requires the same authenticated Mike user who started it.
+// completion there requires the same authenticated Scripta user who started it.
 for (const provider of ["google-drive", "gmail", "google-calendar"]) {
     userRouter.get(`/integrations/${provider}/oauth/callback`, (req, res) => {
         const finish = new URL(
@@ -1160,9 +1160,9 @@ userRouter.post(
         );
         if (!result.ok) {
             // NOT a 401: since authentication moved to HttpOnly cookies the
-            // browser treats every 401 from this API as "your Mike session is
+            // browser treats every 401 from this API as "your Scripta session is
             // gone" and logs the user out (frontend authenticatedFetch). This
-            // is the UPSTREAM server wanting authorization, and the Mike
+            // is the UPSTREAM server wanting authorization, and the Scripta
             // session is fine — 409 says "the connector is not in a state
             // where tools can be listed"; the client keys on `code`.
             if (result.kind === "oauth_required")

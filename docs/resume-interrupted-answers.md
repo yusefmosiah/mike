@@ -82,7 +82,7 @@ add a regression test reproducing the sequence.
 
 ### 4. Continue, don't retry, once text has been shown
 
-Mike's runtime owns retries instead of pi:
+Scripta's runtime owns retries instead of pi:
 
 - Turn pi's automatic retry off for chat generations (`settings.retry`),
   so every failed attempt reaches `runTurn`.

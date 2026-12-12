@@ -1,6 +1,6 @@
 # Error tracking with Sentry
 
-Every Mike runtime can report unexpected failures to [Sentry](https://sentry.io)
+Every Scripta runtime can report unexpected failures to [Sentry](https://sentry.io)
 (or any Sentry-compatible endpoint, including a self-hosted instance):
 
 | Runtime | SDK | Enabled by |
@@ -11,7 +11,7 @@ Every Mike runtime can report unexpected failures to [Sentry](https://sentry.io)
 | Web app, Next.js server (the `/api` gateway) | `@sentry/nextjs` | `SENTRY_DSN` in the frontend's runtime environment |
 | Word add-in (task pane, ribbon commands, OAuth dialog) | `@sentry/react` | `REACT_APP_SENTRY_DSN` at **build** time |
 
-**On by default.** Error reports are sent to the Mike project's own Sentry by default, so the
+**On by default.** Error reports are sent to the Scripta project's own Sentry by default, so the
 maintainers can fix failures encountered by forks and self-hosted installs.
 Before network transmission, every runtime rebuilds reports from an explicit
 allowlist: code locations and line numbers, controlled operation labels,
@@ -32,21 +32,22 @@ records the final transport boundary that closes them. Internal source-code
 filenames identify the failing code; client document filenames are excluded.
 
 Resolution order, per runtime: `*_SENTRY_DISABLED=true` → off;
-`*_SENTRY_DSN` set → that DSN; otherwise the built-in Mike project DSN. Backend test
+`*_SENTRY_DSN` set → that DSN; otherwise the built-in Scripta project DSN. Backend test
 processes (vitest, `NODE_ENV=test`) never report unless
 `SENTRY_ALLOW_IN_TESTS=true`. Browser tests disable reporting or use intercepted
 transports. Every event carries `install=community` unless
 the deployment sets `SENTRY_INSTALL=official` (env, all three runtimes), and
 `environment` defaults to `self-hosted`, so the official deployment and the
 community are separable in Sentry. The boot log says which applies:
-`[sentry] enabled for api → Mike project Sentry (community install). Opt out
-with SENTRY_DISABLED=true or point SENTRY_DSN at your own project.`
+`[sentry] enabled for api → <name> project Sentry (community install). Opt out
+with SENTRY_DISABLED=true or point SENTRY_DSN at your own project.`, where
+`<name>` is the product's name from `packages/brand/brand.json`.
 
 ### Public DSNs and default-on reporting
 
 **Public DSN does not mean public error reports.** A DSN lets an SDK submit
 events; it does not grant access to read stored events or administer the
-Sentry organization. Mike's default reports go to the maintainers' `mike-xp`
+Sentry organization. Scripta's default reports go to the maintainers' `mike-xp`
 organization. The source-map upload token (`SENTRY_AUTH_TOKEN`) is a separate,
 privileged secret and must never appear in source or browser bundles. See
 [Sentry's explanation of public DSNs](https://www.sentry.help/en/articles/13964341-my-dsn-key-is-publicly-visible-is-this-a-security-vulnerability).
@@ -58,10 +59,10 @@ installing their underlying libraries automatically reports to their authors:
 | Project | What its own source or documentation establishes |
 | --- | --- |
 | [Zulip Desktop](https://github.com/zulip/zulip-desktop/blob/1cc112def5cd4b0b3ffe15c0857258c527b4421a/app/main/sentry.ts) (Apache-2.0) | Publishes a Sentry DSN. Packaged builds report unless the user disables `errorReporting`; development builds are excluded. |
-| [Element Web](https://github.com/element-hq/element-web/blob/5fc4f4090cea4357bf101e051e9864cde7610145/apps/web/element.io/develop/config.json) (AGPL/GPL options) | Publishes a Sentry DSN in its develop deployment configuration. Its [integration](https://github.com/element-hq/element-web/blob/5fc4f4090cea4357bf101e051e9864cde7610145/apps/web/src/sentry.ts) explicitly submits bug reports; this is not evidence of Mike's same automatic reporting policy. |
+| [Element Web](https://github.com/element-hq/element-web/blob/5fc4f4090cea4357bf101e051e9864cde7610145/apps/web/element.io/develop/config.json) (AGPL/GPL options) | Publishes a Sentry DSN in its develop deployment configuration. Its [integration](https://github.com/element-hq/element-web/blob/5fc4f4090cea4357bf101e051e9864cde7610145/apps/web/src/sentry.ts) explicitly submits bug reports; this is not evidence of Scripta's same automatic reporting policy. |
 | [GitLab Service Ping](https://docs.gitlab.com/development/internal_analytics/service_ping/) | Documents default-on telemetry sending a weekly usage payload to GitLab. This is a precedent for default-on usage reporting, not proof of default-on Sentry crash reporting from self-managed instances. GitLab's [Sentry setup](https://docs.gitlab.com/omnibus/settings/configuration/#error-reporting-and-logging-with-sentry) asks administrators to enable it and supply their own DSNs. |
 
-Mike's policy remains explicit: automatic error reporting is on by default,
+Scripta's policy remains explicit: automatic error reporting is on by default,
 with the exclusions above, an opt-out, and an alternative destination under
 the operator's control. Other projects' choices do not imply identical data
 collection, privacy guarantees, or consent policies.
@@ -77,9 +78,9 @@ cannot stop that sender. The controls below protect different things:
 | Quota budget in the final transport | Per issue as Sentry groups it (the diagnostic fingerprint, error type and top frame), only occurrences 1, 2, 4, 8, … are sent, each tagged `occurrence`; the count restarts after an hour without that issue. Each SDK client also sends at most 50 events a day across all issues. Diagnostic test probes skip the per-issue step. A loop failing every second costs about 17 events a day per issue. This replaced a flat 60-a-minute cap, under which one install's stuck poll loops used the whole 5,000-event month in nine hours (2026-09-23). | Per process, worker thread, browser tab, or task pane, so a fleet of installs still adds up. Restarts reset it. Installs built before this change keep the old cap until they update. Does not stop direct submissions to the public DSN. |
 | Duplicate and expected-error suppression | Explicit reports mark the same error object to prevent a later console/unhandled duplicate. API 4xx and deliberate client cancellations are excluded from the API reporting paths. | New error objects or independent console messages can still produce events. Grouping several events into one issue does not make them one quota unit. |
 | Non-error telemetry | The final transport rejects sessions, transactions, spans, logs, replay, attachments and every other non-error item. | Adding a new telemetry category requires an explicit privacy-reviewed policy change. |
-| Sentry spike protection | Enabled on all three Mike projects when checked on 2026-09-22 UTC. | Uses historical volume; Sentry explicitly says it must not be the sole defense. |
+| Sentry spike protection | Enabled on all three Scripta projects when checked on 2026-09-22 UTC. | Uses historical volume; Sentry explicitly says it must not be the sole defense. |
 | Inbound filters | The frontend project has browser-extension, crawler, legacy-browser, hydration-error, and chunk-load-error filters enabled; localhost filtering is off (checked on the same date). | Filters can hide genuine bugs too. Custom release/message filters are unavailable on the current plan; no custom IP blocklist was set on the inspected frontend project. |
-| Hard DSN rate limit | The inspected frontend key has no custom limit. Its controls require Business or above, while Mike currently uses Developer with 5,000 errors per month. | The monthly allowance can be exhausted, leaving genuine new errors unrecorded. |
+| Hard DSN rate limit | The inspected frontend key has no custom limit. Its controls require Business or above, while Scripta currently uses Developer with 5,000 errors per month. | The monthly allowance can be exhausted, leaving genuine new errors unrecorded. |
 | Official/community isolation | Separate backend, frontend, and add-in projects; official and community events currently share each runtime's default key/project. | `install=official` is a client-supplied tag, not authentication or a reserved quota. |
 
 These are a dated account audit, not settings enforced by the repository.
@@ -104,7 +105,7 @@ For stronger protection, maintainers should:
    when the allowance is consumed. No plan upgrade was made for this audit.
 4. Review accepted, filtered, and dropped events in Stats & Usage. Keep noise
    filters narrow; specifically review whether dropping hydration and chunk
-   loading failures is appropriate for Mike's supported browsers and deploys.
+   loading failures is appropriate for Scripta's supported browsers and deploys.
 5. During abuse, disable the affected key, investigate, then rotate and ship
    the replacement. Older installs using the revoked key will stop reporting.
    A replacement public key is discoverable again. Allowed-origin filters can
@@ -339,7 +340,7 @@ and `NODE_OPTIONS` in the Dockerfile), so backend frames already read
 
 1. Set a local or deployment-owned DSN and restart. The backend logs
    `[sentry] enabled for api (environment ...)` for an explicit DSN. An unset
-   DSN uses Mike's project and logs that destination; only
+   DSN uses Scripta's project and logs that destination; only
    `SENTRY_DISABLED=true` (or the test-process guard) disables reporting.
    Rebuild browser bundles after changing their `*_SENTRY_*` variables.
 2. Backend: set `SENTRY_ENABLE_TEST_ROUTE=true`, restart, and run

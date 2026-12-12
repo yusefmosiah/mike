@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { appBundleId, configureAppTarget, hasUiTestTarget, UI_TEST_TARGET_ID } from "./ios-project.mjs";
+import { readFileSync } from "node:fs";
+
+import { appBundleId, configureAppTarget, hasUiTestTarget, infoPlistBrand, UI_TEST_TARGET_ID } from "./ios-project.mjs";
 
 const SETTINGS = [
   ['"CODE_SIGN_ENTITLEMENTS[sdk=macosx*]"', "App/App-MacCatalyst.entitlements"],
@@ -113,4 +115,23 @@ test("the UI-test target is found by its marker or, once Xcode has dropped the m
   assert.equal(hasUiTestTarget(generated("com.firm.mike")), false);
   assert.equal(hasUiTestTarget(`// MIKE_UI_TESTS: added\n${resaved}`), true);
   assert.equal(hasUiTestTarget(`${resaved}\t\t${UI_TEST_TARGET_ID} /* AppUITests */ = {\n`), true);
+});
+
+test("Info.plist takes the app's name and scheme from the brand", () => {
+  const plist = infoPlistBrand({ name: "Acme Desk", urlScheme: "acme" });
+  assert.equal(plist.displayName, "Acme Desk");
+  assert.equal(plist.urlScheme, "acme");
+  assert.match(plist.usageDescriptions.NSCameraUsageDescription, /^Acme Desk uses the camera/);
+  assert.match(plist.usageDescriptions.NSSpeechRecognitionUsageDescription, /\$\(MIKE_DEVICE_NAME\)/);
+  assert.throws(() => infoPlistBrand({ name: "Acme", urlScheme: "Bad Scheme" }), /invalid URL scheme/);
+  assert.throws(() => infoPlistBrand({ name: " ", urlScheme: "acme" }), /no name/);
+});
+
+test("the repository's brand gives a valid Info.plist", () => {
+  const brand = JSON.parse(readFileSync(new URL("../../packages/brand/brand.json", import.meta.url), "utf8"));
+  const plist = infoPlistBrand(brand);
+  assert.equal(plist.displayName, brand.name);
+  for (const text of Object.values(plist.usageDescriptions)) {
+    for (const former of brand.formerNames) assert.doesNotMatch(text, new RegExp(`\\b${former}\\b`));
+  }
 });

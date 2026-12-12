@@ -4,7 +4,7 @@
 // instead of inside a running phase. A child opens a Harness with Pi's retry
 // on, the model's first answer fails with a retryable error, and once the
 // sleeping task is stored the parent SIGKILLs the child, reopens the schema,
-// and checks that the task wakes and the answer completes. (Mike's own chat
+// and checks that the task wakes and the answer completes. (Scripta's own chat
 // turns run with Pi's retry off; compaction backoffs still sleep.)
 //
 //   PI_SPIKE_DATABASE_URL=postgres://... npx tsx src/durable/spike/sleep.mts

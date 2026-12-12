@@ -1,7 +1,9 @@
 // The product's name comes from packages/brand/brand.json, so an install can
 // rebrand by replacing that one file (packages/brand/README.md). This test
 // keeps the name out of text people see in the web app, the Word
-// add-in and the API: it parses each production source file and checks only
+// add-in, the API, the Mac app's main process and the phone app's configure
+// scripts (which write its permission prompts): it parses each production
+// source file and checks only
 // string literals, template text and JSX text, so comments and identifiers
 // are not its business. Text that needs the name reads it from the brand;
 // most text reads better without it.
@@ -15,12 +17,15 @@ import ts from "typescript";
 import { describe, expect, it } from "vitest";
 
 const REPO = resolve(__dirname, "../../..");
-const BRAND = JSON.parse(readFileSync(join(REPO, "packages/brand/brand.json"), "utf8")) as { name: string };
-// The brand's current name, and the project's original one until the
-// internal rename retires it.
-const NAMES = [...new Set([BRAND.name, "Mike"])];
+const BRAND = JSON.parse(readFileSync(join(REPO, "packages/brand/brand.json"), "utf8")) as {
+    name: string;
+    formerNames: string[];
+};
+// The brand's current name and every name it had before (a rename adds the
+// old one to formerNames; docs/renaming.md), so neither can creep back in.
+const NAMES = [...new Set([BRAND.name, ...BRAND.formerNames])];
 
-const ROOTS = ["frontend/src", "word-addin/src", "backend/src"];
+const ROOTS = ["frontend/src", "word-addin/src", "backend/src", "desktop/src", "mobile/scripts"];
 
 // Text that is not shown to the people using an install: operator logs,
 // configuration errors, and the upstream workflow catalog's name. They go
@@ -30,20 +35,18 @@ const ALLOWED = new Set([
     "backend/src/worker.ts",
     "backend/src/lib/processLifecycle.ts",
     "backend/src/lib/privateMode.ts",
-    "backend/src/lib/observability/sentry.ts",
-    "backend/src/lib/workflowCatalogSource.ts",
     "backend/src/jobs/syncWorkflows.ts",
 ]);
 
 const isTest = (rel: string) =>
-    /\.(test|spec|stories)\.[mc]?tsx?$/.test(rel) || /(^|\/)(__tests__|stories|spike)\//.test(rel);
+    /\.(test|spec|stories)\.[mc]?[jt]sx?$/.test(rel) || /(^|\/)(__tests__|stories|spike)\//.test(rel);
 
 function sourceFiles(dir: string, out: string[] = []): string[] {
     for (const entry of readdirSync(dir, { withFileTypes: true })) {
         const path = join(dir, entry.name);
         if (entry.isDirectory()) {
             if (entry.name !== "node_modules") sourceFiles(path, out);
-        } else if (/\.[mc]?tsx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
+        } else if (/\.[mc]?[jt]sx?$/.test(entry.name) && !entry.name.endsWith(".d.ts")) {
             out.push(path);
         }
     }
@@ -78,19 +81,25 @@ export function textMentioningName(fileName: string, source: string): string[] {
 }
 
 describe("brand name", () => {
+    it("guards the current name and every former one", () => {
+        expect(NAMES).toContain(BRAND.name);
+        for (const former of BRAND.formerNames) expect(NAMES).toContain(former);
+    });
+
     it("finds the name in strings, templates and JSX text, not comments or identifiers", () => {
+        const n = NAMES[NAMES.length - 1];
         const source = [
-            "// Mike in a comment",
-            "const MikeIcon = 1;",
-            'fetch(url, { headers: { "X-Mike-Audio-Cost": "1" } });',
-            'const a = "Ask Mike";',
-            "const b = `Hello ${who}, from Mike`;",
-            "const c = <p>Mike says</p>;",
+            `// ${n} in a comment`,
+            `const ${n}Icon = 1;`,
+            `fetch(url, { headers: { "X-${n}-Audio-Cost": "1" } });`,
+            `const a = "Ask ${n}";`,
+            "const b = `Hello ${who}, from " + n + "`;",
+            `const c = <p>${n} says</p>;`,
         ].join("\n");
         expect(textMentioningName("x.tsx", source)).toEqual([
-            "x.tsx:4: Ask Mike",
-            "x.tsx:5: , from Mike",
-            "x.tsx:6: Mike says",
+            `x.tsx:4: Ask ${n}`,
+            `x.tsx:5: , from ${n}`,
+            `x.tsx:6: ${n} says`,
         ]);
     });
 

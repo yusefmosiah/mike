@@ -1,7 +1,7 @@
 "use client";
 
 /**
- * The vocabulary dictation uses: the person's own terms (kept in their Mike
+ * The vocabulary dictation uses: the person's own terms (kept in their Scripta
  * account, so they follow them across devices) and automatic terms, names
  * from the page they are working in. Pages publish the names they already
  * have; nothing is fetched for this. Terms are client names: they are never

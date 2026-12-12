@@ -63,7 +63,7 @@ const GOOGLE_USERINFO_ENDPOINT =
     "https://openidconnect.googleapis.com/v1/userinfo";
 const DRIVE_API = "https://www.googleapis.com/drive/v3";
 
-/** Full Drive access: what Mike asks Google for on every connect. */
+/** Full Drive access: what Scripta asks Google for on every connect. */
 export const GOOGLE_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive";
 /** What connections made before full access was requested hold. */
 const GOOGLE_DRIVE_READONLY_SCOPE =

@@ -1,4 +1,4 @@
-// The auth server: GoTrue, reached directly. Mike talks to it through its own
+// The auth server: GoTrue, reached directly. Scripta talks to it through its own
 // client library (@supabase/auth-js); nothing else of Supabase is involved.
 import { GoTrueClient, type SupportedStorage } from "@supabase/auth-js";
 import { authServerConfiguration } from "./runtimeConfig";

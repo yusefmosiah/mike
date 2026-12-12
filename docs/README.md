@@ -1,6 +1,6 @@
 # Documentation
 
-## Run and deploy Mike
+## Run and deploy Scripta
 
 - [Local development](local-development.md) — Docker Compose, local services,
   registration, Ollama, and first-run setup
@@ -24,6 +24,8 @@
   the research and design for encrypted direct messages and group chat, the
   owner's rulings, what was run, and where to start in this repository
   ([compiled end-to-end mission](../goals/mission-21-group-chat.md))
+- [Renaming the product](renaming.md) — the rename commands, what they change,
+  and the identifiers only the owner can change
 - [Troubleshooting](troubleshooting.md) — common local and production problems
 - [Safe local testing](safe-local-testing.md) — disposable resources, synthetic
   documents, and secret handling
@@ -102,7 +104,7 @@
 ## Open-source acknowledgments
 
 - [Open-source credits](../CREDITS.md) — the libraries, tools, and
-  infrastructure behind Mike
+  infrastructure behind Scripta
 
 ## Investigation evidence
 

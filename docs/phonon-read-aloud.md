@@ -1,6 +1,6 @@
 # Phonon for read-aloud
 
-Design for adding Phonon text-to-speech beside the voices Mike already has.
+Design for adding Phonon text-to-speech beside the voices Scripta already has.
 Status: implemented. Nothing is removed: the deployment's speech server,
 OpenRouter, the browser's voices, Kokoro and Apple's voices all stay.
 

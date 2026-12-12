@@ -1,4 +1,4 @@
-// Mike's model boundary. Every model runs on Pi Durable and pi-ai
+// Scripta's model boundary. Every model runs on Pi Durable and pi-ai
 // (`./pi/runtime.mts`); the runtime is ESM-only, so it is loaded with a
 // dynamic import.
 import type {

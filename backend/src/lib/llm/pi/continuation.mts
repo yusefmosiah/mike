@@ -1,7 +1,7 @@
 // Continuing an answer that stopped partway, instead of starting it over.
 //
 // Pi Durable regenerates a failed message whole, which shows the reader the
-// failed attempt's text and then the retry's from its start. Mike's runtime owns
+// failed attempt's text and then the retry's from its start. Scripta's runtime owns
 // the retry instead (runtime.mts): when text has already been shown, the model is
 // asked, in a hidden note, to carry on from the next character, and its first
 // words are joined to the text the reader has (`trimOverlap`). When nothing has

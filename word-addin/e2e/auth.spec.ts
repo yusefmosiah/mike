@@ -10,7 +10,7 @@
  * fixture. Google dialog messages are supplied by the Office shim, so no live
  * identity provider or backend is contacted.
  */
-import { test, expect } from "./support/fixtures";
+import { BRAND_NAME, test, expect } from "./support/fixtures";
 
 test.describe("auth flow", () => {
   test("resolves the loading spinner into the login page when no token is stored", async ({
@@ -29,7 +29,7 @@ test.describe("auth flow", () => {
       page.getByRole("button", { name: "Continue with Google" }),
     ).toHaveCount(0);
     await expect(page.getByRole("link", { name: "Sign up" })).toBeVisible();
-    await expect(page.getByText("Mike", { exact: true })).toBeVisible();
+    await expect(page.getByText(BRAND_NAME, { exact: true })).toBeVisible();
     await expect(page.getByRole("button", { name: "Sign up" })).toHaveCount(0);
     await expect(page.getByText("Loading…")).toBeHidden();
 

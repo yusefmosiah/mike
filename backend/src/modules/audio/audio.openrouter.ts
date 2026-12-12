@@ -1,5 +1,5 @@
 // OpenRouter as a voice provider (goals/mission-10-voice.md): a test lane for
-// comparing speech models before Mike serves its own. It uses the
+// comparing speech models before Scripta serves its own. It uses the
 // deployment's OPENROUTER_API_KEY and is never available in strict private
 // mode, where recordings and response text stay on the operator's endpoints.
 //

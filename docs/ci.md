@@ -28,7 +28,7 @@ relying on them.
 | Frontend types and lint | `typecheck`, `lint` (in `frontend/`) | `npm run verify -- frontend` |
 | Frontend tests | `test:coverage` (core tests, coverage floors) | same |
 | Frontend build | `build`, `catalog:build` | same |
-| Browser spec types | `npm run typecheck:e2e` (root): the Playwright specs, which run only nightly | `npm run verify` |
+| Browser spec types | `npm run typecheck:e2e` (root): the Playwright specs, which run only nightly; then `npm run brand:check` (every surface generated from `packages/brand/brand.json` is in date) and `npm run brand:test` (the rename scripts' tests and the brand guards; [renaming.md](renaming.md)) | `npm run verify` |
 | Docker images | builds the frontend, backend and add-in images (`docker-images.yml`) | `npm run verify -- --full` |
 
 The repository ruleset "main: CI must pass" requires these jobs, by name, on

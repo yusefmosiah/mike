@@ -1,23 +1,26 @@
-# Mike Mobile — enterprise iOS/Android shell
+# Scripta Mobile — enterprise iOS/Android shell
 
-Capacitor shell that packages the Mike web app as a firm-owned mobile client.
+Capacitor shell that packages the Scripta web app as a firm-owned mobile client.
 Distribution is enterprise-only: firm MDM, inside the firm WireGuard VPN. There
 is no public App Store / Google Play track, and none is planned (station-10
 boundary, `goals/station-10-mobile-client-and-ocr.md`).
 
-App identity `com.firm.mike` · display name "Mike" · deep-link scheme `mike://`
+App identity, display name and deep-link scheme come from
+`packages/brand/brand.json` (`mobile.appId`, `name`, `urlScheme`; the app id
+is a placeholder until the app is published, see `docs/renaming.md`)
 · license AGPL-3.0-only. Progress: `goals/mission-19-ios-app.md`.
 
 ## Status: iOS and Android build and run in the simulator and emulator; not signed, not on a device
 
-- `capacitor.config.ts` loads the deployed Mike web app (`server.url`), by
+- `capacitor.config.ts` loads the deployed Scripta web app (`server.url`), by
   default our staging deployment (`https://choir-ip.com`); a firm build sets
-  `MIKE_SERVER_URL` to its host inside the VPN. Only that host renders in the
+  `APP_SERVER_URL` to its host inside the VPN (`MIKE_SERVER_URL`, the older
+  name, still works; `APP_SERVER_URL` wins when both are set). Only that host renders in the
   app; other links open in Safari.
-- `www/` holds only the page shown when the server cannot be reached ("Mike
-  can't be reached", with a retry).
+- `www/` holds only the page shown when the server cannot be reached ("Can't
+  reach the server", with a retry).
 - `scripts/configure-ios.mjs` applies the native hardening to the generated
-  project: permission prompts, the `mike://` scheme, the app-switcher privacy
+  project: the app's name, permission prompts, the brand's URL scheme, the app-switcher privacy
   cover and backup exclusion (below), and the keyboard: no form bar
   (previous, next, Done) above it, and dragging the page closes it. A
   tap on the page closes it too (frontend `hooks/useBlurOnOutsideTap.ts`).
@@ -35,7 +38,7 @@ App identity `com.firm.mike` · display name "Mike" · deep-link scheme `mike://
   rounded corners. WebKit's own handling shrank the page's viewport and,
   on iOS 27, could leave it short after the keyboard closed, which floated
   the chat composer above the bottom of the screen.
-- `plugins/speech/` is Mike's own plugin: dictation with Fluid Speech Mini
+- `plugins/speech/` is Scripta's own plugin: dictation with Fluid Speech Mini
   (bundled in the app) or Apple's on-device speech recognition, and read-aloud
   with Phonon (downloaded on request) or Apple's voices (below). The app's
   deployment target is iOS 18: the xn-ptts package that runs Phonon declares
@@ -60,7 +63,7 @@ App identity `com.firm.mike` · display name "Mike" · deep-link scheme `mike://
 
 ## How the pieces fit
 
-- The web view loads the firm's Mike server, so every web change reaches the
+- The web view loads the firm's Scripta server, so every web change reaches the
   app without a new build. The Mac app is this same app, built with Mac
   Catalyst (`docs/mac-app.md`). A static export of
   the frontend is not possible: it uses server routes and middleware.
@@ -90,7 +93,7 @@ npm run ios:configure      # safe to re-run
 npx cap open ios           # or build from the command line (below)
 ```
 
-`MIKE_SERVER_URL=https://mike.firm.internal npm run sync` points a build at
+`APP_SERVER_URL=https://mike.firm.internal npm run sync` points a build at
 another server (it also writes `www/server.js`, the offline page's retry
 target).
 
@@ -184,7 +187,7 @@ debugging; `adb devices` lists it, and `adb -s <serial> install -r ...`
 installs on it when an emulator is also running. Release builds are signed
 with the firm's keystore (`npm run build:android`, `cap build android`).
 
-`MIKE_SERVER_URL` works as on iOS. An `http://` URL (for example
+`APP_SERVER_URL` (or `MIKE_SERVER_URL`) works as on iOS. An `http://` URL (for example
 `http://10.0.2.2:3000`, the host's localhost seen from the emulator) makes
 `android:configure` allow cleartext to that host only
 (`res/xml/network_security_config.xml`); an `https://` URL removes it again.
@@ -244,7 +247,7 @@ English. Otherwise (older iOS, a build without the model, another language, or
 Apple's recognizer chosen in Settings) it is Apple's speech recognition:
 `SpeechAnalyzer` on iOS 26 and later, `SFSpeechRecognizer` with on-device
 recognition only on older systems. Audio never leaves the phone and never
-reaches Mike's backend or Apple. For Apple's recognizer, a language whose
+reaches Scripta's backend or Apple. For Apple's recognizer, a language whose
 model is not on the phone shows "Download speech model" (a system download
 from Apple, started only by that click). The attribution for the model is in
 Settings → Voice; its LICENSE and NOTICE are bundled with it. The web
@@ -310,7 +313,7 @@ content.
 
 ### License: AGPL-3.0-only and the corresponding-source plan
 
-Mike is AGPL-3.0-only (repo root `LICENSE`). Firm plan, deliberately stricter
+Scripta is AGPL-3.0-only (repo root `LICENSE`). Firm plan, deliberately stricter
 than the license floor: for every revision handed to staff (including MDM
 installs), publish — or keep a written, retrievable offer for — the
 corresponding source of the exact deployed revision, plus the local
@@ -325,7 +328,7 @@ channels. Confirm the final wording with firm counsel.
 - The MDM-pushed VPN profile must route the firm API host and its DNS. If the
   tunnel is split, the split must still cover the API origin; a full tunnel
   covers everything.
-- A firm build sets `MIKE_SERVER_URL` to the Mike host inside the tunnel. The
+- A firm build sets `APP_SERVER_URL` to the Scripta host inside the tunnel. The
   default (our staging deployment) is for development only; do not ship a
   build pointed at a public server or run the app off-VPN.
 

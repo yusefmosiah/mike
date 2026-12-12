@@ -1,6 +1,6 @@
 # Design system
 
-Mike uses Tailwind v4 with shadcn-derived `new-york` primitives for selected
+Scripta uses Tailwind v4 with shadcn-derived `new-york` primitives for selected
 controls, alongside its own liquid-glass component system. Lucide supplies the
 icon set. This page documents what already exists so contributors can reuse it
 instead of re-deriving it. It is a description of the current system, not a
@@ -40,7 +40,7 @@ keeps the correct link semantics and is safe in server components.
 Two families coexist. Prefer a token over a raw Tailwind palette class whenever
 one exists; prefer either over a hex literal.
 
-### App surfaces (Mike's own)
+### App surfaces (Scripta's own)
 
 These back the "liquid glass" chrome and are the ones most feature code needs.
 
@@ -86,7 +86,7 @@ the meaning ("this is the destructive action") rather than a specific color.
 
 ### Blue is overridden
 
-`@theme inline` redefines part of Tailwind's blue scale to Mike's azure:
+`@theme inline` redefines part of Tailwind's blue scale to Scripta's azure:
 
 ```css
 --color-blue:     rgb(0, 136, 255);
@@ -97,7 +97,7 @@ the meaning ("this is the destructive action") rather than a specific color.
 --color-blue-700: rgb(0, 120, 230);
 ```
 
-`bg-blue-600` is therefore Mike azure, not Tailwind blue. `blue-300`, `-400`,
+`bg-blue-600` is therefore Scripta azure, not Tailwind blue. `blue-300`, `-400`,
 `-500`, `-800` and `-900` are *not* overridden, so the scale is discontinuous —
 stay on the overridden steps for brand blue.
 

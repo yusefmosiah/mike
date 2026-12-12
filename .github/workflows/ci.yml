@@ -204,6 +204,14 @@ jobs:
 
       - run: npm run typecheck:e2e
 
+      # The brand's generated surfaces are in date with packages/brand/brand.json
+      # and the rename scripts pass their tests (docs/renaming.md). Here rather
+      # than in a job of its own: the ruleset requires jobs by name, and these
+      # take a second on the root install this job already has.
+      - run: npm run brand:check
+
+      - run: npm run brand:test
+
   # The images a fresh install builds. A file reaching outside an image's
   # build context only fails here (see docker-images.yml), and that shipped to
   # main three times before this check existed, so it gates the deploy too.

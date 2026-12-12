@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { brand } from "@/app/lib/brand";
 import { Download, Trash2 } from "lucide-react";
 import { PillButtonUI } from "@/shared/ui/PillButtonUI";
 import {
@@ -130,7 +131,7 @@ export default function PrivacyDataPage() {
         setPendingMfaAction("export-account");
         return;
       }
-      await runAsyncExport("account", "mike-account-export.json");
+      await runAsyncExport("account", `${brand.slug}-account-export.json`);
     } catch (error) {
       devLog("[privacy-data/mfa] export account failed", {
         isMfaRequired: isMfaRequiredError(error),
@@ -154,7 +155,7 @@ export default function PrivacyDataPage() {
         setPendingMfaAction("export-chats");
         return;
       }
-      await runAsyncExport("chats", "mike-chat-export.json");
+      await runAsyncExport("chats", `${brand.slug}-chat-export.json`);
     } catch (error) {
       devLog("[privacy-data/mfa] export chats failed", {
         isMfaRequired: isMfaRequiredError(error),
@@ -180,7 +181,7 @@ export default function PrivacyDataPage() {
       }
       await runAsyncExport(
         "tabular-reviews",
-        "mike-tabular-reviews-export.json",
+        `${brand.slug}-tabular-reviews-export.json`,
       );
     } catch (error) {
       devLog("[privacy-data/mfa] export tabular reviews failed", {
@@ -205,7 +206,7 @@ export default function PrivacyDataPage() {
         setPendingMfaAction("export-memory");
         return;
       }
-      await runAsyncExport("memory-zip", "mike-memory-export.zip");
+      await runAsyncExport("memory-zip", `${brand.slug}-memory-export.zip`);
     } catch (error) {
       devLog("[privacy-data/mfa] export memory failed", {
         isMfaRequired: isMfaRequiredError(error),

@@ -6,7 +6,7 @@
  *    (`processLocally = true`); without it Chrome sends audio to Google, so
  *    a browser that cannot recognise locally is treated as unable to;
  *  - speech through `speechSynthesis` and the operating system's voices.
- * Nothing here records to disk or calls Mike's backend.
+ * Nothing here records to disk or calls Scripta's backend.
  */
 
 type RecognitionStatus = "available" | "downloadable" | "downloading" | "unavailable";

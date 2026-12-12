@@ -1,6 +1,6 @@
-# Mike
+# Scripta
 
-![Mike](docs/assets/link-image.jpg)
+![Scripta](docs/assets/link-image.jpg)
 
 An open-source AI agent for knowledge work: research, analysis, writing and
 documents. You can host it yourself, use it from the web, Word, an iPhone or

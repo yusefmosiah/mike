@@ -5,6 +5,8 @@
  */
 export interface Brand {
     name: string;
+    /** The name as a lowercase identifier, for file names. */
+    slug: string;
     title: string;
     description: string;
     website: string;

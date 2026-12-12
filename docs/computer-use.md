@@ -1,6 +1,6 @@
 # Computer use
 
-A person can connect their own computer to Mike and let the assistant look at
+A person can connect their own computer to Scripta and let the assistant look at
 and operate it. The computer helper (a menu-bar app in `computer-helper/`) is
 the only thing that touches the screen; the backend queues commands and keeps
 the device token.

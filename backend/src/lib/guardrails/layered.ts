@@ -279,7 +279,7 @@ export type LayeredInput = {
   hintsFor?: (tool: string) => ToolHints | undefined;
 };
 
-// Writes a person must still send or accept: Gmail drafts, Mike's tracked changes.
+// Writes a person must still send or accept: Gmail drafts, Scripta's tracked changes.
 const REVIEW_GATED_TOOLS: ReadonlySet<string> = new Set(["gmail_save_draft", "edit_document"]);
 
 // Fixed values that name no particular item: Google's own calendar, the signed-in user.

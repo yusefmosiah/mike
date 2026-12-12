@@ -21,6 +21,7 @@ import { downloadFilenameForVersion, loadActiveVersion } from "../../lib/documen
 import { downloadFile, uploadFile } from "../../lib/storage";
 import { type Db, type DbJob } from "../../lib/dbq/types";
 import { buildMemoryArchive } from "../../lib/memory/archive";
+import { BRAND } from "../../lib/brand";
 import { JsonExportType, MAX_ZIP_EXPORT_DOCUMENTS, ExportType, EXPORT_TYPES } from "./user.exportContracts";
 
 /** One finished artifact, ready to park in storage. */
@@ -161,7 +162,7 @@ async function buildMemoryZipExport(
 ): Promise<ExportArtifact> {
     return {
         body: await buildMemoryArchive(db, userId, userEmail),
-        filename: "mike-memory-export.zip",
+        filename: `${BRAND.slug}-memory-export.zip`,
         contentType: "application/zip",
     };
 }

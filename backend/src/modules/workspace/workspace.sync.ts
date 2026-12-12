@@ -1,5 +1,5 @@
 // Brings ~/mike in a user's workstation up to date with what they can read in
-// Mike (goals/mission-16-documents-in-workstation.md, phase 1: a copy), and
+// Scripta (goals/mission-16-documents-in-workstation.md, phase 1: a copy), and
 // ~/skills with their skills (goals/mission-17-skills.md). Only changes
 // travel: new and changed files are written, and files the user can no
 // longer read, or that were deleted, are removed.

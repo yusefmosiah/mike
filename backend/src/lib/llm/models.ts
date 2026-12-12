@@ -115,7 +115,7 @@ export function normalizeReasoningLevelForModel(
 // OpenAI Responses, Anthropic Messages, and OpenAI Chat Completions. The live
 // /models payload does not identify a model's protocol, so keep these lists
 // fail-closed and in sync with https://opencode.ai/docs/go/#endpoints. A new
-// catalog entry is not offered until Mike can actually speak its protocol.
+// catalog entry is not offered until Scripta can actually speak its protocol.
 export const OPENCODE_GO_CHAT_COMPLETIONS_MODEL_IDS: ReadonlySet<string> =
     new Set([
         "deepseek-flash",
@@ -208,9 +208,9 @@ export const OPENCODE_GO_VISION_MODEL_IDS: Readonly<Record<string, true>> = {
 };
 
 /**
- * Whether Mike may send image content parts for this model.
+ * Whether Scripta may send image content parts for this model.
  *
- * Router prefixes are stripped so the Mike-facing id
+ * Router prefixes are stripped so the Scripta-facing id
  * ("opencode-go/kimi-k3") and the canonical catalog id ("kimi-k3") answer the
  * same way. Unknown ids return false: a stray image part would otherwise fail
  * the entire request against a text-only model.

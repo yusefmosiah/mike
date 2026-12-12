@@ -26,6 +26,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   appPage,
+  BRAND,
   completeOnboardingIfRequired,
   dismissFirstRunOverlay,
   packagedAppBinary,
@@ -184,7 +185,7 @@ try {
   //    Read via waitForFunction — document.title is briefly empty during
   //    client-side transitions, and a one-shot read can catch that window.
   const titleOk = await page
-    .waitForFunction(() => /mike/i.test(document.title), null, {
+    .waitForFunction((name) => document.title.toLowerCase().includes(name), BRAND.name.toLowerCase(), {
       timeout: 10_000,
     })
     .catch(() => null);

@@ -1,10 +1,10 @@
 # Google Drive: implementation and verification
 
-Mike provides first-party read and write assistant tools over Drive REST v3.
+Scripta provides first-party read and write assistant tools over Drive REST v3.
 Reads are `google_drive_search`, `google_drive_list_recent`, and `google_drive_read_file`.
 Writes create text files or Google Docs, create folders, rename or describe items,
 replace plain-text/Google Doc contents, move and copy files, and trash or restore items.
-Each Mike user connects their own Google account in Settings → Connectors → Discover. Google Drive works like every other connector there: **Add** opens Google OAuth directly (showing **Adding...**, then **Cancel** while Google's window is open), the Discover card then shows **Added**, and the connector appears under **Installed** with an on/off switch. Its Manage dialog switches individual tools on or off, offers a **Read-only** override that disables every write tool while preserving individual choices, configures whether writes need approval, and deletes the connection. If the server has no Google OAuth app configured, **Add** shows the same **Could not add connector** warning as Slack, with setup steps and a guide link.
+Each Scripta user connects their own Google account in Settings → Connectors → Discover. Google Drive works like every other connector there: **Add** opens Google OAuth directly (showing **Adding...**, then **Cancel** while Google's window is open), the Discover card then shows **Added**, and the connector appears under **Installed** with an on/off switch. Its Manage dialog switches individual tools on or off, offers a **Read-only** override that disables every write tool while preserving individual choices, configures whether writes need approval, and deletes the connection. If the server has no Google OAuth app configured, **Add** shows the same **Could not add connector** warning as Slack, with setup steps and a guide link.
 The integration does not require a Google MCP server or a service account.
 
 OAuth callback URLs, provider quotas and timings below are as of 2026-10-27;
@@ -17,12 +17,12 @@ before relying on them.
   full `drive` access, offline access, and explicit consent. OpenID/email
   identifies the selected account for the Manage dialog; connections made
   before it was recorded show no account until connected again. Connections made
-  before Mike asked for full access hold `drive.readonly` and keep working for
+  before Scripta asked for full access hold `drive.readonly` and keep working for
   reads; write tools appear after the user deletes the connector and connects it again with full access. State is hashed in the
   database; its verifier and redirect URI are encrypted. State expires after
   ten minutes. The backend owns the client secret; no token reaches the browser.
   The callback relays to the fixed frontend API gateway and completes only
-  with the session of the Mike user who initiated that state; a different user
+  with the session of the Scripta user who initiated that state; a different user
   or an unauthenticated popup cannot attach a Google grant.
 
 - **Persistence:** both Drive tables have RLS, no user policies, and no
@@ -46,7 +46,7 @@ before relying on them.
   selected attempt; after cancellation the card rechecks status in case consent
   completed first. A disconnected account cannot be recreated by an in-flight
   callback. A new, deliberately initiated connection can still succeed.
-- **Data access:** every token query uses the authenticated Mike user ID. Google
+- **Data access:** every token query uses the authenticated Scripta user ID. Google
   enforces that account's file permissions. Drive content is returned as
   untrusted tool context, using the existing connector activity events. There
   are no permanent-deletion or sharing-permission tools. Retrieved content can be included in the chosen
@@ -127,7 +127,7 @@ archives with more than 1,000 entries are rejected. A V8 heap budget is not a
 hard limit on total process RSS; deployment/container memory limits remain the
 outer resource boundary.
 
-Defaults follow Mike's 100 MiB upload allowance for ordinary files. A progressing
+Defaults follow Scripta's 100 MiB upload allowance for ordinary files. A progressing
 transfer may exceed 30 seconds; idle time and total elapsed time are separate.
 Operators can set these positive-integer environment values in `backend/.env`:
 
@@ -146,7 +146,7 @@ recreate the backend after changing env values. These limits apply to assistant
 reads; they do not limit a user's downloads from Google's own interface.
 
 Google imposes its own **10 MB limit on Workspace `files.export` responses**;
-raising Mike's limit does not change that. That limit is distinct from ordinary
+raising Scripta's limit does not change that. That limit is distinct from ordinary
 PDF/DOCX downloads. See [Google's export reference](https://developers.google.com/workspace/drive/api/reference/rest/v3/files/export)
 and [first-sheet-only CSV export](https://developers.google.com/workspace/drive/api/guides/ref-export-formats).
 
@@ -162,7 +162,7 @@ and [first-sheet-only CSV export](https://developers.google.com/workspace/drive/
    For a hosted test instance use
    `https://YOUR_HOST/api/user/integrations/google-drive/oauth/callback`.
    This is separate from the GoTrue Google **sign-in** callback. Keep existing
-   callbacks if using the same client for both. Mike email/password login works
+   callbacks if using the same client for both. Scripta email/password login works
    independently of the Google Drive connection.
 3. Configure `https://www.googleapis.com/auth/drive`, `openid`, and
    `.../auth/userinfo.email` in Google Auth Platform → Data Access. For External/Testing, add your Google account as a
@@ -191,7 +191,7 @@ and [first-sheet-only CSV export](https://developers.google.com/workspace/drive/
 
    Root `.env` takes precedence over `backend/.env` for duplicate values.
    Add a supported model-provider key or a working Ollama model for chat tests.
-   If testing Mike email/password login only, set
+   If testing Scripta email/password login only, set
    `GOTRUE_EXTERNAL_GOOGLE_ENABLED=false` in root `.env`.
 7. Follow [local development](local-development.md) for a new stack, preserving
    existing env files, then run `docker compose up --build -d`. Confirm `db-init`
@@ -224,7 +224,7 @@ that specific rule, but tokens can still be revoked or expire for other reasons:
 
 ## Manual acceptance tests requiring your Google account
 
-Use a disposable Mike user and synthetic documents. These steps are still
+Use a disposable Scripta user and synthetic documents. These steps are still
 required even when all automated tests pass: mocks cannot establish that your
 actual Cloud client, consent configuration and Workspace policy work together.
 
@@ -233,14 +233,14 @@ actual Cloud client, consent configuration and Workspace policy work together.
    `configured:true`, `schemaReady:true`, `connected:false`, and the exact
    registered redirect URI. These flags alone do not validate Google credentials
    or prove the lifecycle RPCs were deployed.
-2. **Consent:** choose Add on the Google Drive card. Complete Mike MFA if
+2. **Consent:** choose Add on the Google Drive card. Complete Scripta MFA if
    enrolled, choose your test
    Google account, and approve full Drive access (read and write). Expect Google Drive under
    Installed, including after page reload and backend restart. No access/refresh tokens should appear
    in browser API responses. If Google denies consent, close the popup and use
-   Cancel in Mike to end its polling attempt; a retry should work.
+   Cancel in Scripta to end its polling attempt; a retry should work.
 3. **Search/read:** create `MIKE434 Consulting Agreement` in Google Docs with
-   “Payment is due in 17 days. Liability cap is USD 43,210.” Ask Mike to search
+   “Payment is due in 17 days. Liability cap is USD 43,210.” Ask Scripta to search
    for it, read it, and quote both terms. Verify actual Drive search and read
    activity, not just a plausible answer. Also request the ten most recently
    modified files and check the fixture appears.
@@ -269,7 +269,7 @@ actual Cloud client, consent configuration and Workspace policy work together.
 7. **Revocation:** remove the app in your Google account's third-party
    connections, force expiry again, then call a Drive tool. Expect reconnect
    guidance and a deleted local token row. Reload Settings and reconnect.
-8. **Isolation:** in another browser profile sign into a second Mike user with
+8. **Isolation:** in another browser profile sign into a second Scripta user with
    Drive unconnected. It must not use the first user's authorization. Connect
    that user to a different Google account and try the first account's private
    fixture ID; Google must deny access unless that account has file permission.
@@ -278,7 +278,7 @@ actual Cloud client, consent configuration and Workspace policy work together.
    appear under Installed. Switch it off: Drive tools are not offered. Delete
    it, reload, and start a new chat: the token row is gone and Drive tools are
    not offered. Google-side revocation is best-effort.
-   COOP may prevent Mike from closing Google's popup; close that window manually.
+   COOP may prevent Scripta from closing Google's popup; close that window manually.
 10. **Read-only grant:** with an older `drive.readonly` connection, ask the assistant to rename/delete a Drive fixture. No Drive
     write tool exists, and the original must remain unchanged.
 
