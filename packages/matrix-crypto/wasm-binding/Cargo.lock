@@ -962,6 +962,7 @@ version = "0.0.0"
 dependencies = [
  "console_error_panic_hook",
  "js-sys",
+ "matrix-sdk-common",
  "matrix-sdk-crypto",
  "matrix-sdk-crypto-wasm",
  "ruma",

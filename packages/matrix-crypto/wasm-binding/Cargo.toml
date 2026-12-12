@@ -29,6 +29,9 @@ matrix-sdk-crypto-wasm = { path = "../.upstream/matrix-sdk-crypto-wasm", feature
 # experimental-encrypted-state-events: named because src/lib.rs writes the
 # field it adds to RoomSettings; the binding turns it on anyway.
 matrix-sdk-crypto = { git = "https://github.com/matrix-org/matrix-rust-sdk", default-features = false, features = ["js", "experimental-encrypted-state-events"] }
+# For the decrypted event's verification state and shields (src/lib.rs,
+# decryptRoomEventChecked); the binding's own dependency, patched below.
+matrix-sdk-common = { git = "https://github.com/matrix-org/matrix-rust-sdk", default-features = false, features = ["js"] }
 # The panic hook upstream's start function installs, called first so that
 # ours wraps it (src/lib.rs, "A panic").
 console_error_panic_hook = "0.1.7"

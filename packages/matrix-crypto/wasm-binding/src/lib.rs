@@ -23,9 +23,21 @@
 //! - `decryptRoomEventChecked`: upstream's `decryptRoomEvent` together with
 //!   the hybrid room algorithm, which it reports only for an event that
 //!   decrypted, under a room key recorded as hybrid (the crypto crate's
-//!   `EncryptionInfo` still names Megolm v1, open item 5).
+//!   `EncryptionInfo` still names Megolm v1, open item 5); it refuses an
+//!   event whose claimed sender does not own the room key, and returns the
+//!   trust state explicitly, and the room key and message index (replays).
 //!
 //! Nothing here builds an inbound group session or reads a room key out.
+//!
+//! # Arguments
+//!
+//! Every string argument is taken as a `JsValue` and checked here: a value
+//! that is not a string rejects with a `TypeError`, as does one longer than
+//! its limit (`MAX_ID`, `MAX_STATE_KEY`, `MAX_JSON`, in UTF-16 code units),
+//! checked before anything is copied into the module. A parameter typed
+//! `&str` or `String` would have wasm-bindgen's glue copy a non-string into
+//! memory, which traps outside Rust's panic machinery (unseen by the panic
+//! hook below).
 //!
 //! # One machine per store
 //!
@@ -56,9 +68,19 @@
 //! rejects (or throws) a `ModuleStoppedError` at once, and
 //! `hybridModuleHealthy()` returns false, so a driver can time out a pending
 //! upstream promise against it instead of hanging. It cannot see a trap that
-//! does not go through Rust's panic machinery: a stack overflow, an
-//! allocation failure (which aborts without the hook), or a trap in the C
-//! code compiled into the module.
+//! does not go through Rust's panic machinery: a trap in wasm-bindgen's glue
+//! (an upstream export given a non-string where it takes a string: "memory
+//! access out of bounds"), a stack overflow, an allocation failure (which
+//! aborts without the hook), or a trap in the C code compiled into the
+//! module. Any `RuntimeError` from a call means the same as the flag.
+//!
+//! After a stop, reloading is required, not advised: upstream's exports keep
+//! running on whatever state the trap left (a lock held, a cache written
+//! halfway, an object borrowed), and some still resolve. Once
+//! `hybridModuleHealthy()` is false, or any call throws a
+//! `ModuleStoppedError` or a `RuntimeError`, the caller must stop calling
+//! every export, ours and upstream's, drop the module instance, and create a
+//! new one from the store (in a browser, a new worker or a page reload).
 
 use std::{
     cell::{Cell, RefCell},
@@ -69,10 +91,18 @@ use std::{
     time::Duration,
 };
 
-use js_sys::{Error as JsErr, Object, Promise, Reflect, TypeError};
+use js_sys::{Error as JsErr, JsString, Object, Promise, Reflect, TypeError};
+use matrix_sdk_common::deserialized_responses::{
+    AlgorithmInfo, DeviceLinkProblem, ShieldState, VerificationLevel, VerificationState,
+};
 use matrix_sdk_crypto::{
-    hybrid_olm_glue::ROOM_ALGORITHM, store::types::RoomSettings,
-    types::events::room::encrypted::EncryptedEvent, types::EventEncryptionAlgorithm,
+    hybrid_olm_glue::ROOM_ALGORITHM,
+    olm::SenderData,
+    store::types::RoomSettings,
+    types::{
+        events::room::encrypted::{EncryptedEvent, RoomEventEncryptionScheme},
+        EventEncryptionAlgorithm,
+    },
 };
 use matrix_sdk_crypto_wasm::{
     encryption::{DecryptionSettings, EncryptionAlgorithm},
@@ -86,7 +116,7 @@ use ruma::{
     OwnedRoomId, SecondsSinceUnixEpoch,
 };
 use serde_json::{value::to_raw_value, Map, Value};
-use wasm_bindgen::prelude::*;
+use wasm_bindgen::{prelude::*, JsCast};
 use wasm_bindgen_futures::future_to_promise;
 
 #[wasm_bindgen(typescript_custom_section)]
@@ -127,12 +157,62 @@ export interface HybridRoomEncryption {
     sessionRotationPeriodMessages: number | null;
 }
 
+/**
+ * How far the sender of a decrypted event is trusted, from upstream's
+ * verification state. Read it before showing the plaintext:
+ * - "verified": the sender's identity is verified and the device signed by it;
+ * - "unverified-identity": the device is signed by the sender's identity,
+ *   which is not verified (pinned at first sight);
+ * - "identity-changed": the sender's identity was verified and has changed;
+ * - "unsigned-device": the device is not signed by its owner's identity;
+ * - "unknown-device": the device that sent the room key is not known;
+ * - "insecure-source": the room key came from a source that cannot vouch for it.
+ * The last two are upstream's states for a room key whose owner is unknown,
+ * which this call rejects first, so they are not returned at this pin.
+ * A claimed sender that does not own the room key is never returned: the
+ * call rejects with `SenderMismatchError`. Trust is fixed per room key when
+ * the key is first used, and does not change for events already decrypted.
+ */
+export type HybridSenderTrust =
+    | "verified"
+    | "unverified-identity"
+    | "identity-changed"
+    | "unsigned-device"
+    | "unknown-device"
+    | "insecure-source";
+
+/** Upstream's shield, as plain data. */
+export interface HybridShield {
+    color: "red" | "grey" | "none";
+    /** `ShieldStateCode`'s name, or null for no shield. */
+    code: string | null;
+    message: string | null;
+}
+
 /** A room event that decrypted under a hybrid room key (see `decryptRoomEventChecked`). */
 export interface HybridDecryptedRoomEvent {
     /** Upstream's result: the plaintext event, the sender and its device, and `shieldState(strict)`. */
     decrypted: DecryptedRoomEvent;
     /** The algorithm that protected the event: always the hybrid room algorithm. */
     algorithm: string;
+    /** How far the sender is trusted (required reading). */
+    trust: HybridSenderTrust;
+    /** Upstream's shield in strict mode (also `decrypted.shieldState(true)`). */
+    shieldStrict: HybridShield;
+    /** Upstream's shield in lax mode (also `decrypted.shieldState(false)`). */
+    shieldLax: HybridShield;
+    /** The room key's session id. */
+    sessionId: string;
+    /** The Megolm message index: the same (sessionId, messageIndex) under two event ids is a replay. */
+    messageIndex: number;
+    /** The Curve25519 key of the device that sent the room key. */
+    senderCurve25519Key: string;
+}
+
+/** `hybridRetireAfterRestore`'s options. */
+export interface HybridRetireOptions {
+    /** Retire although health does not report `needsRetirement`: only after a known restore from a copy of the store. */
+    force?: boolean;
 }
 "#;
 
@@ -148,6 +228,23 @@ const NOT_HYBRID: &str = "NotHybridError";
 /// The name of the error every export of this crate gives once the module
 /// has panicked.
 const STOPPED: &str = "ModuleStoppedError";
+
+/// The name of the error for a decrypted event whose claimed sender does not
+/// own the room key it decrypted under.
+const SENDER_MISMATCH: &str = "SenderMismatchError";
+
+/// The name of the error for a retirement the health does not call for.
+const NOT_NEEDED: &str = "RetirementNotNeededError";
+
+/// Longest room id or event type taken, in UTF-16 code units (Matrix caps
+/// identifiers at 255 bytes).
+const MAX_ID: u32 = 255;
+/// Longest state key taken (Matrix caps a whole event at 65,536 bytes).
+const MAX_STATE_KEY: u32 = 65_536;
+/// Longest event or content JSON taken: 1 MiB of UTF-16 code units, sixteen
+/// times Matrix's cap on a whole event, far below an allocation that could
+/// abort.
+const MAX_JSON: u32 = 1 << 20;
 
 /// A room key is not used this close to its time-based expiry, so that it
 /// cannot expire between the check and upstream's own (which panics).
@@ -290,14 +387,28 @@ fn set(object: &Object, key: &str, value: JsValue) {
     let _ = Reflect::set(object, &key.into(), &value);
 }
 
-fn room_id(room_id: &str) -> Result<OwnedRoomId, JsValue> {
+/// A string argument: a JavaScript string no longer than `max` UTF-16 code
+/// units (checked before it is copied into the module), or a `TypeError`.
+fn string_arg(value: &JsValue, what: &str, max: u32) -> Result<String, JsValue> {
+    let Some(s) = value.dyn_ref::<JsString>() else {
+        return Err(type_error(&format!("{what} must be a string")));
+    };
+    if s.length() > max {
+        return Err(type_error(&format!("{what} is longer than {max} UTF-16 code units")));
+    }
+    Ok(String::from(s))
+}
+
+fn room_id(room_id: &JsValue) -> Result<OwnedRoomId, JsValue> {
+    let room_id = string_arg(room_id, "the room id", MAX_ID)?;
     OwnedRoomId::try_from(room_id).map_err(|e| type_error(&format!("invalid room id: {e}")))
 }
 
 /// An event's content: a JSON object, or a `TypeError` (upstream panics on
 /// any other JSON value, `outbound.rs`'s `get_field("m.relates_to")`).
-fn content_object<T>(content: &str) -> Result<Raw<T>, JsValue> {
-    let object: Map<String, Value> = serde_json::from_str(content)
+fn content_object<T>(content: &JsValue) -> Result<Raw<T>, JsValue> {
+    let content = string_arg(content, "the event content", MAX_JSON)?;
+    let object: Map<String, Value> = serde_json::from_str(&content)
         .map_err(|e| type_error(&format!("the event content must be a JSON object: {e}")))?;
     let raw = to_raw_value(&object).map_err(|e| type_error(&e.to_string()))?;
     Ok(Raw::from_json(raw))
@@ -335,14 +446,36 @@ pub fn hybrid_prekey_health(machine: &OlmMachine) -> Promise {
 
 /// Retires the reusable hybrid keys at once and makes a new pair. It is
 /// destructive: a pre-key message already on its way to us under the retired
-/// fallback key no longer decrypts. Call it only when `hybridPrekeyHealth`
-/// reports `needsRetirement`, or after a known restore of the device from a
-/// copy of its store. Refused (rejects) while keys wait for upload: send the
-/// key upload first.
+/// fallback key no longer decrypts. So it is refused (`RetirementNotNeededError`)
+/// unless `hybridPrekeyHealth` reports `needsRetirement`, or the caller
+/// passes `{ force: true }`, which is for a known restore of the device from
+/// a copy of its store (which health cannot see). Also refused while keys
+/// wait for upload: send the key upload first.
 #[wasm_bindgen(js_name = "hybridRetireAfterRestore", unchecked_return_type = "Promise<void>")]
-pub fn hybrid_retire_after_restore(machine: &OlmMachine) -> Promise {
+pub fn hybrid_retire_after_restore(
+    machine: &OlmMachine,
+    #[wasm_bindgen(unchecked_param_type = "HybridRetireOptions | undefined")] options: JsValue,
+) -> Promise {
     let machine = machine.inner().clone();
+    let force = if options.is_undefined() || options.is_null() {
+        Ok(false)
+    } else if options.is_object() {
+        option_bool(&options, "force")
+    } else {
+        Err(type_error("the options must be an object"))
+    };
     promise(async move {
+        if !force? {
+            let health = machine.hybrid_prekey_health().await.map_err(|e| error(&e.to_string()))?;
+            if !health.needs_retirement {
+                return Err(named(
+                    NOT_NEEDED,
+                    "the prekeys' health does not report needsRetirement: retiring now would lose \
+                     first messages on their way; pass { force: true } only after a known restore \
+                     from a copy of the store",
+                ));
+            }
+        }
         machine.hybrid_retire_after_restore().await.map_err(|e| error(&e.to_string()))?;
         Ok(JsValue::UNDEFINED)
     })
@@ -398,13 +531,13 @@ fn option_count(options: &JsValue, key: &str) -> Result<Option<u64>, JsValue> {
 #[wasm_bindgen(js_name = "hybridSetRoomEncryption", unchecked_return_type = "Promise<void>")]
 pub fn hybrid_set_room_encryption(
     machine: &OlmMachine,
-    room_id: &str,
+    #[wasm_bindgen(unchecked_param_type = "string")] room_id: JsValue,
     #[wasm_bindgen(unchecked_param_type = "HybridRoomEncryptionOptions | undefined")]
     options: JsValue,
 ) -> Promise {
     let machine = machine.inner().clone();
     let parsed = (|| {
-        let room_id = self::room_id(room_id)?;
+        let room_id = self::room_id(&room_id)?;
         let options = if options.is_undefined() || options.is_null() {
             Object::new().into()
         } else if options.is_object() {
@@ -439,9 +572,12 @@ pub fn hybrid_set_room_encryption(
     js_name = "hybridGetRoomEncryption",
     unchecked_return_type = "Promise<HybridRoomEncryption | undefined>"
 )]
-pub fn hybrid_get_room_encryption(machine: &OlmMachine, room_id: &str) -> Promise {
+pub fn hybrid_get_room_encryption(
+    machine: &OlmMachine,
+    #[wasm_bindgen(unchecked_param_type = "string")] room_id: JsValue,
+) -> Promise {
     let machine = machine.inner().clone();
-    let room_id = self::room_id(room_id);
+    let room_id = self::room_id(&room_id);
     promise(async move {
         let room_id = room_id?;
         let Some(s) = machine.room_settings(&room_id).await.map_err(|e| error(&e.to_string()))?
@@ -534,16 +670,19 @@ async fn forget_on_failure<T, E: std::fmt::Display>(
 #[wasm_bindgen(js_name = "encryptRoomEventChecked", unchecked_return_type = "Promise<string>")]
 pub fn encrypt_room_event_checked(
     machine: &OlmMachine,
-    room_id: &str,
-    event_type: String,
-    content: &str,
+    #[wasm_bindgen(unchecked_param_type = "string")] room_id: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] event_type: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] content: JsValue,
 ) -> Promise {
     let machine = machine.inner().clone();
-    let parsed = self::room_id(room_id)
-        .and_then(|r| Ok((r, content_object::<AnyMessageLikeEventContent>(content)?)));
+    let parsed = (|| {
+        let room_id = self::room_id(&room_id)?;
+        let event_type = string_arg(&event_type, "the event type", MAX_ID)?;
+        Ok::<_, JsValue>((room_id, event_type, content_object::<AnyMessageLikeEventContent>(&content)?))
+    })();
     let gate = GATE.with(Rc::clone);
     promise(async move {
-        let (room_id, content) = parsed?;
+        let (room_id, event_type, content) = parsed?;
         let _held = gate.enter().await?;
         let id = usable_session(&machine, &room_id).await?;
         alive()?;
@@ -557,17 +696,22 @@ pub fn encrypt_room_event_checked(
 #[wasm_bindgen(js_name = "encryptStateEventChecked", unchecked_return_type = "Promise<string>")]
 pub fn encrypt_state_event_checked(
     machine: &OlmMachine,
-    room_id: &str,
-    event_type: String,
-    state_key: String,
-    content: &str,
+    #[wasm_bindgen(unchecked_param_type = "string")] room_id: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] event_type: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] state_key: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] content: JsValue,
 ) -> Promise {
     let machine = machine.inner().clone();
-    let parsed = self::room_id(room_id)
-        .and_then(|r| Ok((r, content_object::<AnyStateEventContent>(content)?)));
+    let parsed = (|| {
+        let room_id = self::room_id(&room_id)?;
+        let event_type = string_arg(&event_type, "the event type", MAX_ID)?;
+        let state_key = string_arg(&state_key, "the state key", MAX_STATE_KEY)?;
+        let content = content_object::<AnyStateEventContent>(&content)?;
+        Ok::<_, JsValue>((room_id, event_type, state_key, content))
+    })();
     let gate = GATE.with(Rc::clone);
     promise(async move {
-        let (room_id, content) = parsed?;
+        let (room_id, event_type, state_key, content) = parsed?;
         let _held = gate.enter().await?;
         let id = usable_session(&machine, &room_id).await?;
         alive()?;
@@ -578,33 +722,88 @@ pub fn encrypt_state_event_checked(
     })
 }
 
+/// The owner of the device that sent a room key, as the room key records it.
+fn room_key_owner(sender_data: &SenderData) -> Option<&ruma::UserId> {
+    match sender_data {
+        SenderData::SenderVerified(k)
+        | SenderData::SenderUnverified(k)
+        | SenderData::VerificationViolation(k) => Some(&k.user_id),
+        SenderData::DeviceInfo { device_keys, .. } => Some(&device_keys.user_id),
+        SenderData::UnknownDevice { .. } => None,
+    }
+}
+
+/// `HybridSenderTrust`, from upstream's verification state; `None` for a
+/// mismatched sender (refused before this is asked).
+fn sender_trust(state: &VerificationState) -> Option<&'static str> {
+    Some(match state {
+        VerificationState::Verified => "verified",
+        VerificationState::Unverified(level) => match level {
+            VerificationLevel::UnverifiedIdentity => "unverified-identity",
+            VerificationLevel::VerificationViolation => "identity-changed",
+            VerificationLevel::UnsignedDevice => "unsigned-device",
+            VerificationLevel::None(DeviceLinkProblem::MissingDevice) => "unknown-device",
+            VerificationLevel::None(DeviceLinkProblem::InsecureSource) => "insecure-source",
+            VerificationLevel::MismatchedSender => return None,
+        },
+    })
+}
+
+/// `HybridShield`: upstream's shield as plain data.
+fn shield(state: ShieldState) -> JsValue {
+    let object = Object::new();
+    let (color, code, message) = match state {
+        ShieldState::Red { code, message } => ("red", Some(format!("{code:?}")), Some(message)),
+        ShieldState::Grey { code, message } => ("grey", Some(format!("{code:?}")), Some(message)),
+        ShieldState::None => ("none", None, None),
+    };
+    set(&object, "color", color.into());
+    set(&object, "code", code.map_or(JsValue::NULL, Into::into));
+    set(&object, "message", message.map_or(JsValue::NULL, Into::into));
+    object.into()
+}
+
 /// Upstream's `decryptRoomEvent`, for a hybrid room event only, resolving
-/// to the result and the algorithm together (`HybridDecryptedRoomEvent`), so
-/// that nothing is labelled hybrid that did not decrypt. Rejects with a
-/// `NotHybridError` for an event not labelled with the hybrid room algorithm
-/// (before decrypting it) or one whose room key does not record it, and with
-/// upstream's `MegolmDecryptionError` when decryption fails. The sender
-/// fields are as upstream reports them: read `decrypted.shieldState(strict)`
-/// before trusting them.
+/// to the result, the algorithm, the sender's trust and the room key's
+/// position together (`HybridDecryptedRoomEvent`), so that nothing is
+/// labelled hybrid that did not decrypt and no plaintext comes without its
+/// trust. Rejects with:
+///
+/// - `NotHybridError` for an event not labelled with the hybrid room
+///   algorithm (before decrypting it) or one whose room key does not record
+///   it;
+/// - upstream's `MegolmDecryptionError` when decryption fails (including a
+///   trust requirement the sender does not meet);
+/// - `SenderMismatchError` when the event's claimed sender is not the owner
+///   of the device that sent the room key, whatever trust requirement is
+///   passed (upstream returns such an event with a red shield, or, for a
+///   sender claiming to be us, with no device);
+/// - a `TypeError` for an argument that is not a string, too long, or not
+///   JSON, or an invalid room id.
+///
+/// The same `(sessionId, messageIndex)` under a second event id is a
+/// replay: neither upstream nor this call notices it (README, "Replays").
 #[wasm_bindgen(
     js_name = "decryptRoomEventChecked",
     unchecked_return_type = "Promise<HybridDecryptedRoomEvent>"
 )]
 pub fn decrypt_room_event_checked(
     machine: &OlmMachine,
-    event: &str,
-    room_id: &str,
+    #[wasm_bindgen(unchecked_param_type = "string")] event: JsValue,
+    #[wasm_bindgen(unchecked_param_type = "string")] room_id: JsValue,
     decryption_settings: &DecryptionSettings,
 ) -> Promise {
     let machine = machine.inner().clone();
     let settings: matrix_sdk_crypto::DecryptionSettings = decryption_settings.into();
-    let parsed = self::room_id(room_id).and_then(|r| {
-        let label: Value = serde_json::from_str(event)
+    let parsed = (|| {
+        let event = string_arg(&event, "the event", MAX_JSON)?;
+        let room_id = self::room_id(&room_id)?;
+        let label: Value = serde_json::from_str(&event)
             .map_err(|e| type_error(&format!("the event must be JSON: {e}")))?;
-        let raw: Raw<EncryptedEvent> = serde_json::from_str(event)
+        let raw: Raw<EncryptedEvent> = serde_json::from_str(&event)
             .map_err(|e| type_error(&format!("the event must be JSON: {e}")))?;
-        Ok((r, label, raw))
-    });
+        Ok::<_, JsValue>((room_id, label, raw))
+    })();
     promise(async move {
         let (room_id, label, raw) = parsed?;
         if label["content"]["algorithm"] != ROOM_ALGORITHM {
@@ -614,23 +813,50 @@ pub fn decrypt_room_event_checked(
             .decrypt_room_event(&raw, &room_id, &settings)
             .await
             .map_err(|e| JsValue::from(MegolmDecryptionError::from(e)))?;
-        let Some(session_id) = decrypted.encryption_info.session_id().map(str::to_owned) else {
+        let info = &decrypted.encryption_info;
+        let AlgorithmInfo::MegolmV1AesSha2 { curve25519_key, session_id: Some(session_id), .. } =
+            &info.algorithm_info
+        else {
             return Err(named(NOT_HYBRID, "the event names no room key"));
         };
         let session = machine
             .store()
-            .get_inbound_group_session(&room_id, &session_id)
+            .get_inbound_group_session(&room_id, session_id)
             .await
             .map_err(|e| error(&e.to_string()))?;
-        if !session.is_some_and(|s| s.algorithm().as_str() == ROOM_ALGORITHM) {
+        let Some(session) = session.filter(|s| s.algorithm().as_str() == ROOM_ALGORITHM) else {
             return Err(named(NOT_HYBRID, "the room key does not record the hybrid room algorithm"));
+        };
+        // The claimed sender must own the device that sent the room key.
+        let owner = room_key_owner(&session.sender_data);
+        let trust = sender_trust(&info.verification_state);
+        let (Some(owner), Some(trust)) = (owner, trust) else {
+            return Err(named(SENDER_MISMATCH, "the room key's sender is not known: the event's sender cannot be confirmed"));
+        };
+        if owner != info.sender {
+            return Err(named(
+                SENDER_MISMATCH,
+                &format!("the event claims sender {}, but its room key was sent by {owner}", info.sender),
+            ));
         }
+        // The message index, from the authenticated Megolm message (it
+        // decrypted), for replay detection.
+        let index = match raw.deserialize().map(|e| e.content.scheme) {
+            Ok(RoomEventEncryptionScheme::XMegolmV1AesSha2OlmMlkem768(c)) => c.ciphertext.message_index(),
+            _ => return Err(named(NOT_HYBRID, "not a hybrid room event")),
+        };
+        let object = Object::new();
+        set(&object, "algorithm", ROOM_ALGORITHM.into());
+        set(&object, "trust", trust.into());
+        set(&object, "shieldStrict", shield(info.verification_state.to_shield_state_strict()));
+        set(&object, "shieldLax", shield(info.verification_state.to_shield_state_lax()));
+        set(&object, "sessionId", session_id.as_str().into());
+        set(&object, "messageIndex", f64::from(index).into());
+        set(&object, "senderCurve25519Key", curve25519_key.as_str().into());
         let decrypted = DecryptedRoomEvent::try_from(decrypted).map_err(|e| {
             JsValue::from(MegolmDecryptionError::unable_to_decrypt(format!("{e:#}")))
         })?;
-        let object = Object::new();
         set(&object, "decrypted", decrypted.into());
-        set(&object, "algorithm", ROOM_ALGORITHM.into());
         Ok(object.into())
     })
 }
