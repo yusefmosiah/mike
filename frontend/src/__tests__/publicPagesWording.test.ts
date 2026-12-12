@@ -1,7 +1,8 @@
 // The public pages make no claim the code does not back
 // (docs/public-pages.md). Two rules are cheap to check mechanically:
 // no "quantum" wording anywhere a visitor can read it (a mission invariant
-// until an independent audit), and no call to the signed-in API.
+// until an independent audit), and nothing that could reach the signed-in
+// API or a session: their imports come from an allow-list.
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join, resolve } from "node:path";
@@ -13,7 +14,32 @@ const ROOTS = [
     join(APP, "components/public"),
     join(APP, "page.tsx"),
     join(APP, "lib/publicSite.ts"),
+    resolve(APP, "../proxy.ts"),
 ];
+
+// Everything the public pages may import. A session or profile hook, the API
+// client or any context is not on it; adding one here needs a reason.
+const ALLOWED_IMPORTS = new Set([
+    "next",
+    "next/link",
+    "next/server",
+    "next/headers", // the root page and proxy read cookie names only
+    "next/navigation", // redirect, and the footer's current path
+    "react",
+    "lucide-react",
+    "@/app/lib/brand",
+    "@/app/lib/publicSite",
+    "@/app/components/chat/mike-icon",
+    "@/app/components/public/LandingPage",
+    "@/app/components/public/PublicPage",
+    "@/app/components/public/PublicShell",
+    "@/shared/ui/GlassCardUI",
+    "@/shared/ui/PillButtonUI.styles",
+    "@/shared/ui/TextButtonUI.styles",
+    "./PublicShell",
+    "./PublicPage",
+    "./PublicFooterNav",
+]);
 
 function files(path: string, out: string[] = []): string[] {
     if (statSync(path).isFile()) {
@@ -39,9 +65,20 @@ describe("the public pages' source", () => {
         expect(hits).toEqual([]);
     });
 
-    it("never calls the signed-in API or reads the session", () => {
-        const forbidden = /mikeApi|authenticatedFetch|AuthContext|authApi|fetch\(/;
-        const hits = SOURCES.filter(({ text }) => forbidden.test(text)).map(({ path }) => path);
+    it("imports only from the allow-list", () => {
+        const outside = SOURCES.flatMap(({ path, text }) =>
+            [...text.matchAll(/(?:^|\n)\s*(?:import|export)[^;]*?from\s+["']([^"']+)["']|import\(\s*["']([^"']+)["']\s*\)/g)]
+                .map((match) => match[1] ?? match[2])
+                .filter((source) => !ALLOWED_IMPORTS.has(source))
+                .map((source) => `${path}: ${source}`),
+        );
+        expect(outside).toEqual([]);
+    });
+
+    it("makes no request of its own", () => {
+        const hits = SOURCES.filter(({ text }) => /\bfetch\(|XMLHttpRequest|EventSource/.test(text)).map(
+            ({ path }) => path,
+        );
         expect(hits).toEqual([]);
     });
 });

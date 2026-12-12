@@ -4,6 +4,7 @@ import {
     publicPageMetadata,
     publicRobots,
     readPublicSiteConfig,
+    rootDestination,
 } from "./publicSite";
 
 describe("readPublicSiteConfig", () => {
@@ -11,11 +12,14 @@ describe("readPublicSiteConfig", () => {
         expect(readPublicSiteConfig({})).toEqual({
             enabled: false,
             legalDraft: true,
+            signupOpen: true,
+            siteUrl: undefined,
             operator: {
                 name: undefined,
                 contactEmail: undefined,
                 jurisdiction: undefined,
                 postalAddress: undefined,
+                retention: undefined,
             },
         });
     });
@@ -41,12 +45,14 @@ describe("readPublicSiteConfig", () => {
             PUBLIC_SITE_CONTACT_EMAIL: "privacy@example.com",
             PUBLIC_SITE_JURISDICTION: "England and Wales",
             PUBLIC_SITE_POSTAL_ADDRESS: "1 Example Street, London",
+            PUBLIC_SITE_RETENTION: "Backups are kept for 35 days.",
         });
         expect(config.operator).toEqual({
             name: "Example Firm LLP",
             contactEmail: "privacy@example.com",
             jurisdiction: "England and Wales",
             postalAddress: "1 Example Street, London",
+            retention: "Backups are kept for 35 days.",
         });
         for (const bad of ["not an address", "a@b", "<x@example.com>", "a b@example.com"]) {
             expect(
@@ -83,9 +89,58 @@ describe("robots", () => {
             index: true,
             follow: true,
         });
-        expect(publicPageMetadata(readPublicSiteConfig({}), "Terms", "d").robots).toEqual({
+        expect(publicPageMetadata(readPublicSiteConfig({}), "Terms", "d", "/terms").robots).toEqual({
             index: false,
             follow: false,
         });
+    });
+});
+
+describe("sign-up", () => {
+    it("is open unless the auth service's own setting closes it", () => {
+        expect(readPublicSiteConfig({}).signupOpen).toBe(true);
+        expect(readPublicSiteConfig({ GOTRUE_DISABLE_SIGNUP: "false" }).signupOpen).toBe(true);
+        expect(readPublicSiteConfig({ GOTRUE_DISABLE_SIGNUP: "yes" }).signupOpen).toBe(true);
+        expect(readPublicSiteConfig({ GOTRUE_DISABLE_SIGNUP: "true" }).signupOpen).toBe(false);
+        expect(readPublicSiteConfig({ GOTRUE_DISABLE_SIGNUP: " TRUE " }).signupOpen).toBe(false);
+    });
+});
+
+describe("rootDestination", () => {
+    const off = readPublicSiteConfig({});
+    const on = readPublicSiteConfig({ PUBLIC_SITE_ENABLED: "true" });
+    it("always sends to the app when the pages are off", () => {
+        expect(rootDestination(off, [])).toBe("app");
+        expect(rootDestination(off, ["__Host-mike-session"])).toBe("app");
+    });
+    it("shows the landing page only to a visitor without a session", () => {
+        expect(rootDestination(on, [])).toBe("landing");
+        expect(rootDestination(on, ["theme"])).toBe("landing");
+        expect(rootDestination(on, ["mike-session.0"])).toBe("app");
+    });
+});
+
+describe("canonical and link-preview address", () => {
+    it("uses only PUBLIC_SITE_URL, never the brand's website", () => {
+        const without = publicPageMetadata(readPublicSiteConfig({}), "Terms", "d", "/terms");
+        expect(without.alternates).toBeUndefined();
+        expect(without.metadataBase).toBeUndefined();
+        expect(JSON.stringify(without)).not.toMatch(/https?:/);
+
+        const withUrl = publicPageMetadata(
+            readPublicSiteConfig({ PUBLIC_SITE_URL: "https://pages.example.com/ignored/path" }),
+            "Terms",
+            "d",
+            "/terms",
+        );
+        expect(withUrl.alternates?.canonical).toBe("https://pages.example.com/terms");
+        expect((withUrl.openGraph as { url?: string }).url).toBe("https://pages.example.com/terms");
+        expect(String(withUrl.metadataBase)).toBe("https://pages.example.com/");
+    });
+
+    it("ignores a value that is not an http(s) address", () => {
+        for (const bad of ["pages.example.com", "javascript:alert(1)", "ftp://x.example", " "]) {
+            expect(readPublicSiteConfig({ PUBLIC_SITE_URL: bad }).siteUrl).toBeUndefined();
+        }
     });
 });

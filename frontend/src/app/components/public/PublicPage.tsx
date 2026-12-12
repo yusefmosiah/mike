@@ -4,6 +4,8 @@ import { publicLinkClassName } from "./PublicShell";
 
 /** The text a page prints while the operator has not configured a fact. */
 export const NOT_CONFIGURED = "not configured on this server yet";
+/** The same, standing alone (a value in the operator facts list). */
+export const NOT_CONFIGURED_VALUE = "Not configured on this server yet";
 
 /**
  * The visible marker on draft legal text. One setting drives it
@@ -27,11 +29,14 @@ export function PublicPage({
     title,
     intro,
     draft = false,
+    updated,
     children,
 }: {
     title: string;
     intro?: ReactNode;
     draft?: boolean;
+    /** When the text last changed (`LEGAL_TEXT_UPDATED`), for the legal pages. */
+    updated?: string;
     children: ReactNode;
 }) {
     return (
@@ -40,6 +45,11 @@ export function PublicPage({
                 {title}
             </h1>
             <DraftNotice show={draft} />
+            {updated && (
+                <p className="mb-6 text-xs text-gray-500">
+                    Last updated {updated}
+                </p>
+            )}
             {intro && (
                 <div className="mb-8 text-[0.9375rem] leading-relaxed text-gray-700">
                     {intro}
@@ -109,20 +119,35 @@ export function ContactAddress({
     );
 }
 
-/** The operator facts the legal pages rely on, each on its own line. */
+/**
+ * The operator facts the legal pages rely on, each on its own line. A fact
+ * the operator has not set prints exactly `NOT_CONFIGURED_VALUE`.
+ */
 export function OperatorFactsList({ operator }: { operator: OperatorFacts }) {
     const rows: [string, ReactNode][] = [
-        ["Operator", operator.name ?? `Name ${NOT_CONFIGURED}`],
-        ["Contact", <ContactAddress key="contact" operator={operator} />],
-        ["Governing law", operator.jurisdiction ?? `Jurisdiction ${NOT_CONFIGURED}`],
+        ["Operator", operator.name ?? NOT_CONFIGURED_VALUE],
+        [
+            "Contact",
+            operator.contactEmail ? (
+                <ContactAddress key="contact" operator={operator} />
+            ) : (
+                NOT_CONFIGURED_VALUE
+            ),
+        ],
+        ["Governing law", operator.jurisdiction ?? NOT_CONFIGURED_VALUE],
+        ["Postal address", operator.postalAddress ?? NOT_CONFIGURED_VALUE],
     ];
-    if (operator.postalAddress) rows.push(["Postal address", operator.postalAddress]);
     return (
         <dl className="space-y-3">
             {rows.map(([term, value]) => (
                 <div key={term} className="min-w-0">
                     <dt className="text-xs font-medium text-gray-500">{term}</dt>
-                    <dd className="text-gray-900 [overflow-wrap:anywhere]">{value}</dd>
+                    <dd
+                        data-testid={`operator-fact-${term}`}
+                        className="text-gray-900 [overflow-wrap:anywhere]"
+                    >
+                        {value}
+                    </dd>
                 </div>
             ))}
         </dl>

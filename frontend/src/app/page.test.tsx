@@ -9,7 +9,7 @@ const { redirect, cookieNames, connection } = vi.hoisted(() => ({
     connection: vi.fn(async () => {}),
 }));
 
-vi.mock("next/navigation", () => ({ redirect }));
+vi.mock("next/navigation", () => ({ redirect, usePathname: () => "/" }));
 vi.mock("next/server", () => ({ connection }));
 vi.mock("next/headers", () => ({
     cookies: async () => ({
@@ -22,6 +22,7 @@ import RootPage, { generateMetadata } from "./page";
 describe("the site root", () => {
     beforeEach(() => {
         redirect.mockClear();
+        connection.mockClear();
         cookieNames.value = [];
         vi.stubGlobal("fetch", vi.fn(() => Promise.reject(new Error("no network in this test"))));
     });
@@ -33,6 +34,8 @@ describe("the site root", () => {
     it("sends everyone to the app when the public pages are off (the default)", async () => {
         await expect(RootPage()).rejects.toThrow("NEXT_REDIRECT /assistant");
         expect(redirect).toHaveBeenCalledWith("/assistant");
+        // Read per request, never frozen at build time.
+        expect(connection).toHaveBeenCalled();
     });
 
     it("still sends everyone to the app with any value other than true", async () => {
@@ -49,6 +52,20 @@ describe("the site root", () => {
         expect(screen.getAllByText(/run by Example Firm LLP/).length).toBeGreaterThan(0);
         expect(screen.queryByRole("link", { name: /sign up/i })).toBeNull();
         expect(fetch).not.toHaveBeenCalled();
+        expect(connection).toHaveBeenCalled();
+    });
+
+    it("claims accounts come from the operator only when sign-up is closed", async () => {
+        vi.stubEnv("PUBLIC_SITE_ENABLED", "true");
+        render(await RootPage());
+        expect(document.body.textContent).not.toMatch(/accounts are given out/i);
+        expect(document.body.textContent).not.toMatch(/not a public service/i);
+        document.body.innerHTML = "";
+        vi.stubEnv("GOTRUE_DISABLE_SIGNUP", "true");
+        render(await RootPage());
+        expect(document.body.textContent).toContain(
+            "for its own people and the clients it works with. Accounts are given out by the organisation that runs this server.",
+        );
     });
 
     it("sends a visitor with a session to the app when turned on", async () => {

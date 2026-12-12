@@ -9,33 +9,29 @@ import { connection } from "next/server";
 import { brand } from "@/app/lib/brand";
 import { LandingPage } from "@/app/components/public/LandingPage";
 import {
-    hasSessionCookie,
-    publicRobots,
+    publicPageMetadata,
     readPublicSiteConfig,
+    rootDestination,
 } from "@/app/lib/publicSite";
 
-// The site root. With the public pages off (the default) it sends everyone to
-// the app, as it always has; the app sends signed-out visitors to sign in.
-// With PUBLIC_SITE_ENABLED=true, a visitor without a session sees the landing
-// page instead (docs/public-pages.md).
+// The site root. src/proxy.ts decides first and answers a 307 to the app
+// unless the public pages are on and the visitor has no session; this page
+// repeats the decision so it never shows the landing page on its own
+// (docs/public-pages.md).
 
 export async function generateMetadata(): Promise<Metadata> {
     await connection();
     const config = readPublicSiteConfig();
-    return {
-        title: brand.title,
-        description: brand.description,
-        robots: publicRobots(config),
-    };
+    return publicPageMetadata(config, brand.title, brand.description, "/");
 }
 
 export default async function RootPage() {
     await connection();
     const config = readPublicSiteConfig();
-    if (!config.enabled) redirect("/assistant");
     const jar = await cookies();
-    if (hasSessionCookie(jar.getAll().map((cookie) => cookie.name))) {
-        redirect("/assistant");
-    }
-    return <LandingPage operator={config.operator} />;
+    const names = jar.getAll().map((cookie) => cookie.name);
+    if (rootDestination(config, names) === "app") redirect("/assistant");
+    return (
+        <LandingPage operator={config.operator} signupOpen={config.signupOpen} />
+    );
 }

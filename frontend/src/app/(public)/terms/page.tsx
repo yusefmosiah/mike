@@ -16,7 +16,11 @@ import {
     operatorSubject,
 } from "@/app/components/public/PublicPage";
 import { publicLinkClassName } from "@/app/components/public/PublicShell";
-import { publicPageMetadata, readPublicSiteConfig } from "@/app/lib/publicSite";
+import {
+    LEGAL_TEXT_UPDATED,
+    publicPageMetadata,
+    readPublicSiteConfig,
+} from "@/app/lib/publicSite";
 
 // Draft text. The acceptable-use section is what the app stores require for
 // user-generated content; the in-app report and block controls it mentions
@@ -29,6 +33,7 @@ export async function generateMetadata(): Promise<Metadata> {
         readPublicSiteConfig(),
         "Terms of Use",
         "The terms for using this server, including what is not allowed.",
+        "/terms",
     );
 }
 
@@ -42,11 +47,12 @@ export default async function TermsPage() {
         <PublicPage
             title="Terms of Use"
             draft={legalDraft}
+            updated={LEGAL_TEXT_UPDATED}
             intro={
                 <p>
                     These terms govern your use of this server, which is run by{" "}
-                    {who} for its own people and the clients it works with. It
-                    is not a public service. By signing in you agree to them.
+                    {who} for its own people and the clients it works with. By
+                    creating an account or signing in you agree to them.
                 </p>
             }
         >
@@ -57,9 +63,12 @@ export default async function TermsPage() {
             <PublicSection title="Accounts">
                 <BulletList>
                     <li>
-                        Accounts are for people {who} has given access to. Keep
-                        your sign-in details to yourself; you are responsible
-                        for what is done with your account.
+                        Accounts are for the people {who} serves. {Who} may
+                        close accounts it did not intend to create.
+                    </li>
+                    <li>
+                        Keep your sign-in details to yourself; you are
+                        responsible for what is done with your account.
                     </li>
                     <li>
                         {Who} may suspend or close an account that breaks these
@@ -108,17 +117,19 @@ export default async function TermsPage() {
                 <p>
                     To report content or a person, write to{" "}
                     <ContactAddress operator={operator} subject="Report" /> with
-                    what happened, where, and when. A person at {who} reviews
-                    every report. Content found to break these terms is
-                    removed, and the account that posted it is warned,
-                    suspended or closed. Reports about another server&apos;s
-                    users are passed to that server, and {who} may stop this
-                    server talking to a server that does not act on them.
+                    what happened, where, and when. {Who} reviews reports and
+                    may remove content it can reach, and warn, suspend or close
+                    the account that posted it. Encrypted messages already
+                    delivered stay on recipients&apos; devices. {Who} may pass a
+                    report about another server&apos;s user to that server, and
+                    may stop this server talking to a server that does not act
+                    on reports.
                 </p>
                 <p>
-                    Messages between people are end-to-end encrypted, so the
-                    server cannot read them. A report therefore needs to include
-                    the content you are reporting.
+                    Where chat between people is turned on, messages are
+                    end-to-end encrypted, so the server cannot read them. A
+                    report therefore needs to include the content you are
+                    reporting.
                 </p>
             </PublicSection>
 
@@ -151,7 +162,8 @@ export default async function TermsPage() {
                     The service is provided as it is, without promises that it
                     will always be available or free of errors, to the extent
                     the law allows. {Who} may change these terms and will say
-                    so on this page before the changes apply.
+                    so on this page before the changes apply; the date at the
+                    top says when they last changed.
                 </p>
                 <p>
                     These terms are governed by the law of{" "}

@@ -21,6 +21,7 @@ export async function generateMetadata(): Promise<Metadata> {
         readPublicSiteConfig(),
         "Contact and support",
         "How to reach the people who run this server.",
+        "/contact",
     );
 }
 

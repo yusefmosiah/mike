@@ -36,7 +36,14 @@ function Point({
     );
 }
 
-export function LandingPage({ operator }: { operator: OperatorFacts }) {
+export function LandingPage({
+    operator,
+    signupOpen,
+}: {
+    operator: OperatorFacts;
+    /** Whether `/signup` creates accounts here (`GOTRUE_DISABLE_SIGNUP`). */
+    signupOpen: boolean;
+}) {
     const who = operatorLabel(operator);
     return (
         <PublicShell>
@@ -49,8 +56,8 @@ export function LandingPage({ operator }: { operator: OperatorFacts }) {
                 </p>
                 <p className="mb-8 max-w-2xl text-[0.9375rem] leading-relaxed text-gray-600">
                     This server is run by {who} for its own people and the
-                    clients it works with. It is not a public service: accounts
-                    are given out by {who}.
+                    clients it works with.
+                    {!signupOpen && <> Accounts are given out by {who}.</>}
                 </p>
                 <div className="flex flex-wrap items-center gap-3">
                     <Link
