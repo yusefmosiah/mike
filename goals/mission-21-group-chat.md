@@ -253,6 +253,14 @@ stations:
     depends_on: [S7, S8]
     carrier: none yet
     status: pending
+  - id: S11
+    name: repeatable rename and the Scripta name (owner ruling 2026-12-11)
+    scope: "Make renaming the product a repeatable, verified operation: extend packages/brand with idempotent, tested rename/sync scripts covering the surfaces its README lists as not yet centralised (mobile display name and identifiers' configuration, desktop packaging names, Word add-in manifest, auth email sender name, storage-key migration notes), add brand-leak guards, and write the runbook docs/renaming.md separating safe automated renames from irreversible or costly external bindings. Then apply the name Scripta / scripta with those scripts. Not in scope without the owner's sign-off: renaming live infrastructure units, data paths or buckets; any store record, registered bundle or application id, domain, OAuth registration. Protocol labels stay name-neutral; MIKE_* environment variables keep working."
+    class: orange
+    review: one seat
+    depends_on: []
+    carrier: none yet
+    status: working
   - id: S10
     name: independent crypto audit, rename cutover, and store submission gate
     scope: "Assemble external crypto audit dossier for packages/pqolm + matrix-sdk-crypto patch (user-facing 'post-quantum' wording remains forbidden until audit sign-off) and App Store / Google Play submission dossier (export compliance / BIS self-classification counsel inputs, privacy nutrition label, age rating, two org demo accounts). Execute permanent rename (bundle ID, Android applicationId, URL scheme, domains, APNs topic) and submit only after owner sets the final name and approves accounts/spend. The submission dossier follows docs/app-store-readiness.md (owner ruling 2026-12-11), including the positioning under App Store guidelines 3.1.3 and 4.8 for an organisation-hosted service, which the owner and counsel must confirm."
@@ -383,6 +391,10 @@ owner_rulings:
     decision: "D-WEBSTACK, D-MOBILE-STORE, D-SIGNIN, D-IDENTITY-RESET, D-EMAIL-SENDER, D-FRESH-SIGNIN, D-RECOVERY, D-TRUST-RULE, D-CONTAINMENT, D-ACCEPT-ATOMIC, D-LICENCE"
     said: "And it's good."
     read_as: "The defaults recorded for these decisions are ratified as they stood on 2026-12-11; the mission keeps to them. Relayed by the launching thread, which listed these eleven decisions."
+  - on: "2026-12-11"
+    decision: "D-NAME"
+    said: "Rename it to \"scripta\" — but we may rename again so more than the rename we should have scripts and runbook for renaming."
+    read_as: "The product name is Scripta (slug and scheme: scripta), and it may change again. So the rename is built as a repeatable operation first: the brand package gains idempotent, tested rename scripts and a runbook (docs/renaming.md) that separates safe automated renames from irreversible or costly external bindings; then those scripts apply the name. Protocol labels, event types, algorithm names and stored key contexts stay free of any product name. Live production infrastructure units, data directories and buckets are not renamed, and no store record, bundle or application id registration, domain or OAuth registration is created without the owner's explicit sign-off. Existing MIKE_* environment variable names keep working. This supersedes the 2026-12-10 'defer rename' for the name itself; the irreversible bindings remain deferred. Relayed by the launching thread."
   - on: "2026-12-11"
     decision: "D-POSTURE, D-STORE-CHECKLIST"
     said: "Another task we should add for the orchestrator is an app store readiness checklist. Currently choir-ip.com is showing the password gate for Mike. In addition to renaming Mike, we will make a landing page, do all the App Store requirements (privacy policy etc) and note that we are positioning for a self-hosting posture (I'm building this for my org; and for consulting with clients. Not looking to host randos chats. But would like federated chat between servers and clients)"

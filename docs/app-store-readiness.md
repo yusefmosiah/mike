@@ -7,8 +7,9 @@ stations S7, S8 and S10) and is updated in place as items move.
 
 Nothing on this page has been submitted, registered or bought. No store
 record, final bundle identifier, Android application id, associated domain,
-push topic or rename exists, and none is created until the owner sets the
-final product name (`D-NAME`).
+push topic or rename exists, and none is created until the owner signs off on
+each permanent binding; the name itself was set on 2026-12-11 and may change
+again (see below).
 
 ## The owner's ruling (2026-12-11)
 
@@ -19,6 +20,20 @@ final product name (`D-NAME`).
 > self-hosting posture (I'm building this for my org; and for consulting with
 > clients. Not looking to host randos chats. But would like federated chat
 > between servers and clients)
+
+## The name (owner ruling, 2026-12-11)
+
+> Rename it to "scripta" — but we may rename again so more than the rename we
+> should have scripts and runbook for renaming.
+
+The product name is Scripta, and it may change again. The rename is being
+built as a repeatable operation with a runbook ([renaming.md](renaming.md),
+written by mission station S11). The runbook separates what a script can
+rename safely from what is permanent or costly once it exists outside this
+repository: the App Store bundle identifier, the Play application id, the
+push topic, associated domains, OAuth registrations and the domain itself.
+Because the name may change again, none of those permanent bindings is
+created by this ruling; each still needs the owner's explicit sign-off.
 
 ## Posture: self-hosted, for an organisation and its clients
 
@@ -110,7 +125,8 @@ All of these wait for the owner to set the final name. None is started.
 
 | Item | Who | Status |
 | --- | --- | --- |
-| Final product name (the per-install brand setting already centralises it for web, API and Word add-in) | Owner act | Deferred by the owner (2026-12-10). |
+| Final product name (the per-install brand setting already centralises it for web, API and Word add-in) | Owner act | Set to Scripta on 2026-12-11, with the note that it may change again. Applied in the repository by station S11 (in progress). |
+| Rename scripts and runbook ([renaming.md](renaming.md)) | Agent build | In progress. Station S11. |
 | Bundle identifier, Android application id, URL scheme | Owner act, then agent build | Blocked on the name. |
 | Domain, associated domains, push topic | Owner act, then agent build | Blocked on the name. |
 | Store records (App Store Connect, Play Console) | Owner act | Blocked on the name and accounts. |
