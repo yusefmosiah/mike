@@ -177,7 +177,7 @@ avdmanager create avd -n mike_api36 -k "system-images;android-36;google_apis;arm
 emulator -avd mike_api36 &              # add -no-window -no-audio for headless
 adb wait-for-device
 adb install -r android/app/build/outputs/apk/debug/app-debug.apk
-adb shell am start -n com.firm.mike/.MainActivity
+adb shell am start -n news.choir.scripta/.MainActivity   # mobile.appId in packages/brand/brand.json
 adb exec-out screencap -p > screen.png
 ```
 
@@ -542,10 +542,10 @@ iOS `ios/App/App/Info.plist`:
 <array>
     <dict>
         <key>CFBundleURLName</key>
-        <string>com.firm.mike</string>
+        <string>news.choir.scripta</string>
         <key>CFBundleURLSchemes</key>
         <array>
-            <string>mike</string>
+            <string>scripta</string>
         </array>
     </dict>
 </array>

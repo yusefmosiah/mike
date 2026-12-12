@@ -115,7 +115,7 @@ env -i HOME="$HOME" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
   CODE_SIGN_IDENTITY=- CODE_SIGN_STYLE=Manual DEVELOPMENT_TEAM= build
 ```
 
-**First launch on a Mac that ran another build of `com.firm.mike`:** the
+**First launch on a Mac that ran another build with the same bundle identifier (`mobile.appId` in `packages/brand/brand.json`):** the
 sandbox container belongs to the app that created it. A build with a
 different signature (an ad-hoc build after a team-signed one, or the reverse)
 waits at launch for macOS to ask whether it may use that data, before any
