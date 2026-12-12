@@ -44,7 +44,7 @@ below is applied by scripts, so it survives `npm run sync` and a fresh
   in the Mac build), so the iPhone's text is unchanged.
 - **`scripts/build-mac-catalyst.mjs`** (`npm run mac:deps`): two binary
   dependencies ship without a Catalyst slice. Capacitor's
-  `Capacitor.xcframework` and `Cordova.xcframework` (capacitor-swift-pm 8.5.3)
+  `Capacitor.xcframework` and `Cordova.xcframework` (capacitor-swift-pm 8.7.1)
   have iPhone and simulator slices only; the script builds the Catalyst slice
   from Capacitor's source at the same tag (it compiles unchanged). xn-ptts's
   `PhononCore.xcframework` (0.4.0) has a macOS slice, which cannot be linked
