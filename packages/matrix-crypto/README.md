@@ -2447,6 +2447,6 @@ its release sha256); the runner's clang and Google Chrome are used as they
 are. It does not gate the deploy and is not part of the gating `CI`
 workflow. It clones upstream from GitHub on every run. It caches only
 cargo's downloads and its two tools (wasm-pack, and the wasm-bindgen CLI in
-`target/tools/`); `target/` itself (about 24 GB) is not cached, so each run
+`target/tools/`); `target/` itself (about 13 GB, with dependencies built without debug info) is not cached, so each run
 builds from cold. Upstream's test counts there are Linux's (see "Upstream
 tests by platform"). See `docs/ci.md` for what its runs have proven.
